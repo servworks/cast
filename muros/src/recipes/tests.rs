@@ -41,6 +41,45 @@ fn run(source: &str) -> Result<RepoConfig> {
 }
 
 #[test]
+fn repository_recipe_builds_binaries_in_the_server_default_cache() -> Result<()> {
+    let config = run(include_str!("../../../.muros.lua"))?;
+    let recipes = config.recipes.as_ref().unwrap();
+    assert_eq!(recipes.len(), 1);
+    assert_eq!(recipes[0].name, "build");
+    assert_eq!(
+        recipes[0].attribute.as_deref(),
+        Some("artifacts.x86_64-linux")
+    );
+    assert!(recipes[0].cache.default.is_none());
+    assert_eq!(
+        config
+            .publish_target("build::muros", "x86_64-linux", true)?
+            .cache,
+        "packages"
+    );
+    Ok(())
+}
+
+#[test]
+fn selfhost_fixture_keeps_test_jobs_and_cache_isolated() -> Result<()> {
+    let config = run(include_str!(
+        "../../../integration-tests/selfhost.muros.lua"
+    ))?;
+    let recipes = config.recipes.as_ref().unwrap();
+    assert_eq!(recipes.len(), 1);
+    assert_eq!(recipes[0].name, "ci");
+    assert_eq!(recipes[0].attribute.as_deref(), Some("ci.x86_64-linux"));
+    assert_eq!(recipes[0].flake_dir, Path::new("source"));
+    assert_eq!(
+        config
+            .publish_target("ci::tests", "x86_64-linux", true)?
+            .cache,
+        "muros-ci"
+    );
+    Ok(())
+}
+
+#[test]
 fn settings_recipes_inheritance_and_ordered_snapshots() -> Result<()> {
     let config = run(r#"
         local muros = require("muros")

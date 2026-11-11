@@ -1,4 +1,3 @@
 local muros = require("muros")
 
-muros.cache = { default = "muros-ci" }
-muros.recipe { name = "ci", attribute = "ci.x86_64-linux" }
+muros.recipe { name = "build", attribute = "artifacts.x86_64-linux" }

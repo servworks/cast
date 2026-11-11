@@ -30,14 +30,15 @@ in pkgs.testers.runNixOSTest {
       systemd.services.git-fixture = {
         wantedBy = [ "multi-user.target" ]; path = [ pkgs.git pkgs.coreutils pkgs.nix ];
         preStart = ''
-          mkdir -p /srv/git/muros
-          cp -R ${source}/. /srv/git/muros/
+          mkdir -p /srv/git/muros/source
+          cp -R ${source}/. /srv/git/muros/source/
           chmod -R u+w /srv/git/muros
           cd /srv/git/muros
+          cp source/integration-tests/selfhost.muros.lua .muros.lua
           git init -b main; git config user.name fixture; git config user.email fixture@example.org
           git add .
-          nix flake lock --override-input nixpkgs path:${pkgs.path} --override-input crane path:${craneSource}
-          git add flake.lock; git commit -m 'test:offline self-hosted CI'
+          nix flake lock ./source --override-input nixpkgs path:${pkgs.path} --override-input crane path:${craneSource}
+          git add source/flake.lock; git commit -m 'test:offline self-hosted CI'
           chmod -R a+rX /srv/git
         '';
         serviceConfig.ExecStart = "${pkgs.git}/bin/git daemon --reuseaddr --export-all --base-path=/srv/git /srv/git";

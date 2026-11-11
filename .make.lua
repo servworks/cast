@@ -30,6 +30,9 @@ make.recipe { name = "test-workers", desc = "explicit worker enrollment, proof r
 make.recipe { name = "test-lua", desc = "upstream Luna recipes, file conditions, snapshots and hostile inputs",
   run = function() sh.cargo("test", "--locked", "-p", "muros", "recipes", "--", "--nocapture") end }
 
+make.recipe { name = "test-artifacts", desc = "production artifact selection and isolated self-host source identity",
+  run = function() script("tests/repository-artifacts.sh") end }
+
 make.recipe { name = "test-lua-worker", desc = "actual isolated Luna worker, offline CLI and process limits",
   run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "recipes", "--", "--include-ignored", "--nocapture") end }
 

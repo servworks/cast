@@ -438,11 +438,18 @@ with `nix develop -c oslo make docs` or `nix build .#book`.
 
 ## Self-hosted CI
 
-`.muros.lua` registers a `ci` recipe selecting `ci.x86_64-linux`: the real crane tests, Clippy and
-formatting checks, without recursively scheduling the VM acceptance tests.
-Results go to `muros-ci`. `make test-nix` runs those derivations directly;
-`make test-selfhost` runs them through a disposable Muros server and SSH builder
-after removing the check outputs, then verifies publication to a real atticd.
+The root `.muros.lua` registers a `build` recipe selecting `artifacts.x86_64-linux`:
+one native package containing `muros`, `murosd` and `murosadm`. Publication uses
+the server's default cache (`packages` on Hive). It does not schedule ARM jobs,
+test-only outputs, static variants or worker helpers.
+
+`oslo make test-nix` runs the separate `ci.x86_64-linux` crane tests, Clippy and
+formatting checks. `oslo make test-selfhost` installs
+`integration-tests/selfhost.muros.lua` only at the root of its disposable Git
+fixture, with the unmodified repository under `source/`. That
+recipe runs the same three checks through a disposable Muros server and SSH
+builder after removing the check outputs, then verifies publication to the
+fixture's `muros-ci` cache in a real atticd.
 Registering this repository on a persistent CI service is a separate operator action.
 
 ## Lua recipes

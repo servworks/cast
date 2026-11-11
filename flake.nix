@@ -28,6 +28,10 @@
           book = import ./book.nix { inherit pkgs; };
         });
 
+      artifacts = forAllSystems (system: {
+        muros = self.packages.${system}.muros;
+      });
+
       ci = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
