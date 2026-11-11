@@ -50,7 +50,7 @@ fn documented_lua_examples_and_selfhost_plan_execute() -> Result<()> {
     }
     std::fs::write(
         root.path().join(".muros.lua"),
-        include_str!("../../.muros.lua"),
+        include_str!("../../integration-tests/selfhost.muros.lua"),
     )?;
     let config = muros::recipes::evaluate(root.path(), ".muros.lua", &context, &Default::default())
         .config()?;
@@ -58,7 +58,7 @@ fn documented_lua_examples_and_selfhost_plan_execute() -> Result<()> {
     assert_eq!(recipes.len(), 1);
     assert_eq!(recipes[0].name, "ci");
     assert_eq!(recipes[0].attribute.as_deref(), Some("ci.x86_64-linux"));
-    assert_eq!(recipes[0].flake_dir, std::path::Path::new("."));
+    assert_eq!(recipes[0].flake_dir, std::path::Path::new("source"));
     assert_eq!(recipes[0].cache.default.as_deref(), Some("muros-ci"));
     assert!(!recipes[0].cache.pin);
     Ok(())
