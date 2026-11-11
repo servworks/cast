@@ -1,0 +1,338 @@
+mod cli;
+mod config;
+mod http;
+mod logs;
+mod runs;
+
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use cli::{Args, BuilderCommand, Command, JobCommand, RepoCommand, SystemCommand};
+use config::{Config, Server};
+use http::{Api, component, print_json, repo_path};
+use muros::api::{AddRepo, Forge};
+use reqwest::Method;
+use serde_json::{Value, json};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args = Args::parse();
+    let result = tokio::select! {
+        result = execute(args) => result,
+        signal = tokio::signal::ctrl_c() => signal.context("handling interrupt").map(|()| 130),
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+async fn execute(args: Args) -> Result<u8> {
+    let path = args.config.map(Ok).unwrap_or_else(config::default_path)?;
+    let mut config = Config::load(&path)?;
+    let command = match args.command {
+        Command::Login { name, url, token } => {
+            ensure!(!name.is_empty(), "server name cannot be empty");
+            config
+                .servers
+                .insert(name.clone(), Server::new(url, token)?);
+            config.default_server = Some(name);
+            config.save(&path)?;
+            return Ok(0);
+        }
+        Command::Use { name } => {
+            config.selected(Some(&name))?;
+            config.default_server = Some(name);
+            config.save(&path)?;
+            return Ok(0);
+        }
+        command => command,
+    };
+    let api = Api::new(config.selected(args.server.as_deref())?)?;
+    let value = match command {
+        Command::Health => api.request(Method::GET, "health", None).await?,
+        Command::Repo { command } => repo(&api, command).await?,
+        Command::Run { command } => return runs::execute(&api, command).await,
+        Command::Job {
+            command: JobCommand::Attempts { id },
+        } => {
+            api.request(
+                Method::GET,
+                &format!("jobs/{}/attempts", component(&id)?),
+                None,
+            )
+            .await?
+        }
+        Command::Job {
+            command:
+                JobCommand::Observations {
+                    attempt,
+                    after,
+                    limit,
+                },
+        } => {
+            api.request(
+                Method::GET,
+                &format!(
+                    "attempts/{}/observations?after={after}&limit={limit}",
+                    component(&attempt)?
+                ),
+                None,
+            )
+            .await?
+        }
+        Command::Log { id, follow, eval } => {
+            logs::execute(&api, &id, follow, eval).await?;
+            return Ok(0);
+        }
+        Command::Builder { command } => return builder(&api, command).await,
+        Command::System {
+            command: SystemCommand::List,
+        } => api.request(Method::GET, "systems", None).await?,
+        Command::System {
+            command: SystemCommand::Set { system, builder },
+        } => {
+            component(&builder)?;
+            api.request(
+                Method::PUT,
+                &format!("systems/{}", component(&system)?),
+                Some(json!({"builder": builder})),
+            )
+            .await?
+        }
+        Command::Login { .. } | Command::Use { .. } => unreachable!(),
+    };
+    print_json(&value)?;
+    Ok(0)
+}
+
+async fn repo(api: &Api, command: RepoCommand) -> Result<Value> {
+    match command {
+        RepoCommand::List => api.request(Method::GET, "repos", None).await,
+        RepoCommand::Remove { repo } => api.request(Method::DELETE, &repo_path(&repo)?, None).await,
+        RepoCommand::Enable { repo } => {
+            api.request(
+                Method::PATCH,
+                &repo_path(&repo)?,
+                Some(json!({"enabled": true})),
+            )
+            .await
+        }
+        RepoCommand::Disable { repo } => {
+            api.request(
+                Method::PATCH,
+                &repo_path(&repo)?,
+                Some(json!({"enabled": false})),
+            )
+            .await
+        }
+        RepoCommand::Add {
+            url,
+            owner,
+            name,
+            branch,
+            interval,
+            forge,
+            credentials_ref,
+        } => {
+            let segments: Vec<_> = url
+                .path_segments()
+                .context("git URL must have a path")?
+                .filter(|p| !p.is_empty())
+                .collect();
+            let name = name
+                .or_else(|| {
+                    segments
+                        .last()
+                        .map(|s| s.strip_suffix(".git").unwrap_or(s).to_string())
+                })
+                .context("pass --name")?;
+            let owner = owner
+                .or_else(|| segments.iter().rev().nth(1).map(|s| s.to_string()))
+                .context("pass --owner")?;
+            let input = AddRepo {
+                url: url.to_string(),
+                owner,
+                name,
+                default_branch: branch,
+                poll_interval: interval.as_secs(),
+                forge: match forge.as_str() {
+                    "gitea" => Forge::Gitea,
+                    "github" => Forge::Github,
+                    _ => Forge::Plain,
+                },
+                credentials_ref,
+            };
+            input.validate()?;
+            api.request(Method::POST, "repos", Some(serde_json::to_value(input)?))
+                .await
+        }
+    }
+}
+
+async fn builder(api: &Api, command: BuilderCommand) -> Result<u8> {
+    let value = match command {
+        BuilderCommand::List => api.request(Method::GET, "builders", None).await?,
+        BuilderCommand::Add {
+            name,
+            address,
+            user,
+            jobs,
+            speed,
+            systems,
+            features,
+            host_key,
+            enabled,
+        } => {
+            let input = muros::builder::Builder {
+                name,
+                address,
+                user,
+                jobs,
+                speed,
+                systems: systems.into_iter().collect(),
+                features: features.into_iter().collect(),
+                host_key,
+                enabled,
+            };
+            input.validate()?;
+            api.request(Method::POST, "builders", Some(serde_json::to_value(input)?))
+                .await?
+        }
+        BuilderCommand::Check { name } => {
+            let value = api
+                .request(
+                    Method::POST,
+                    &format!("builders/{}/check", component(&name)?),
+                    None,
+                )
+                .await?;
+            let reachable = value["reachable"]
+                .as_bool()
+                .context("missing builder check result")?;
+            print_json(&value)?;
+            return Ok(if reachable { 0 } else { 1 });
+        }
+        BuilderCommand::Inspect { name } => {
+            let value = api
+                .request(
+                    Method::POST,
+                    &format!("builders/{}/inspect", component(&name)?),
+                    None,
+                )
+                .await?;
+            let status = value["inspection_status"]
+                .as_str()
+                .context("missing inspection result")?;
+            anyhow::ensure!(
+                matches!(status, "available" | "unavailable"),
+                "invalid inspection result"
+            );
+            print_json(&value)?;
+            return Ok(u8::from(status != "available"));
+        }
+        BuilderCommand::Capabilities { name } => {
+            api.request(
+                Method::GET,
+                &format!("builders/{}/capabilities", component(&name)?),
+                None,
+            )
+            .await?
+        }
+        BuilderCommand::CancelProbe { name, system } => {
+            api.request(
+                Method::POST,
+                &format!(
+                    "builders/{}/probe/{}/cancel",
+                    component(&name)?,
+                    component(&system)?
+                ),
+                None,
+            )
+            .await?
+        }
+        BuilderCommand::Probe {
+            name,
+            system,
+            emulated_on,
+            no_wait,
+        } => {
+            let request = muros::worker::ProbeRequest {
+                system: system.clone(),
+                mode: if emulated_on.is_some() {
+                    muros::worker::ExecutionMode::Emulated
+                } else {
+                    muros::worker::ExecutionMode::Native
+                },
+                native_system: emulated_on.unwrap_or_else(|| system.clone()),
+            };
+            request.validate()?;
+            let value = api
+                .request(
+                    Method::POST,
+                    &format!("builders/{}/probe", component(&name)?),
+                    Some(serde_json::to_value(request)?),
+                )
+                .await?;
+            if no_wait {
+                print_json(&value)?;
+                return Ok(0);
+            }
+            let generation = value["generation"]
+                .as_str()
+                .context("missing probe generation")?
+                .to_owned();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3660);
+            loop {
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "probe wait timed out; inspect builder capabilities or cancel the queued probe"
+                );
+                let values = api
+                    .request(
+                        Method::GET,
+                        &format!("builders/{}/capabilities", component(&name)?),
+                        None,
+                    )
+                    .await?;
+                let current = values
+                    .as_array()
+                    .context("invalid capability list")?
+                    .iter()
+                    .find(|v| v["system"] == system)
+                    .context("probe was removed")?;
+                anyhow::ensure!(
+                    current["generation"] == generation,
+                    "probe was superseded; inspect builder capabilities"
+                );
+                if !matches!(current["status"].as_str(), Some("queued" | "running")) {
+                    print_json(current)?;
+                    return Ok(if current["ready"] == true { 0 } else { 1 });
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+        BuilderCommand::Hostkey { name } => {
+            api.request(
+                Method::POST,
+                &format!("builders/{}/hostkey", component(&name)?),
+                None,
+            )
+            .await?
+        }
+        BuilderCommand::Remove { name } => {
+            api.request(
+                Method::DELETE,
+                &format!("builders/{}", component(&name)?),
+                None,
+            )
+            .await?
+        }
+    };
+    print_json(&value)?;
+    Ok(0)
+}

@@ -1,0 +1,83 @@
+listen = "[::]:8090"
+api-endpoint = "https://build.bresilla.com/"
+allowed-hosts = ["build.bresilla.com"]
+
+[database]
+# SQLite or PostgreSQL connection URL.
+url = "sqlite:///var/lib/murosd/server.db?mode=rwc"
+
+[state]
+path = "/var/lib/murosd"
+
+[eval]
+workers = 4
+max-memory-size = 3072 # MiB per evaluator worker
+memory-limit = 12884901888 # bytes across the evaluation cgroup
+sandbox = true
+procfs = "private" # private or explicitly selected parent-read-only
+timeout = "1h"
+
+[lua]
+fuel = 5000000
+memory-bytes = 67108864
+timeout-ms = 5000
+
+[build]
+probe-timeout = "5m"
+# probe-expression = "/path/to/muros-worker-probe.nix"
+gc-roots = "/nix/var/nix/gcroots/per-user/muros"
+max-concurrent = 8
+timeout = "3h"
+max-silent-time = "20m"
+log-cap = "64MiB"
+cancel-running = false
+# ssh-key-file = "/run/credentials/murosd.service/builder-key"
+ssh-key-runtime-dir = "/run/murosd" # private copy for the Nix daemon's SSH client
+extra-substituters = []
+post-build = [] # argv arrays, executed after publishing
+
+[polling]
+default-interval = "60s"
+spread = "30s"
+
+[publish]
+attic-endpoint = "http://10.231.1.2:8080"
+direct-endpoint = "http://10.231.1.2:8080"
+# pin-endpoint = "https://cache.example.org" # companion /-/pins API; defaults to attic-endpoint
+upstream = "https://cache.nixos.org"
+default-cache = "packages"
+# attic-token-file = "/run/credentials/murosd.service/attic-token"
+# pin-token-file = "/run/credentials/murosd.service/pin-token"
+
+[auth.oidc]
+issuer = "https://id.bresilla.com/oauth2/openid/build"
+client-id = "build"
+client-secret-file = "/run/credentials/murosd.service/oidc-secret"
+admin-claim = "build_role"
+admin-value = "admin"
+
+# Use auth.proxy instead of auth.oidc for a trusted authentication proxy.
+# [auth.proxy]
+# header = "X-Forwarded-Preferred-Username"
+# groups-header = "X-Forwarded-Groups"
+# trusted-proxies = ["127.0.0.1", "::1"]
+# admin-group = "admin"
+
+[token]
+hs256-secret-file = "/run/credentials/murosd.service/token-secret"
+
+# [forges.github]
+# kind = "github"
+# origin = "https://github.com/"
+# api-endpoint = "https://api.github.com/"
+# webhook-secret-file = "/run/credentials/murosd.service/github-hook"
+# token-file = "/run/credentials/murosd.service/github-token"
+# status-context = "muros"
+
+# [forges.gitea]
+# kind = "gitea"
+# origin = "https://git.example.org/"
+# api-endpoint = "https://git.example.org/api/v1/"
+# webhook-secret-file = "/run/credentials/murosd.service/gitea-hook"
+# token-file = "/run/credentials/murosd.service/gitea-token"
+# status-context = "muros"

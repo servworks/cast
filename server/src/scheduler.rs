@@ -1,0 +1,785 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use muros::build::BuildSettings;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+    sea_query::Expr,
+};
+use serde_json::Value;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinSet,
+};
+
+use crate::{
+    AppState, builders,
+    database::{
+        self,
+        entities::{job, job_eval, job_reuse, job_runtime, log, run},
+    },
+    logs::LiveLog,
+    reuse, roots,
+};
+
+#[derive(Default)]
+struct Rotation {
+    last: Option<String>,
+}
+
+impl Rotation {
+    fn next<'a>(
+        &mut self,
+        runs: &'a [run::Model],
+        jobs: &'a [job::Model],
+        active_drvs: &HashSet<String>,
+    ) -> Option<&'a job::Model> {
+        let start = self
+            .last
+            .as_ref()
+            .and_then(|last| runs.iter().position(|run| &run.id == last))
+            .map_or(0, |index| (index + 1) % runs.len().max(1));
+        for offset in 0..runs.len() {
+            let run = &runs[(start + offset) % runs.len()];
+            if let Some(job) = jobs
+                .iter()
+                .find(|job| job.run_id == run.id)
+                .filter(|job| !active_drvs.contains(&job.drv_path))
+            {
+                self.last = Some(run.id.clone());
+                return Some(job);
+            }
+        }
+        None
+    }
+}
+
+struct Active {
+    run: String,
+    drv: String,
+    cancel: watch::Sender<bool>,
+    task: tokio::task::Id,
+}
+
+pub async fn recover(state: &AppState) -> Result<()> {
+    crate::attempts::recover(state).await?;
+    for row in job::Entity::find()
+        .filter(job::Column::Status.eq("building"))
+        .all(&state.db)
+        .await?
+    {
+        if crate::publishing::owns_attempt(state, &row).await? {
+            continue;
+        }
+        if let Some(id) = &row.log_id {
+            crate::logs::recover(state, id).await?;
+        }
+        terminal(
+            state,
+            &row.id,
+            "failed",
+            Some("build interrupted by server restart"),
+            None,
+        )
+        .await?;
+    }
+    let metadata: HashSet<_> = job_runtime::Entity::find()
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    for (ordinal, row) in job::Entity::find()
+        .order_by_asc(job::Column::Attr)
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .enumerate()
+    {
+        if !metadata.contains(&row.id) {
+            job_runtime::ActiveModel {
+                id: Set(row.id),
+                ordinal: Set(ordinal as i64),
+                cancel_requested: Set(false),
+            }
+            .insert(&state.db)
+            .await?;
+        }
+    }
+    for run in run::Entity::find()
+        .filter(run::Column::Status.is_in(["succeeded", "failed", "cancelled"]))
+        .all(&state.db)
+        .await?
+    {
+        roots::cleanup_run(state, &run.id).await?;
+    }
+    Ok(())
+}
+
+pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
+    let mut tasks = JoinSet::<(String, Result<()>)>::new();
+    let mut active = HashMap::<String, Active>::new();
+    let mut rotation = Rotation::default();
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        tokio::select! {
+            _ = stopped.changed() => break,
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                complete(&state, &mut active, result).await;
+            }
+            _ = tick.tick() => {
+                if let Err(error) = dispatch(&state, &mut rotation, &mut active, &mut tasks).await { tracing::error!(%error, "scheduling jobs"); }
+            }
+        }
+    }
+    for entry in active.values() {
+        let _ = entry.cancel.send(true);
+    }
+    while let Some(result) = tasks.join_next().await {
+        complete(&state, &mut active, result).await;
+    }
+}
+
+async fn complete(
+    state: &AppState,
+    active: &mut HashMap<String, Active>,
+    result: std::result::Result<(String, Result<()>), tokio::task::JoinError>,
+) {
+    let (id, result) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let Some(id) = active
+                .iter()
+                .find_map(|(id, entry)| (entry.task == error.id()).then(|| id.clone()))
+            else {
+                tracing::error!(%error, "unregistered build worker stopped");
+                return;
+            };
+            (id, Err(anyhow::anyhow!("build worker stopped: {error}")))
+        }
+    };
+    let Some(entry) = active.remove(&id) else {
+        return;
+    };
+    if let Err(error) = result {
+        tracing::error!(job = %id, %error, "build task failed");
+        let cleanup = async {
+            if let Some(job) = job::Entity::find_by_id(&id).one(&state.db).await?
+                && let Some(log) = &job.log_id
+            {
+                crate::logs::recover(state, log).await?;
+            }
+            terminal(state, &id, "failed", Some(&format!("{error:#}")), None).await
+        }
+        .await;
+        if let Err(error) = cleanup {
+            tracing::error!(job = %id, %error, "persisting worker failure");
+        }
+    }
+    if let Err(error) = finish_run(state, &entry.run).await {
+        tracing::error!(%error, "finishing run");
+    }
+}
+
+async fn dispatch(
+    state: &AppState,
+    rotation: &mut Rotation,
+    active: &mut HashMap<String, Active>,
+    tasks: &mut JoinSet<(String, Result<()>)>,
+) -> Result<()> {
+    for (id, entry) in active.iter() {
+        let parent = run::Entity::find_by_id(&entry.run).one(&state.db).await?;
+        let runtime = job_runtime::Entity::find_by_id(id).one(&state.db).await?;
+        if parent.is_none_or(|run| run.status == "cancelled" && state.config.build.cancel_running)
+            || runtime.is_some_and(|runtime| runtime.cancel_requested)
+        {
+            let _ = entry.cancel.send(true);
+        }
+    }
+    let runs = run::Entity::find()
+        .filter(run::Column::Status.eq("building"))
+        .order_by_asc(run::Column::CreatedAt)
+        .order_by_asc(run::Column::Id)
+        .all(&state.db)
+        .await?;
+    for run in &runs {
+        finish_run(state, &run.id).await?;
+    }
+    if active.len() >= state.config.build.max_concurrent {
+        return Ok(());
+    }
+    let mut jobs = job::Entity::find()
+        .filter(job::Column::Status.eq("queued"))
+        .filter(job::Column::RunId.is_in(runs.iter().map(|run| run.id.clone())))
+        .all(&state.db)
+        .await?;
+    let order: HashMap<_, _> = job_runtime::Entity::find()
+        .filter(job_runtime::Column::Id.is_in(jobs.iter().map(|job| job.id.clone())))
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|row| (row.id, row.ordinal))
+        .collect();
+    jobs.sort_by_key(|job| (order.get(&job.id).copied().unwrap_or(0), job.id.clone()));
+    while active.len() < state.config.build.max_concurrent {
+        let drvs = active.values().map(|entry| entry.drv.clone()).collect();
+        let Some(next) = rotation.next(&runs, &jobs, &drvs).cloned() else {
+            break;
+        };
+        jobs.retain(|job| job.id != next.id);
+        if !claim(state, &next).await? {
+            continue;
+        }
+        let (cancel, cancelled) = watch::channel(false);
+        let id = next.id.clone();
+        let parent = next.run_id.clone();
+        let drv = next.drv_path.clone();
+        let state = state.clone();
+        let task = tasks.spawn(async move {
+            let result = execute(&state, &next, cancelled).await;
+            (next.id, result)
+        });
+        active.insert(
+            id,
+            Active {
+                run: parent,
+                drv,
+                cancel,
+                task: task.id(),
+            },
+        );
+    }
+    Ok(())
+}
+
+async fn claim(state: &AppState, job: &job::Model) -> Result<bool> {
+    let tx = state.db.begin().await?;
+    if run::Entity::find_by_id(&job.run_id)
+        .one(&tx)
+        .await?
+        .is_none_or(|run| run.status != "building")
+    {
+        return Ok(false);
+    }
+    let result = job::Entity::update_many()
+        .col_expr(job::Column::Status, Expr::value("building"))
+        .col_expr(job::Column::StartedAt, Expr::value(database::now()))
+        .filter(job::Column::Id.eq(&job.id))
+        .filter(job::Column::Status.eq("queued"))
+        .exec(&tx)
+        .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected == 1)
+}
+
+pub fn output_paths(outputs: &Value) -> Vec<String> {
+    if let Some(map) = outputs.as_object() {
+        map.values()
+            .filter_map(|path| path.as_str().map(str::to_owned))
+            .collect()
+    } else {
+        outputs
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
+enum Outcome {
+    Built(
+        Vec<String>,
+        std::collections::BTreeMap<String, String>,
+        bool,
+        bool,
+    ),
+    ReusedFailure(Box<job_reuse::Model>),
+}
+
+async fn execute(
+    state: &AppState,
+    job: &job::Model,
+    mut cancelled: watch::Receiver<bool>,
+) -> Result<()> {
+    let parent = run::Entity::find_by_id(&job.run_id)
+        .one(&state.db)
+        .await?
+        .context("run removed")?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = state.config.state.path.join("logs").join(&id);
+    let capture = state
+        .logs
+        .create(&id, path.clone(), state.config.log_cap_bytes()?.try_into()?)
+        .await?;
+    log::ActiveModel {
+        id: Set(id.clone()),
+        path: Set(path.to_string_lossy().into_owned()),
+        size: Set(0),
+        truncated: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+    job::Entity::update_many()
+        .col_expr(job::Column::LogId, Expr::value(id.clone()))
+        .filter(job::Column::Id.eq(&job.id))
+        .exec(&state.db)
+        .await?;
+    let result = async {
+        ensure!(!*cancelled.borrow(), "build cancelled");
+        let reuse = match reuse::lookup(state, &parent, job).await? {
+            reuse::Candidate::None => false,
+            reuse::Candidate::Success => true,
+            reuse::Candidate::Failure(source) => {
+                reuse::replay_log(state, &source, &capture).await?;
+                return Ok(Outcome::ReusedFailure(source));
+            }
+        };
+        let cached = job.cache_status != "notBuilt" || reuse;
+        let out_link = roots::temporary(state, &job.run_id, &job.id)?;
+        tokio::fs::create_dir_all(out_link.parent().unwrap()).await?;
+        for attempt in 1..=2 {
+            ensure!(!*cancelled.borrow(), "build cancelled");
+            job::Entity::update_many().col_expr(job::Column::Attempts, Expr::value(attempt)).filter(job::Column::Id.eq(&job.id)).exec(&state.db).await?;
+            let attempt_id = crate::attempts::begin(state, &job.id, &id, attempt, cached).await?;
+            let started = tokio::time::Instant::now();
+            let result = async {
+                let (_directory, mut settings, allowed) = prepare_build(state, job, cached, out_link.clone(), cancelled.clone(), &attempt_id).await?;
+                settings.timeout = settings.timeout.checked_sub(started.elapsed()).context("build timed out during preparation")?;
+                attempt_build(job, &settings, cached, &capture, cancelled.clone(), crate::attempts::Recorder::new(state, &attempt_id, &allowed)).await
+            }.await;
+            crate::attempts::finish(state, &attempt_id, &result).await?;
+            if let Ok(result) = &result && result.status.success() {
+                roots::promote(state, &parent, job, &result.outputs).await?;
+            }
+            let retryable = match &result {
+                Ok(result) => result.retryable(),
+                Err(error) => crate::workers::profile_retryable(error),
+            };
+            if attempt == 1 && retryable {
+                capture.append(b"\n[muros: infrastructure error; retrying once]\n".to_vec()).await?;
+                tokio::select! { _ = cancelled.changed() => anyhow::bail!("build cancelled before retry"), _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
+            } else {
+                let result = result?;
+                ensure!(result.status.success(), "nix build exited with {}: {}", result.status, result.diagnostic);
+                return Ok(Outcome::Built(result.outputs, result.named_outputs, cached, reuse));
+            }
+        }
+        unreachable!()
+    }.await;
+    if let Err(error) = &result {
+        let error = format!("{error:#}");
+        let _ = capture
+            .append(format!("\n[muros: {error}]\n").into_bytes())
+            .await;
+    }
+    crate::logs::finish(state, &id, &capture).await?;
+    match result {
+        Ok(Outcome::Built(outputs, named_outputs, cached, reuse)) => {
+            if reuse {
+                job::Entity::update_many()
+                    .col_expr(job::Column::CacheStatus, Expr::value("local"))
+                    .filter(job::Column::Id.eq(&job.id))
+                    .exec(&state.db)
+                    .await?;
+            }
+            if crate::publishing::enqueue(state, &parent, job, &id, named_outputs, cached).await? {
+                return Ok(());
+            }
+            terminal(
+                state,
+                &job.id,
+                if cached { "cached" } else { "succeeded" },
+                None,
+                Some(outputs),
+            )
+            .await?;
+        }
+        Ok(Outcome::ReusedFailure(source)) => {
+            let cancelled = *cancelled.borrow();
+            reuse::finish_failure(state, *source, &id, cancelled).await?;
+        }
+        Err(error) => {
+            terminal(
+                state,
+                &job.id,
+                if *cancelled.borrow() {
+                    "skipped"
+                } else {
+                    "failed"
+                },
+                Some(&format!("{error:#}")),
+                None,
+            )
+            .await?
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_build(
+    state: &AppState,
+    job: &job::Model,
+    cached: bool,
+    out_link: std::path::PathBuf,
+    cancelled: watch::Receiver<bool>,
+    attempt: &str,
+) -> Result<(
+    tempfile::TempDir,
+    BuildSettings,
+    std::collections::BTreeSet<String>,
+)> {
+    let expected = if cached {
+        None
+    } else {
+        let requirements = job_eval::Entity::find_by_id(&job.id)
+            .one(&state.db)
+            .await?
+            .map(|row| serde_json::from_value::<muros::eval::EvalJob>(row.raw))
+            .transpose()?
+            .map(|job| job.extra_value.required_system_features)
+            .unwrap_or_default();
+        let binding = crate::workers::bindings(state).await?.into_iter().find(|binding|
+            binding.machine.systems.contains(&job.system) && requirements.is_subset(&binding.machine.features))
+            .context(format!("no enabled, execution-verified builder for {} with required features {:?}; register and probe a worker", job.system, requirements))?;
+        crate::workers::verify_profile(state, &binding, cancelled.clone())
+            .await
+            .with_context(|| format!("checking enrolled worker {}", binding.machine.name))?;
+        Some(binding)
+    };
+    let _guard = state.builders_lock.lock().await;
+    ensure!(!*cancelled.borrow(), "build cancelled before dispatch");
+    let directory = tempfile::tempdir_in(&state.config.state.path)?;
+    let machines = directory.path().join("machines");
+    let mut text = String::new();
+    let mut allowed = std::collections::BTreeSet::new();
+    let mut dispatch = crate::attempts::evidence(&[], None)?;
+    if let Some(expected) = expected {
+        let bindings = crate::workers::bindings(state).await?;
+        let selected = bindings
+            .iter()
+            .find(|binding| {
+                binding.machine.name == expected.machine.name
+                    && binding.profile == expected.profile
+                    && binding.machine.systems.contains(&job.system)
+                    && crate::workers::fingerprint(&binding.machine, &job.system).ok()
+                        == crate::workers::fingerprint(&expected.machine, &job.system).ok()
+            })
+            .context("worker enrollment changed during profile check; dispatch refused")?;
+        let key = builders::prepare_key(state)
+            .await?
+            .context("builder SSH key is not configured")?;
+        for binding in &bindings {
+            if let Some(line) = binding
+                .machine
+                .machine_line_for(&key, Some(&binding.profile.program(false)?))?
+            {
+                allowed.insert(line.split_whitespace().next().unwrap().to_owned());
+                text.push_str(&line);
+            }
+        }
+        dispatch = crate::attempts::evidence(&bindings, Some(&selected.machine.name))?;
+        job::Entity::update_many()
+            .col_expr(
+                job::Column::Builder,
+                Expr::value(selected.machine.name.clone()),
+            )
+            .filter(job::Column::Id.eq(&job.id))
+            .exec(&state.db)
+            .await?;
+    }
+    builders::atomic_write(&machines, text.as_bytes()).await?;
+    crate::attempts::prepared(state, attempt, dispatch).await?;
+    Ok((
+        directory,
+        BuildSettings {
+            machines,
+            out_link: Some(out_link),
+            timeout: state.config.build.timeout,
+            max_silent_time: state.config.build.max_silent_time,
+            extra_substituters: state.config.build.extra_substituters.clone(),
+        },
+        allowed,
+    ))
+}
+
+async fn attempt_build(
+    job: &job::Model,
+    settings: &BuildSettings,
+    cached: bool,
+    log: &Arc<LiveLog>,
+    cancelled: watch::Receiver<bool>,
+    mut recorder: crate::attempts::Recorder<'_>,
+) -> Result<muros::build::BuildResult> {
+    let command = muros::build::command(&job.drv_path, settings, cached)?;
+    let (sender, mut receiver) = mpsc::channel(4);
+    let (observations, mut observed) = mpsc::channel(4);
+    let build = muros::build::run_observed(command, settings, sender, cancelled, observations);
+    tokio::pin!(build);
+    let mut done = None;
+    let mut logs_open = true;
+    let mut observations_open = true;
+    let mut flush = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            result = &mut build, if done.is_none() => { done = Some(result); }
+            bytes = receiver.recv(), if logs_open => match bytes { Some(bytes) => log.append(bytes).await?, None => logs_open = false },
+            observation = observed.recv(), if observations_open => match observation { Some(event) => recorder.record(event).await?, None => observations_open = false },
+            _ = flush.tick() => log.flush().await?,
+        }
+        if !logs_open
+            && !observations_open
+            && let Some(result) = done.take()
+        {
+            return result;
+        }
+    }
+}
+
+async fn terminal(
+    state: &AppState,
+    id: &str,
+    status: &str,
+    error: Option<&str>,
+    outputs: Option<Vec<String>>,
+) -> Result<()> {
+    let mut update = job::Entity::update_many()
+        .col_expr(job::Column::Status, Expr::value(status))
+        .col_expr(job::Column::Error, Expr::value(error))
+        .col_expr(job::Column::FinishedAt, Expr::value(database::now()));
+    if let Some(outputs) = outputs {
+        update = update.col_expr(
+            job::Column::Outputs,
+            Expr::value(serde_json::to_value(outputs)?),
+        );
+    }
+    update
+        .filter(job::Column::Id.eq(id))
+        .filter(job::Column::Status.eq("building"))
+        .exec(&state.db)
+        .await?;
+    Ok(())
+}
+
+pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
+    let _guard = state.run_control.lock().await;
+    let Some(parent) = run::Entity::find_by_id(id).one(&state.db).await? else {
+        return roots::cleanup_run(state, id).await;
+    };
+    if !matches!(parent.status.as_str(), "building" | "cancelled") {
+        return Ok(());
+    }
+    let jobs = job::Entity::find()
+        .filter(job::Column::RunId.eq(id))
+        .all(&state.db)
+        .await?;
+    if jobs
+        .iter()
+        .any(|job| matches!(job.status.as_str(), "queued" | "building"))
+    {
+        return Ok(());
+    }
+    if parent.status == "building" {
+        let explicit_empty = parent
+            .config
+            .get("recipes")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty);
+        let status = if (!jobs.is_empty() || explicit_empty)
+            && jobs
+                .iter()
+                .all(|job| matches!(job.status.as_str(), "succeeded" | "cached"))
+        {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        let tx = state.db.begin().await?;
+        run::Entity::update_many()
+            .col_expr(run::Column::Status, Expr::value(status))
+            .col_expr(run::Column::FinishedAt, Expr::value(database::now()))
+            .filter(run::Column::Id.eq(id))
+            .filter(run::Column::Status.eq("building"))
+            .exec(&tx)
+            .await?;
+        crate::forge::status::record(state, &tx, id, false).await?;
+        tx.commit().await?;
+    }
+    roots::cleanup_run(state, id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn panicked_workers_release_slots_close_logs_and_do_not_lose_other_completions()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut config = crate::config::Config::default();
+        config.state.path = directory.path().join("state");
+        config.build.gc_roots = directory.path().join("roots");
+        config.database.url = "sqlite::memory:".into();
+        let state = AppState::new(config).await?;
+        let repo = database::add_repo(&state.db, serde_json::from_value(serde_json::json!({"url":"https://example.org/team/project", "owner":"team", "name":"project"}))?, "test").await?;
+        let parent = crate::pipeline::enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        run::Entity::update_many()
+            .col_expr(run::Column::Status, Expr::value("building"))
+            .filter(run::Column::Id.eq(&parent))
+            .exec(&state.db)
+            .await?;
+        let path = directory.path().join("state/logs/panic");
+        let live = state.logs.create("panic", path.clone(), 1024).await?;
+        live.append(b"before panic".to_vec()).await?;
+        log::ActiveModel {
+            id: Set("panic".into()),
+            path: Set(path.to_string_lossy().into_owned()),
+            size: Set(0),
+            truncated: Set(false),
+        }
+        .insert(&state.db)
+        .await?;
+        let (_, mut subscriber) = live.subscribe().await?;
+        let mut tasks = JoinSet::new();
+        let mut active = HashMap::new();
+        for id in ["panic", "other"] {
+            job::ActiveModel {
+                id: Set(id.into()),
+                run_id: Set(parent.clone()),
+                attr: Set(id.into()),
+                system: Set("x86_64-linux".into()),
+                drv_path: Set(format!("/nix/store/{}-{id}.drv", "0".repeat(32))),
+                outputs: Set(Value::Null),
+                cache_status: Set("notBuilt".into()),
+                status: Set("building".into()),
+                builder: Set(None),
+                started_at: Set(Some(database::now())),
+                finished_at: Set(None),
+                log_id: Set((id == "panic").then(|| "panic".into())),
+                error: Set(None),
+                attempts: Set(1),
+            }
+            .insert(&state.db)
+            .await?;
+            let task = if id == "panic" {
+                tasks.spawn(async { panic!("fixture worker panic") })
+            } else {
+                tasks.spawn(async { ("other".into(), Err(anyhow::anyhow!("controlled failure"))) })
+            };
+            let (cancel, _) = watch::channel(false);
+            active.insert(
+                id.into(),
+                Active {
+                    run: parent.clone(),
+                    drv: id.into(),
+                    cancel,
+                    task: task.id(),
+                },
+            );
+        }
+        while let Some(result) = tasks.join_next().await {
+            complete(&state, &mut active, result).await;
+        }
+        assert!(active.is_empty());
+        for id in ["panic", "other"] {
+            let job = job::Entity::find_by_id(id).one(&state.db).await?.unwrap();
+            assert_eq!(job.status, "failed");
+            assert!(job.error.unwrap().contains(if id == "panic" {
+                "fixture worker panic"
+            } else {
+                "controlled failure"
+            }));
+        }
+        assert!(matches!(
+            subscriber.recv().await?,
+            crate::logs::Event::Closed
+        ));
+        assert!(state.logs.snapshot("panic", &path).await?.metadata.closed);
+        assert_eq!(
+            run::Entity::find_by_id(parent)
+                .one(&state.db)
+                .await?
+                .unwrap()
+                .status,
+            "failed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rotates_runs_without_reordering_jobs_or_duplicating_active_derivations() {
+        fn run(id: &str) -> run::Model {
+            run::Model {
+                id: id.into(),
+                repo_id: "r".into(),
+                branch: "main".into(),
+                commit: "a".repeat(40),
+                tree_hash: None,
+                status: "building".into(),
+                created_at: 0,
+                started_at: None,
+                finished_at: None,
+                eval_log_id: None,
+                config: Value::Null,
+                error: None,
+            }
+        }
+        fn job(run: &str, id: &str) -> job::Model {
+            job::Model {
+                id: id.into(),
+                run_id: run.into(),
+                attr: id.into(),
+                system: "x86_64-linux".into(),
+                drv_path: id.into(),
+                outputs: Value::Null,
+                cache_status: "notBuilt".into(),
+                status: "queued".into(),
+                builder: None,
+                started_at: None,
+                finished_at: None,
+                log_id: None,
+                error: None,
+                attempts: 0,
+            }
+        }
+        let runs = vec![run("a"), run("b")];
+        let mut jobs = vec![
+            job("a", "a1"),
+            job("a", "a2"),
+            job("b", "b1"),
+            job("b", "b2"),
+        ];
+        let mut rotation = Rotation::default();
+        let mut order = Vec::new();
+        while let Some(next) = rotation.next(&runs, &jobs, &HashSet::new()) {
+            let id = next.id.clone();
+            jobs.retain(|job| job.id != id);
+            order.push(id);
+        }
+        assert_eq!(order, ["a1", "b1", "a2", "b2"]);
+        assert!(
+            rotation
+                .next(
+                    &runs,
+                    &[job("a", "blocked")],
+                    &HashSet::from(["blocked".into()])
+                )
+                .is_none()
+        );
+        assert!(
+            rotation
+                .next(
+                    &runs,
+                    &[job("a", "blocked"), job("a", "later")],
+                    &HashSet::from(["blocked".into()])
+                )
+                .is_none()
+        );
+    }
+}

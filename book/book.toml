@@ -1,0 +1,13 @@
+[book]
+title = "Muros"
+description = "Remote Nix builds, publication, and administration"
+language = "en"
+src = "src"
+
+[build]
+build-dir = "../target/book"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+

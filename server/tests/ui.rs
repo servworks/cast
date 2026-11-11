@@ -1,0 +1,647 @@
+use std::{net::SocketAddr, sync::Arc};
+
+use anyhow::Result;
+use axum::{
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::{Request, StatusCode},
+    response::Response,
+};
+use muros_server::{
+    AppState,
+    api::router,
+    config::{Config, Proxy},
+    database::{
+        self,
+        entities::{job, job_runtime, log, run, token},
+    },
+    logs::LiveLog,
+};
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use serde_json::json;
+use tower::ServiceExt;
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    state: AppState,
+    log: Arc<LiveLog>,
+}
+impl Fixture {
+    async fn new() -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let mut config = Config::default();
+        config.state.path = root.path().into();
+        config.build.gc_roots = root.path().join("roots");
+        config.build.ssh_key_runtime_dir = root.path().join("ssh");
+        config.database.url = format!("sqlite://{}?mode=rwc", root.path().join("ui.db").display());
+        if let Ok(base) = std::env::var("MUROS_TEST_UI_POSTGRES") {
+            use sea_orm::{ConnectionTrait, Database, Statement};
+            let db = Database::connect(&base).await?;
+            let schema = format!("ui_test_{}", uuid::Uuid::new_v4().simple());
+            db.execute(Statement::from_string(
+                db.get_database_backend(),
+                format!("CREATE SCHEMA {schema}"),
+            ))
+            .await?;
+            db.close().await?;
+            let mut url = url::Url::parse(&base)?;
+            url.query_pairs_mut()
+                .append_pair("options", &format!("-c search_path={schema}"));
+            config.database.url = url.into();
+        }
+        let secret = root.path().join("secret");
+        std::fs::write(&secret, [42; 32])?;
+        config.token.hs256_secret_file = Some(secret);
+        config.auth.proxy = Some(Proxy {
+            header: "x-user".into(),
+            groups_header: "x-groups".into(),
+            trusted_proxies: vec!["127.0.0.1".parse()?],
+            admin_group: "admin".into(),
+        });
+        let state = AppState::new(config).await?;
+        let repo = database::add_repo(&state.db, serde_json::from_value(json!({"url":"https://example.org/team/project.git","owner":"team","name":"project"}))?, "fixture").await?;
+        let now = database::now();
+        let path = root.path().join("logs/fixture");
+        let live = state
+            .logs
+            .create("log", path.clone(), 8 * 1024 * 1024)
+            .await?;
+        live.append(b"building checks.example\n<script>alert('log')</script>\n".to_vec())
+            .await?;
+        log::ActiveModel {
+            id: Set("log".into()),
+            path: Set(path.display().to_string()),
+            size: Set(0),
+            truncated: Set(false),
+        }
+        .insert(&state.db)
+        .await?;
+        run::ActiveModel {
+            id: Set("run".into()),
+            repo_id: Set(repo.id),
+            branch: Set("main".into()),
+            commit: Set("a".repeat(40)),
+            tree_hash: Set(None),
+            status: Set("failed".into()),
+            created_at: Set(now),
+            started_at: Set(Some(now - 16000)),
+            finished_at: Set(Some(now)),
+            eval_log_id: Set(Some("log".into())),
+            config: Set(json!({})),
+            error: Set(Some("<img src=x onerror=alert('run')>".into())),
+        }
+        .insert(&state.db)
+        .await?;
+        job::ActiveModel {
+            id: Set("job".into()),
+            run_id: Set("run".into()),
+            attr: Set("checks.example".into()),
+            system: Set("x86_64-linux".into()),
+            drv_path: Set("/nix/store/00000000000000000000000000000000-example.drv".into()),
+            outputs: Set(json!({})),
+            cache_status: Set("notBuilt".into()),
+            status: Set("failed".into()),
+            builder: Set(None),
+            started_at: Set(Some(now - 15000)),
+            finished_at: Set(Some(now)),
+            log_id: Set(Some("log".into())),
+            error: Set(Some("Build exited with status 1".into())),
+            attempts: Set(1),
+        }
+        .insert(&state.db)
+        .await?;
+        job_runtime::ActiveModel {
+            id: Set("job".into()),
+            ordinal: Set(0),
+            cancel_requested: Set(false),
+        }
+        .insert(&state.db)
+        .await?;
+        Ok(Self {
+            _root: root,
+            state,
+            log: live,
+        })
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        form: &[(&str, &str)],
+    ) -> Result<Response> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost:8090")
+            .header("content-type", "application/x-www-form-urlencoded");
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form.iter().copied())
+            .finish();
+        let mut req = req.body(Body::from(body))?;
+        req.extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?));
+        Ok(router(self.state.clone()).oneshot(req).await?)
+    }
+
+    async fn session(&self) -> Result<(String, String)> {
+        let response = self
+            .request(
+                "GET",
+                "/",
+                &[("x-user", "alice"), ("x-groups", "admin")],
+                &[],
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()["set-cookie"]
+            .to_str()?
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let text = body(response).await?;
+        let csrf = text
+            .split("name=\"csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned();
+        Ok((cookie, csrf))
+    }
+}
+
+async fn body(response: Response) -> Result<String> {
+    Ok(String::from_utf8(
+        to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await?
+            .to_vec(),
+    )?)
+}
+
+#[tokio::test]
+async fn public_pages_escape_content_and_hide_controls() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    for path in [
+        "/",
+        "/repos/team/project",
+        "/runs/run",
+        "/jobs/job/log",
+        "/runs/run/log",
+        "/builders",
+        "/settings",
+    ] {
+        let response = fixture.request("GET", path, &[], &[]).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(
+            response.headers()["content-security-policy"]
+                .to_str()?
+                .contains("frame-ancestors 'none'")
+        );
+        assert!(response.headers().get("set-cookie").is_none());
+        let text = body(response).await?;
+        assert!(text.contains("Sign in"));
+        assert!(!text.contains("<form"), "{path}");
+        assert!(!text.contains("<img"));
+    }
+    let text = body(fixture.request("GET", "/runs/run", &[], &[]).await?).await?;
+    assert!(text.contains("&#60;img"));
+    let notfound = fixture.request("GET", "/runs/missing", &[], &[]).await?;
+    assert_eq!(notfound.status(), StatusCode::NOT_FOUND);
+    assert!(body(notfound).await?.contains("does not exist"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn forms_enforce_session_origin_role_and_confirmation() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (cookie, csrf) = fixture.session().await?;
+    let path = "/actions/repos/team/project/toggle";
+    let fields = [("csrf", csrf.as_str()), ("enabled", "false")];
+    for (headers, expected) in [
+        (vec![], StatusCode::UNAUTHORIZED),
+        (vec![("cookie", cookie.as_str())], StatusCode::UNAUTHORIZED),
+        (
+            vec![
+                ("x-user", "alice"),
+                ("x-groups", "admin"),
+                ("origin", "http://localhost:8090"),
+            ],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            vec![
+                ("x-user", "alice"),
+                ("x-groups", "admin"),
+                ("cookie", cookie.as_str()),
+                ("origin", "https://evil.example"),
+            ],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            vec![
+                ("x-user", "alice"),
+                ("x-groups", "users"),
+                ("cookie", cookie.as_str()),
+                ("origin", "http://localhost:8090"),
+            ],
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            fixture
+                .request("POST", path, &headers, &fields)
+                .await?
+                .status(),
+            expected
+        );
+    }
+    let headers = [
+        ("x-user", "alice"),
+        ("x-groups", "admin"),
+        ("cookie", cookie.as_str()),
+        ("origin", "http://localhost:8090"),
+    ];
+    assert_eq!(
+        fixture
+            .request(
+                "POST",
+                path,
+                &headers,
+                &[("csrf", "wrong"), ("enabled", "false")]
+            )
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        fixture
+            .request("POST", path, &headers, &fields)
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert!(
+        !database::find_repo(&fixture.state.db, "team", "project")
+            .await?
+            .unwrap()
+            .enabled
+    );
+    let remove = "/actions/repos/team/project/remove";
+    assert_eq!(
+        fixture
+            .request(
+                "POST",
+                remove,
+                &headers,
+                &[("csrf", &csrf), ("confirm", "wrong")]
+            )
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        database::find_repo(&fixture.state.db, "team", "project")
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn form_controls_use_the_existing_restart_and_builder_services() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (cookie, csrf) = fixture.session().await?;
+    let headers = [
+        ("x-user", "alice"),
+        ("x-groups", "admin"),
+        ("cookie", cookie.as_str()),
+        ("origin", "http://localhost:8090"),
+    ];
+    assert_eq!(
+        fixture
+            .request(
+                "POST",
+                "/actions/jobs/job/restart",
+                &headers,
+                &[("csrf", &csrf)]
+            )
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        job::Entity::find_by_id("job")
+            .one(&fixture.state.db)
+            .await?
+            .unwrap()
+            .status,
+        "queued"
+    );
+    assert_eq!(
+        fixture
+            .request(
+                "POST",
+                "/actions/runs/run/restart",
+                &headers,
+                &[("csrf", &csrf)]
+            )
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fixture
+            .request(
+                "POST",
+                "/actions/runs/run/cancel",
+                &headers,
+                &[("csrf", &csrf)]
+            )
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let fields = [
+        ("csrf", csrf.as_str()),
+        ("name", "remote"),
+        ("address", "localhost:22"),
+        ("user", "nix-ssh"),
+        ("jobs", "2"),
+        ("speed", "1"),
+        ("features", "kvm"),
+        ("systems", "x86_64-linux"),
+        ("host_key", ""),
+        ("enabled", "false"),
+    ];
+    assert_eq!(
+        fixture
+            .request("POST", "/actions/builders/save", &headers, &fields)
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let builder = muros_server::builders::get(&fixture.state, "remote")
+        .await?
+        .unwrap();
+    assert_eq!(builder.jobs, 2);
+    assert!(builder.systems.contains("x86_64-linux"));
+    assert!(!builder.enabled);
+    assert_eq!(
+        fixture
+            .request(
+                "POST",
+                "/actions/builders/remote/remove",
+                &headers,
+                &[("csrf", &csrf), ("confirm", "remote")]
+            )
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert!(
+        muros_server::builders::get(&fixture.state, "remote")
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tokens_are_scoped_not_stored_and_revocable() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (cookie, csrf) = fixture.session().await?;
+    let headers = [
+        ("x-user", "alice"),
+        ("x-groups", "admin"),
+        ("cookie", cookie.as_str()),
+        ("origin", "http://localhost:8090"),
+    ];
+    let fields = [
+        ("csrf", csrf.as_str()),
+        ("name", "test"),
+        ("subject", "automation"),
+        ("scope", "team/*"),
+        ("permission", "control"),
+        ("days", "1"),
+    ];
+    let response = fixture
+        .request("POST", "/actions/tokens/issue", &headers, &fields)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = body(response).await?;
+    let encoded = text
+        .split("\n\neyJ")
+        .nth(1)
+        .unwrap()
+        .split('<')
+        .next()
+        .unwrap();
+    let encoded = format!("eyJ{encoded}");
+    let claims = fixture.state.token_key.as_ref().unwrap().verify(&encoded)?;
+    assert!(claims.allows("team/project", muros_token::Permission::Control));
+    assert!(!claims.allows("other/project", muros_token::Permission::Control));
+    assert!(!claims.is_server_admin());
+    let rows = token::Entity::find().all(&fixture.state.db).await?;
+    assert_eq!(rows.len(), 1);
+    assert!(!serde_json::to_string(&rows)?.contains(&encoded));
+    let bearer = format!("Bearer {encoded}");
+    assert_eq!(
+        fixture
+            .request(
+                "POST",
+                "/actions/tokens/issue",
+                &[("authorization", &bearer)],
+                &fields
+            )
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        fixture
+            .request(
+                "POST",
+                &format!("/actions/tokens/{}/revoke", claims.jti),
+                &headers,
+                &[("csrf", &csrf)]
+            )
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        fixture
+            .request("GET", "/auth/me", &[("authorization", &bearer)], &[])
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_run_is_deterministic_and_page_input_is_bounded() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let original = run::Entity::find_by_id("run")
+        .one(&fixture.state.db)
+        .await?
+        .unwrap();
+    let mut newer: run::ActiveModel = original.into();
+    newer.id = Set("z-run".into());
+    newer.commit = Set("b".repeat(40));
+    newer.status = Set("succeeded".into());
+    newer.insert(&fixture.state.db).await?;
+    let text = body(fixture.request("GET", "/", &[], &[]).await?).await?;
+    assert!(text.contains("succeeded"));
+    assert!(!text.contains("failed"));
+    assert_eq!(
+        fixture
+            .request("GET", "/?page=10001", &[], &[])
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        body(fixture.request("GET", "/?page=1", &[], &[]).await?)
+            .await?
+            .contains("Previous")
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the Nix dev shell and Chromium; run make test-ui"]
+async fn browser_ui() -> Result<()> {
+    let mut fixture = Fixture::new().await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    Arc::make_mut(&mut fixture.state.config).api_endpoint = format!("http://{address}/").parse()?;
+    let finish = fixture.log.clone();
+    let app = router(fixture.state.clone())
+        .route(
+            "/oauth2/sign_out",
+            axum::routing::get(|| async { "Signed out of fixture proxy" }),
+        )
+        .route(
+            "/fixture/finish",
+            axum::routing::post(move || {
+                let live = finish.clone();
+                async move {
+                    live.append(vec![0xe2, 0x82]).await.unwrap();
+                    live.append(vec![0xac]).await.unwrap();
+                    live.close().await.unwrap();
+                    StatusCode::OK
+                }
+            }),
+        );
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    });
+    let live = fixture.log.clone();
+    let streamer = tokio::spawn(async move {
+        for count in 0..300 {
+            live.append(format!("building step {count}\n").into_bytes())
+                .await?;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        live.close().await?;
+        anyhow::Ok(())
+    });
+    let result = tokio::process::Command::new(std::env::var("MUROS_TEST_NODE")?)
+        .arg("../tests/ui-browser.cjs")
+        .env("MUROS_UI_URL", format!("http://{address}"))
+        .kill_on_drop(true)
+        .status()
+        .await;
+    streamer.abort();
+    server.abort();
+    let _ = streamer.await;
+    let _ = server.await;
+    assert!(result?.success(), "browser checks failed");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the Nix shell Chromium and Python runtimes"]
+async fn hive_parity() -> Result<()> {
+    let mut fixture = Fixture::new().await?;
+    let source = fixture._root.path().join("trigger-source");
+    std::fs::create_dir(&source)?;
+    for args in [
+        vec!["init", "-b", "main"],
+        vec![
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "test:trigger source",
+        ],
+    ] {
+        let status = muros::git::Git::default()
+            .command()
+            .arg("-C")
+            .arg(&source)
+            .args(args)
+            .status()
+            .await?;
+        anyhow::ensure!(status.success(), "trigger source setup failed");
+    }
+    use sea_orm::{ColumnTrait, QueryFilter, sea_query::Expr};
+    database::entities::repo::Entity::update_many()
+        .col_expr(
+            database::entities::repo::Column::Url,
+            Expr::value(url::Url::from_directory_path(&source).unwrap().to_string()),
+        )
+        .filter(database::entities::repo::Column::Owner.eq("team"))
+        .exec(&fixture.state.db)
+        .await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let key = fixture._root.path().join("builder-key");
+    std::fs::write(&key, "fixture-key")?;
+    let config = Arc::make_mut(&mut fixture.state.config);
+    config.api_endpoint = "http://127.0.0.1:18091/".parse()?;
+    config.auth.proxy.as_mut().unwrap().header = "X-Forwarded-Preferred-Username".into();
+    config.auth.proxy.as_mut().unwrap().groups_header = "X-Forwarded-Groups".into();
+    config.build.ssh_key_file = Some(key);
+    let app = router(fixture.state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    });
+    let result = tokio::process::Command::new(std::env::var("MUROS_TEST_NODE")?)
+        .arg("../tests/hive-parity.cjs")
+        .env("CI_API", format!("http://{address}"))
+        .env("CI_DATABASE", fixture._root.path().join("ui.db"))
+        .env(
+            "CI_TRIGGER_HEAD",
+            muros::git::Git::default().head(&source).await?,
+        )
+        .kill_on_drop(true)
+        .status()
+        .await;
+    server.abort();
+    let _ = server.await;
+    assert!(result?.success(), "original Hive parity checks failed");
+    Ok(())
+}

@@ -1,0 +1,13 @@
+[package]
+name = "muros-token"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+glob.workspace = true
+jsonwebtoken.workspace = true
+serde.workspace = true
+uuid.workspace = true

@@ -1,0 +1,1206 @@
+use std::{collections::BTreeMap, time::Duration};
+
+use anyhow::Result;
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use muros_server::{AppState, api::router, config::Config, database::entities::token};
+use muros_token::{Access, Permissions};
+use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+async fn app() -> Result<(tempfile::TempDir, AppState)> {
+    let root = tempfile::tempdir()?;
+    let secret = root.path().join("token-secret");
+    std::fs::write(&secret, [42; 32])?;
+    let mut config = Config::default();
+    config.database.url = "sqlite::memory:".into();
+    config.state.path = root.path().into();
+    config.build.gc_roots = root.path().join("persistent-roots");
+    config.token.hs256_secret_file = Some(secret);
+    Ok((root, AppState::new(config).await?))
+}
+
+async fn issue(
+    state: &AppState,
+    pattern: &str,
+    permissions: Permissions,
+) -> Result<(String, String)> {
+    let (encoded, claims) = state.token_key.as_ref().unwrap().issue(
+        "tester".into(),
+        Duration::from_secs(60),
+        Access {
+            repos: BTreeMap::from([(pattern.to_owned(), permissions)]),
+        },
+    )?;
+    token::ActiveModel {
+        id: Set(claims.jti.clone()),
+        name: Set("test".into()),
+        subject: Set(claims.sub),
+        scopes: Set(serde_json::to_value(&claims.access)?),
+        expiry: Set(claims.exp as i64),
+        issued_by: Set("test".into()),
+        revoked: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+    Ok((encoded, claims.jti))
+}
+
+fn request(method: &str, path: &str, token: Option<&str>, body: Value) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost:8090")
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    request.body(Body::from(body.to_string())).unwrap()
+}
+
+fn new_repo() -> Value {
+    json!({"url": "https://example.org/team/project.git", "owner": "team", "name": "project"})
+}
+
+#[tokio::test]
+async fn repository_rules_require_scoped_admin_and_validate_all_fields() -> Result<()> {
+    let (_root, state) = app().await?;
+    muros_server::database::add_repo(&state.db, serde_json::from_value(new_repo())?, "fixture")
+        .await?;
+    let (admin, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (control, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            control: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (other, _) = issue(
+        &state,
+        "other/*",
+        Permissions {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let app = router(state.clone());
+    let path = "/api/v1/repos/team/project/settings";
+    let config = json!({"trigger":{"mode":"tag", "branches":["main"], "tags":["v*"], "paths_ignore":["docs/**"]},
+        "cache":{"pin":true, "pin_name":"{name}-{system}"}});
+    for method in ["GET", "PUT"] {
+        for (token, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(control.as_str()), StatusCode::FORBIDDEN),
+            (Some(other.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(request(method, path, token, config.clone()))
+                    .await?
+                    .status(),
+                expected
+            );
+        }
+    }
+    for invalid in [
+        json!({"trigger":{"mode":"tag", "tags":[]}}),
+        json!({"trigger":{"typo":true}}),
+        json!({"trigger":{"paths":["../secret"]}}),
+        json!({"trigger":{"branches":["["]}}),
+        json!({"cache":{"pin":true,"pin_name":"../bad"}}),
+        json!({"other":false}),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(request("PUT", path, Some(&admin), invalid))
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let response = app
+        .clone()
+        .oneshot(request("PUT", path, Some(&admin), config))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+    assert_eq!(result["config"]["trigger"]["mode"], "tag");
+    assert_eq!(result["config"]["cache"]["pin"], true);
+    assert!(result["effective"].is_null());
+    let response = app
+        .oneshot(request("GET", path, Some(&admin), json!({})))
+        .await?;
+    let result: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+    assert_eq!(result["config"]["trigger"]["tags"], json!(["v*"]));
+    Ok(())
+}
+
+async fn commit_trigger_source(path: &std::path::Path, initialize: bool) -> Result<String> {
+    if initialize {
+        std::fs::create_dir_all(path)?;
+    }
+    let commands: Vec<Vec<&str>> = if initialize {
+        vec![
+            vec!["init", "-b", "main"],
+            vec!["commit", "--allow-empty", "-m", "test:manual trigger"],
+        ]
+    } else {
+        vec![vec![
+            "commit",
+            "--allow-empty",
+            "-m",
+            "test:new trigger head",
+        ]]
+    };
+    for args in commands {
+        let status = muros::git::Git::default()
+            .command()
+            .arg("-C")
+            .arg(path)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()
+            .await?;
+        anyhow::ensure!(status.success(), "trigger Git fixture failed");
+    }
+    muros::git::Git::default().head(path).await
+}
+
+#[tokio::test]
+async fn manual_trigger_resolves_head_deduplicates_and_restarts_terminal_runs() -> Result<()> {
+    use muros_server::database::{
+        self,
+        entities::{repo, run, run_policy},
+    };
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter, sea_query::Expr};
+    let (root, state) = app().await?;
+    let source = root.path().join("source");
+    let head = commit_trigger_source(&source, true).await?;
+    let repository = database::add_repo(&state.db, serde_json::from_value(json!({
+        "url": url::Url::from_directory_path(&source).unwrap().as_str(), "owner":"team", "name":"project"
+    }))?, "fixture").await?;
+    let (token, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            control: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let app = router(state.clone());
+    let path = "/api/v1/repos/team/project/trigger";
+    let (a, b) = tokio::join!(
+        app.clone()
+            .oneshot(request("POST", path, Some(&token), json!({}))),
+        app.clone()
+            .oneshot(request("POST", path, Some(&token), json!({})))
+    );
+    let mut actions = Vec::new();
+    for response in [a?, b?] {
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+        actions.push(value["action"].as_str().unwrap().to_owned());
+    }
+    actions.sort();
+    assert_eq!(actions, ["active", "queued"]);
+    assert_eq!(run::Entity::find().count(&state.db).await?, 1);
+    let first = run::Entity::find().one(&state.db).await?.unwrap();
+    assert_eq!(first.commit, head);
+    assert!(
+        !run_policy::Entity::find_by_id(&first.id)
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .reuse_failures
+    );
+    run::Entity::update_many()
+        .col_expr(run::Column::Status, Expr::value("failed"))
+        .filter(run::Column::Id.eq(&first.id))
+        .exec(&state.db)
+        .await?;
+    let response = app
+        .clone()
+        .oneshot(request("POST", path, Some(&token), json!({})))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+    assert_eq!(value["action"], "restarted");
+    assert_eq!(value["run_id"], first.id);
+    let new_head = commit_trigger_source(&source, false).await?;
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            path,
+            Some(&token),
+            json!({"commit":head,"url":"file:///untrusted"}),
+        ))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let runs = run::Entity::find().all(&state.db).await?;
+    assert_eq!(runs.len(), 2);
+    assert!(
+        runs.iter()
+            .any(|r| r.commit == new_head && r.status == "queued")
+    );
+    assert!(
+        runs.iter()
+            .any(|r| r.id == first.id && r.status == "cancelled")
+    );
+    repo::Entity::update_many()
+        .col_expr(repo::Column::Enabled, Expr::value(false))
+        .filter(repo::Column::Id.eq(repository.id))
+        .exec(&state.db)
+        .await?;
+    assert_eq!(
+        app.oneshot(request("POST", path, Some(&token), json!({})))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(run::Entity::find().count(&state.db).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_trigger_rejects_wrong_scope_missing_branch_and_failed_fetch() -> Result<()> {
+    use muros_server::database::{
+        self,
+        entities::{repo, run},
+    };
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter, sea_query::Expr};
+    let (root, state) = app().await?;
+    let source = root.path().join("source");
+    commit_trigger_source(&source, true).await?;
+    let repository = database::add_repo(&state.db, serde_json::from_value(json!({
+        "url":url::Url::from_directory_path(&source).unwrap().as_str(), "owner":"team", "name":"project", "default_branch":"missing"
+    }))?, "fixture").await?;
+    let (control, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            control: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (other, _) = issue(
+        &state,
+        "other/*",
+        Permissions {
+            control: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (read, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            read: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let app = router(state.clone());
+    let path = "/api/v1/repos/team/project/trigger";
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(other.as_str()), StatusCode::FORBIDDEN),
+        (Some(read.as_str()), StatusCode::FORBIDDEN),
+        (Some(control.as_str()), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(request("POST", path, token, json!({})))
+                .await?
+                .status(),
+            expected
+        );
+    }
+    assert_eq!(
+        app.clone()
+            .oneshot(request("GET", path, Some(&control), json!({})))
+            .await?
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    repo::Entity::update_many()
+        .col_expr(repo::Column::DefaultBranch, Expr::value("main"))
+        .filter(repo::Column::Id.eq(repository.id))
+        .exec(&state.db)
+        .await?;
+    std::fs::remove_dir_all(source)?;
+    let response = app
+        .oneshot(request("POST", path, Some(&control), json!({})))
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let value: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+    assert_eq!(
+        value["error"],
+        "could not fetch the configured repository or resolve its rules; check repository settings"
+    );
+    assert_eq!(run::Entity::find().count(&state.db).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_run_control_and_framed_log_endpoints() -> Result<()> {
+    use muros_server::database::{
+        self,
+        entities::{job, job_restart, job_reuse, job_runtime, log, run, run_policy},
+    };
+    use sea_orm::{ColumnTrait, QueryFilter, sea_query::Expr};
+    let (root, state) = app().await?;
+    let repository =
+        database::add_repo(&state.db, serde_json::from_value(new_repo())?, "test").await?;
+    let run_id = muros_server::pipeline::enqueue(&state, &repository.id, "main", &"a".repeat(40))
+        .await?
+        .unwrap();
+    run::Entity::update_many()
+        .col_expr(run::Column::Status, Expr::value("building"))
+        .filter(run::Column::Id.eq(&run_id))
+        .exec(&state.db)
+        .await?;
+    let log_path = root.path().join("logs/example");
+    let live = state.logs.create("log", log_path.clone(), 1024).await?;
+    live.append(b"hello\n".to_vec()).await?;
+    live.close().await?;
+    log::ActiveModel {
+        id: Set("log".into()),
+        path: Set(log_path.to_string_lossy().into_owned()),
+        size: Set(6),
+        truncated: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+    run::Entity::update_many()
+        .col_expr(run::Column::EvalLogId, Expr::value("log"))
+        .filter(run::Column::Id.eq(&run_id))
+        .exec(&state.db)
+        .await?;
+    job::ActiveModel {
+        id: Set("job".into()),
+        run_id: Set(run_id.clone()),
+        attr: Set("checks.example".into()),
+        system: Set("x86_64-linux".into()),
+        drv_path: Set("/nix/store/00000000000000000000000000000000-example.drv".into()),
+        outputs: Set(json!({})),
+        cache_status: Set("notBuilt".into()),
+        status: Set("queued".into()),
+        builder: Set(None),
+        started_at: Set(None),
+        finished_at: Set(None),
+        log_id: Set(Some("log".into())),
+        error: Set(None),
+        attempts: Set(0),
+    }
+    .insert(&state.db)
+    .await?;
+    job_runtime::ActiveModel {
+        id: Set("job".into()),
+        ordinal: Set(0),
+        cancel_requested: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+    let (control, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            control: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (other, _) = issue(
+        &state,
+        "other/*",
+        Permissions {
+            control: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let router = router(state.clone());
+    let response = router
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/api/v1/runs/{run_id}/log"),
+            None,
+            Value::Null,
+        ))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await?.as_ref(),
+        b"hello\n"
+    );
+    let response = router
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/api/v1/runs/{run_id}/log/stream"),
+            None,
+            Value::Null,
+        ))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let eval_events = String::from_utf8(to_bytes(response.into_body(), 4096).await?.to_vec())?;
+    assert!(eval_events.contains("aGVsbG8K") && eval_events.contains("event: done\ndata: {}\n\n"));
+    let response = router
+        .clone()
+        .oneshot(request("GET", "/api/v1/jobs/job/log", None, Value::Null))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await?.as_ref(),
+        b"hello\n"
+    );
+    let response = router
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/jobs/job/log/stream",
+            None,
+            Value::Null,
+        ))
+        .await?;
+    let events = String::from_utf8(to_bytes(response.into_body(), 4096).await?.to_vec())?;
+    assert!(
+        events.contains("event: reset")
+            && events.contains("aGVsbG8K")
+            && events.contains("event: done"),
+        "{events}"
+    );
+    for (token, status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(other.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/api/v1/jobs/job/restart",
+                    token,
+                    Value::Null
+                ))
+                .await?
+                .status(),
+            status
+        );
+        for action in ["restart", "cancel"] {
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(request(
+                        "POST",
+                        &format!("/api/v1/runs/{run_id}/{action}"),
+                        token,
+                        Value::Null
+                    ))
+                    .await?
+                    .status(),
+                status
+            );
+        }
+    }
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/api/v1/runs/{run_id}/restart"),
+                Some(&control),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/jobs/job/restart",
+                Some(&control),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/api/v1/runs/{run_id}/cancel"),
+                Some(&control),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        job::Entity::find_by_id("job")
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .status,
+        "skipped"
+    );
+    assert!(
+        job_runtime::Entity::find_by_id("job")
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .cancel_requested
+    );
+    job_reuse::ActiveModel {
+        id: Set("job".into()),
+        source_run_id: Set("source-run".into()),
+        source_job_id: Set("source-job".into()),
+        source_log_id: Set(Some("source-log".into())),
+        source_finished_at: Set(123),
+        source_error: Set(Some("source failure".into())),
+    }
+    .insert(&state.db)
+    .await?;
+    let response = router
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/api/v1/runs/{run_id}/jobs"),
+            None,
+            Value::Null,
+        ))
+        .await?;
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+    assert_eq!(body[0]["reused_from"]["source_error"], "source failure");
+    let original_created = run::Entity::find_by_id(&run_id)
+        .one(&state.db)
+        .await?
+        .unwrap()
+        .created_at;
+    let mut sibling = job::Entity::find_by_id("job")
+        .one(&state.db)
+        .await?
+        .unwrap()
+        .into_active_model();
+    sibling.id = Set("sibling".into());
+    sibling.attr = Set("checks.sibling".into());
+    sibling.status = Set("cached".into());
+    let sibling = sibling.insert(&state.db).await?;
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/jobs/job/restart",
+                Some(&control),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert!(
+        job_restart::Entity::find_by_id("job")
+            .one(&state.db)
+            .await?
+            .is_some()
+    );
+    assert!(
+        job_reuse::Entity::find_by_id("job")
+            .one(&state.db)
+            .await?
+            .is_none()
+    );
+    assert!(
+        !run_policy::Entity::find_by_id(&run_id)
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .reuse_failures
+    );
+    assert_eq!(
+        job::Entity::find_by_id("job")
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .status,
+        "queued"
+    );
+    assert!(
+        !job_runtime::Entity::find_by_id("job")
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .cancel_requested
+    );
+    assert_eq!(
+        job::Entity::find_by_id("sibling").one(&state.db).await?,
+        Some(sibling)
+    );
+    let queued = run::Entity::find_by_id(&run_id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(queued.status, "queued");
+    assert_eq!(queued.created_at, original_created);
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/jobs/job/restart",
+                Some(&control),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/api/v1/runs/{run_id}/cancel"),
+                Some(&control),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        router
+            .oneshot(request(
+                "POST",
+                &format!("/api/v1/runs/{run_id}/restart"),
+                Some(&control),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        run::Entity::find_by_id(run_id)
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .status,
+        "queued"
+    );
+    assert!(
+        job::Entity::find_by_id("job")
+            .one(&state.db)
+            .await?
+            .is_none()
+    );
+    assert!(
+        job_runtime::Entity::find_by_id("job")
+            .one(&state.db)
+            .await?
+            .is_none()
+    );
+    assert!(
+        job_restart::Entity::find_by_id("job")
+            .one(&state.db)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn builders_are_admin_only_and_machine_state_is_reconciled() -> Result<()> {
+    let (root, mut state) = app().await?;
+    std::sync::Arc::make_mut(&mut state.config)
+        .build
+        .ssh_key_file = Some(root.path().join("ssh-key"));
+    std::sync::Arc::make_mut(&mut state.config)
+        .build
+        .ssh_key_runtime_dir = root.path().join("runtime");
+    std::fs::write(root.path().join("ssh-key"), "test credential")?;
+    let (admin, _) = issue(
+        &state,
+        "*/*",
+        Permissions {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (scoped, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let router = router(state.clone());
+    let mut input = json!({"name": "tron", "address": "builder:2222", "user": "nix-ssh", "jobs": 4, "speed": 2, "features": ["kvm"], "systems": ["x86_64-linux"], "enabled": true, "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"});
+    for (token, status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(scoped.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        for (method, path, body) in [
+            ("POST", "/api/v1/builders", input.clone()),
+            (
+                "PUT",
+                "/api/v1/systems/x86_64-linux",
+                json!({"builder":"tron"}),
+            ),
+            ("POST", "/api/v1/builders/tron/check", Value::Null),
+            ("POST", "/api/v1/builders/tron/inspect", Value::Null),
+            ("POST", "/api/v1/builders/tron/hostkey", Value::Null),
+            ("GET", "/api/v1/builders/tron/capabilities", Value::Null),
+            (
+                "POST",
+                "/api/v1/builders/tron/probe",
+                json!({"system":"x86_64-linux","native_system":"x86_64-linux","mode":"native"}),
+            ),
+            (
+                "POST",
+                "/api/v1/builders/tron/probe/x86_64-linux/cancel",
+                Value::Null,
+            ),
+            ("DELETE", "/api/v1/builders/tron", Value::Null),
+        ] {
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(request(method, path, token, body))
+                    .await?
+                    .status(),
+                status
+            );
+        }
+    }
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/builders",
+                Some(&admin),
+                input.clone()
+            ))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let path = root.path().join("machines");
+    let first = std::fs::read_to_string(&path)?;
+    let private_key = root.path().join("runtime/builder-key");
+    assert_eq!(std::fs::read_to_string(&private_key)?, "test credential");
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&private_key)?.permissions())
+            & 0o777,
+        0o600
+    );
+    assert!(first.is_empty());
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path)?.permissions()) & 0o777,
+        0o600
+    );
+    input["name"] = json!("second");
+    input["address"] = json!("second");
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request("POST", "/api/v1/builders", Some(&admin), input))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let second = std::fs::read_to_string(&path)?;
+    assert!(!second.contains("@builder:"));
+    assert!(second.is_empty());
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "PUT",
+                "/api/v1/systems/aarch64-linux",
+                Some(&admin),
+                json!({"builder":"missing"})
+            ))
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "PUT",
+                "/api/v1/systems/aarch64-linux",
+                Some(&admin),
+                json!({"builder":"tron"})
+            ))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    std::fs::write(&path, "stale machines data")?;
+    muros_server::builders::reconcile(&state).await?;
+    let repaired = std::fs::read_to_string(&path)?;
+    assert!(repaired.is_empty());
+    let response = router
+        .clone()
+        .oneshot(request("GET", "/api/v1/builders", None, Value::Null))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert!(list[0].get("last_check").is_some());
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "DELETE",
+                "/api/v1/builders/tron",
+                Some(&admin),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(!std::fs::read_to_string(&path)?.contains("aarch64-linux"));
+    assert_eq!(
+        router
+            .oneshot(request(
+                "POST",
+                "/api/v1/builders",
+                Some(&admin),
+                json!({"name":"unsafe", "address":"-oProxyCommand=evil"})
+            ))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_probe_api_enqueues_and_cancels_without_enabling_a_worker() -> Result<()> {
+    let (root, mut state) = app().await?;
+    let build = &mut std::sync::Arc::make_mut(&mut state.config).build;
+    build.ssh_key_file = Some(root.path().join("key"));
+    build.ssh_key_runtime_dir = root.path().join("ssh");
+    build.probe_expression = Some(root.path().join("probe.nix"));
+    std::fs::write(root.path().join("key"), "fixture credential")?;
+    let (admin, _) = issue(
+        &state,
+        "*/*",
+        Permissions {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    muros_server::builders::save(&state, serde_json::from_value(json!({
+        "name":"fixture", "address":"uncontacted.invalid", "systems":["x86_64-linux"],
+        "host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }))?).await?;
+    let router = router(state.clone());
+    let body = json!({"system":"x86_64-linux", "native_system":"x86_64-linux", "mode":"native"});
+    let queued = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/builders/fixture/probe",
+            Some(&admin),
+            body.clone(),
+        ))
+        .await?;
+    assert_eq!(queued.status(), StatusCode::ACCEPTED);
+    let row: Value = serde_json::from_slice(&to_bytes(queued.into_body(), 1024 * 1024).await?)?;
+    assert_eq!(row["status"], "queued");
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/builders/fixture/probe",
+                Some(&admin),
+                body
+            ))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/builders/fixture/probe/x86_64-linux/cancel",
+                Some(&admin),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let response = router
+        .oneshot(request(
+            "GET",
+            "/api/v1/builders/fixture/capabilities",
+            Some(&admin),
+            Value::Null,
+        ))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let capabilities: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
+    assert_eq!(capabilities[0]["generation"], row["generation"]);
+    assert_eq!(capabilities[0]["status"], "cancelled");
+    assert_eq!(capabilities[0]["ready"], false);
+    assert!(
+        !muros_server::builders::get(&state, "fixture")
+            .await?
+            .unwrap()
+            .enabled
+    );
+    assert!(std::fs::read_to_string(root.path().join("machines"))?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn health_public_reads_and_host_validation() -> Result<()> {
+    let (_root, state) = app().await?;
+    let router = router(state);
+    for path in ["/health", "/api/v1/health", "/api/v1/repos"] {
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request("GET", path, None, Value::Null))
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let mut bad_host = request("GET", "/health", None, Value::Null);
+    let mut duplicate_host = request("GET", "/health", None, Value::Null);
+    duplicate_host
+        .headers_mut()
+        .append("host", "localhost:8090".parse()?);
+    assert_eq!(
+        router.clone().oneshot(duplicate_host).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    bad_host
+        .headers_mut()
+        .insert("host", "attacker.example".parse()?);
+    assert_eq!(
+        router.oneshot(bad_host).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn anonymous_readonly_admin_crud_scope_and_revocation() -> Result<()> {
+    let (_root, state) = app().await?;
+    let (admin, _) = issue(
+        &state,
+        "*/*",
+        Permissions {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (other, _) = issue(
+        &state,
+        "other/*",
+        Permissions {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (control, id) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            control: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let router = router(state.clone());
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request("POST", "/api/v1/repos", None, new_repo()))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request("POST", "/api/v1/repos", Some(&control), new_repo()))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let created = router
+        .clone()
+        .oneshot(request("POST", "/api/v1/repos", Some(&admin), new_repo()))
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let body: Value = serde_json::from_slice(&to_bytes(created.into_body(), 1024 * 1024).await?)?;
+    assert_eq!(body["added_by"], "tester");
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request("POST", "/api/v1/repos", Some(&admin), new_repo()))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "DELETE",
+                "/api/v1/repos/team/project",
+                Some(&other),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let disabled = router
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/api/v1/repos/team/project",
+            Some(&admin),
+            json!({"enabled": false}),
+        ))
+        .await?;
+    assert_eq!(disabled.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&to_bytes(disabled.into_body(), 1024 * 1024).await?)?;
+    assert_eq!(body["enabled"], false);
+    let mut issued = token::Entity::find_by_id(id)
+        .one(&state.db)
+        .await?
+        .unwrap()
+        .into_active_model();
+    issued.revoked = Set(true);
+    issued.update(&state.db).await?;
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "DELETE",
+                "/api/v1/repos/team/project",
+                Some(&control),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "DELETE",
+                "/api/v1/repos/team/project",
+                Some(&admin),
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        router
+            .oneshot(request(
+                "GET",
+                "/api/v1/repos/team/project",
+                None,
+                Value::Null
+            ))
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_paths_and_payload_limits() -> Result<()> {
+    let (_root, state) = app().await?;
+    let (admin, _) = issue(
+        &state,
+        "*/*",
+        Permissions {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let router = router(state);
+    let mut body = new_repo();
+    body["owner"] = "..".into();
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request("POST", "/api/v1/repos", Some(&admin), body))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let oversized = request(
+        "POST",
+        "/api/v1/repos",
+        Some(&admin),
+        json!({"name": "x".repeat(1024 * 1024)}),
+    );
+    assert_eq!(
+        router.oneshot(oversized).await?.status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    Ok(())
+}

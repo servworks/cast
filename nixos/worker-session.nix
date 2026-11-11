@@ -1,0 +1,49 @@
+{ pkgs, cores ? 1, maxJobs ? 1 }:
+assert cores >= 1 && cores <= 1024;
+assert maxJobs >= 1 && maxJobs <= 1024;
+let
+  profile = {
+    protocol = "muros-worker-v2";
+    policy = "local-only";
+    package_system = pkgs.stdenv.hostPlatform.system;
+    nix_version = pkgs.nix.version;
+    inherit cores;
+    max_jobs = maxJobs;
+  };
+  report = profile // {
+    profile_id = builtins.hashString "sha256" (builtins.toJSON profile);
+  };
+  inspection = import ./worker-inspection.nix { inherit pkgs; profile = report; };
+in pkgs.writeShellApplication {
+  name = "muros-worker-session";
+  runtimeInputs = [ pkgs.nix ];
+  text = ''
+    unset NIX_REMOTE NIX_CONFIG NIX_CONF_DIR
+    export NIX_USER_CONF_FILES=/dev/null
+    case "''${SSH_ORIGINAL_COMMAND:-}" in
+      muros-worker-info-v1)
+        printf '%s\n' ${pkgs.lib.escapeShellArg (builtins.toJSON report)}
+        exit 0
+        ;;
+      muros-worker-inspect-v1)
+        exec ${inspection}/bin/muros-worker-inspection
+        ;;
+      'nix-daemon --stdio'|'muros-worker-v2-build-${report.profile_id} --stdio')
+        cores=${toString cores}
+        jobs=${toString maxJobs}
+        ;;
+      'muros-worker-v2-probe-${report.profile_id} --stdio')
+        cores=1
+        jobs=1
+        ;;
+      *)
+        printf '%s\n' 'Muros worker profile mismatch or unsupported operation; review and probe this worker again.' >&2
+        exit 126
+        ;;
+    esac
+    exec ${pkgs.nix}/bin/nix-daemon \
+      --extra-experimental-features 'nix-command flakes mounted-ssh-store' --stdio --process-ops --store daemon \
+      --option builders "" --option cores "$cores" --option max-jobs "$jobs" \
+      --option sandbox true --option accept-flake-config false
+  '';
+}

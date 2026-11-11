@@ -1,0 +1,375 @@
+use std::{collections::BTreeMap, io, time::Duration};
+
+use axum::{
+    extract::{Query, State},
+    http::{HeaderMap, header},
+    response::{IntoResponse, Redirect, Response},
+};
+use openidconnect::{
+    AccessTokenHash, AuthType, AuthorizationCode, AuthorizationCodeHash, ClientId, ClientSecret,
+    CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IdToken,
+    IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
+    TokenResponse,
+    core::{
+        CoreAuthenticationFlow, CoreClient, CoreClientAuthMethod, CoreGenderClaim,
+        CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm, CoreProviderMetadata,
+    },
+};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set, TransactionTrait,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::AsyncReadExt;
+
+use super::{Identity, sessions};
+use crate::{
+    AppState,
+    api::ApiError,
+    config::validate_auth_url,
+    database::{self, entities::oidc_login},
+};
+
+type Client = CoreClient<
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointMaybeSet,
+    EndpointMaybeSet,
+>;
+type ClaimsToken = IdToken<
+    ExtraClaims,
+    CoreGenderClaim,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJwsSigningAlgorithm,
+>;
+const LOGIN_SECONDS: i64 = 600;
+const BODY_LIMIT: usize = 1024 * 1024;
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ExtraClaims {
+    #[serde(flatten)]
+    values: BTreeMap<String, Value>,
+}
+impl openidconnect::AdditionalClaims for ExtraClaims {}
+
+fn failure() -> ApiError {
+    ApiError::BadRequest("OIDC sign-in failed; start again".into())
+}
+
+fn cookie_name(state: &AppState) -> &'static str {
+    if state.config.api_endpoint.scheme() == "https" {
+        "__Host-muros_login"
+    } else {
+        "muros_login"
+    }
+}
+
+struct Transport(reqwest::Client);
+
+impl<'a> openidconnect::AsyncHttpClient<'a> for Transport {
+    type Error = io::Error;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<HttpResponse, io::Error>> + Send + 'a>,
+    >;
+
+    fn call(&'a self, request: HttpRequest) -> Self::Future {
+        Box::pin(self.send(request))
+    }
+}
+
+impl Transport {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, io::Error> {
+        let denied = || io::Error::other("OIDC HTTP request failed");
+        let url = url::Url::parse(&request.uri().to_string()).map_err(|_| denied())?;
+        validate_auth_url(&url).map_err(|_| denied())?;
+        let request = reqwest::Request::try_from(request).map_err(|_| denied())?;
+        let mut response = self.0.execute(request).await.map_err(|_| denied())?;
+        if response
+            .content_length()
+            .is_some_and(|len| len > BODY_LIMIT as u64)
+        {
+            return Err(denied());
+        }
+        let mut result = axum::http::Response::builder().status(response.status());
+        *result.headers_mut().ok_or_else(denied)? = response.headers().clone();
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| denied())? {
+            if body.len() + chunk.len() > BODY_LIMIT {
+                return Err(denied());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        result.body(body).map_err(|_| denied())
+    }
+}
+
+async fn client(state: &AppState) -> Result<(Client, Transport), ApiError> {
+    let config = state.config.auth.oidc.as_ref().ok_or(ApiError::NotFound)?;
+    let mut secret = String::new();
+    tokio::fs::File::open(&config.client_secret_file)
+        .await
+        .map_err(|_| ApiError::Unavailable)?
+        .take(16385)
+        .read_to_string(&mut secret)
+        .await
+        .map_err(|_| ApiError::Unavailable)?;
+    let secret = secret.trim_end_matches(['\r', '\n']);
+    if secret.is_empty() || secret.len() > 16384 || secret.chars().any(char::is_control) {
+        return Err(ApiError::Unavailable);
+    }
+    let transport = Transport(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|_| ApiError::Unavailable)?,
+    );
+    let issuer = IssuerUrl::new(config.issuer.clone()).map_err(|_| ApiError::Unavailable)?;
+    let metadata = CoreProviderMetadata::discover_async(issuer, &transport)
+        .await
+        .map_err(|_| ApiError::Unavailable)?;
+    for endpoint in [
+        metadata.authorization_endpoint().url(),
+        metadata
+            .token_endpoint()
+            .ok_or(ApiError::Unavailable)?
+            .url(),
+    ] {
+        validate_auth_url(endpoint).map_err(|_| ApiError::Unavailable)?;
+    }
+    let methods = metadata.token_endpoint_auth_methods_supported();
+    let auth = if methods
+        .is_none_or(|methods| methods.contains(&CoreClientAuthMethod::ClientSecretBasic))
+    {
+        AuthType::BasicAuth
+    } else if methods
+        .is_some_and(|methods| methods.contains(&CoreClientAuthMethod::ClientSecretPost))
+    {
+        AuthType::RequestBody
+    } else {
+        return Err(ApiError::Unavailable);
+    };
+    let redirect = state
+        .config
+        .api_endpoint
+        .join("auth/callback")
+        .map_err(|_| ApiError::Unavailable)?;
+    let client = CoreClient::from_provider_metadata(
+        metadata,
+        ClientId::new(config.client_id.clone()),
+        Some(ClientSecret::new(secret.into())),
+    )
+    .set_redirect_uri(RedirectUrl::new(redirect.to_string()).map_err(|_| ApiError::Unavailable)?)
+    .set_auth_type(auth);
+    Ok((client, transport))
+}
+
+pub(super) async fn login(
+    state: &AppState,
+    identity: Identity,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let _permit = state
+        .oidc_limit
+        .try_acquire()
+        .map_err(|_| ApiError::TooManyRequests)?;
+    let (client, _) = client(state).await?;
+    let browser = sessions::random()?;
+    let csrf = sessions::random()?;
+    let nonce = sessions::random()?;
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let (url, csrf, nonce) = client
+        .authorize_url(
+            CoreAuthenticationFlow::AuthorizationCode,
+            || CsrfToken::new(csrf),
+            || Nonce::new(nonce),
+        )
+        .add_scope(Scope::new("profile".into()))
+        .set_pkce_challenge(challenge)
+        .url();
+    let tx = state.db.begin().await?;
+    oidc_login::Entity::delete_many()
+        .filter(oidc_login::Column::ExpiresAt.lte(database::now()))
+        .exec(&tx)
+        .await?;
+    if let Some(old) = sessions::read_cookie(headers, cookie_name(state))? {
+        oidc_login::Entity::delete_many()
+            .filter(oidc_login::Column::BrowserHash.eq(sessions::digest(&old)))
+            .exec(&tx)
+            .await?;
+    }
+    if oidc_login::Entity::find().count(&tx).await? >= 10000 {
+        return Err(ApiError::TooManyRequests);
+    }
+    oidc_login::ActiveModel {
+        id: Set(sessions::digest(csrf.secret())),
+        browser_hash: Set(sessions::digest(&browser)),
+        nonce: Set(nonce.secret().clone()),
+        verifier: Set(verifier.secret().clone()),
+        provider: Set(sessions::provider(state)?),
+        expires_at: Set(database::now() + LOGIN_SECONDS * 1000),
+        previous_session_id: Set(identity.session_id),
+    }
+    .insert(&tx)
+    .await?;
+    tx.commit().await?;
+    let mut response = Redirect::to(url.as_str()).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        sessions::cookie(state, cookie_name(state), browser, LOGIN_SECONDS)?,
+    );
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Callback {
+    state: String,
+    code: Option<String>,
+    error: Option<String>,
+    iss: Option<String>,
+}
+
+pub(super) async fn callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<Callback>,
+) -> Result<Response, ApiError> {
+    let config = state.config.auth.oidc.as_ref().ok_or(ApiError::NotFound)?;
+    let _permit = state
+        .oidc_limit
+        .try_acquire()
+        .map_err(|_| ApiError::TooManyRequests)?;
+    let browser = sessions::read_cookie(&headers, cookie_name(&state))?.ok_or_else(failure)?;
+    if query.state.len() != 43 {
+        return Err(failure());
+    }
+    let selector = || {
+        oidc_login::Entity::find_by_id(sessions::digest(&query.state))
+            .filter(oidc_login::Column::BrowserHash.eq(sessions::digest(&browser)))
+            .filter(oidc_login::Column::ExpiresAt.gt(database::now()))
+    };
+    let pending = selector().one(&state.db).await?.ok_or_else(failure)?;
+    if pending.provider != sessions::provider(&state)? {
+        return Err(failure());
+    }
+    let deleted = oidc_login::Entity::delete_many()
+        .filter(oidc_login::Column::Id.eq(&pending.id))
+        .filter(oidc_login::Column::BrowserHash.eq(&pending.browser_hash))
+        .filter(oidc_login::Column::ExpiresAt.gt(database::now()))
+        .exec(&state.db)
+        .await?;
+    if deleted.rows_affected != 1 {
+        return Err(failure());
+    }
+    if query.error.is_some() || query.iss.as_ref().is_some_and(|iss| iss != &config.issuer) {
+        return Err(failure());
+    }
+    let code = AuthorizationCode::new(
+        query
+            .code
+            .filter(|code| !code.is_empty() && code.len() <= 8192)
+            .ok_or_else(failure)?,
+    );
+    let (client, transport) = client(&state).await?;
+    let tokens = client
+        .exchange_code(code.clone())
+        .map_err(|_| failure())?
+        .set_pkce_verifier(PkceCodeVerifier::new(pending.verifier))
+        .request_async(&transport)
+        .await
+        .map_err(|_| failure())?;
+    let token: ClaimsToken = tokens
+        .id_token()
+        .ok_or_else(failure)?
+        .to_string()
+        .parse()
+        .map_err(|_| failure())?;
+    let verifier = client
+        .id_token_verifier()
+        .set_issue_time_verifier_fn(|time| {
+            if time.timestamp_millis() > database::now() + 60000 {
+                Err("future issue time".into())
+            } else {
+                Ok(())
+            }
+        });
+    let claims = token
+        .claims(&verifier, &Nonce::new(pending.nonce))
+        .map_err(|_| failure())?;
+    if claims
+        .authorized_party()
+        .is_some_and(|azp| azp.as_str() != config.client_id)
+        || (claims.audiences().len() > 1 && claims.authorized_party().is_none())
+    {
+        return Err(failure());
+    }
+    let alg = token.signing_alg().map_err(|_| failure())?;
+    let key = token.signing_key(&verifier).map_err(|_| failure())?;
+    if let Some(expected) = claims.access_token_hash() {
+        let actual =
+            AccessTokenHash::from_token(tokens.access_token(), alg, key).map_err(|_| failure())?;
+        if actual != *expected {
+            return Err(failure());
+        }
+    }
+    if let Some(expected) = claims.code_hash() {
+        let actual = AuthorizationCodeHash::from_code(&code, alg, key).map_err(|_| failure())?;
+        if actual != *expected {
+            return Err(failure());
+        }
+    }
+    let values = serde_json::to_value(claims).map_err(|_| failure())?;
+    if let Some(nbf) = values.get("nbf")
+        && nbf
+            .as_i64()
+            .is_none_or(|nbf| nbf > database::now() / 1000 + 60)
+    {
+        return Err(failure());
+    }
+    let sub = claims.subject().as_str();
+    if sub.is_empty() || sub.len() > 512 || sub.chars().any(char::is_control) {
+        return Err(failure());
+    }
+    let name = claims
+        .preferred_username()
+        .map(|name| name.as_str())
+        .or_else(|| {
+            claims
+                .name()
+                .and_then(|name| name.get(None))
+                .map(|name| name.as_str())
+        })
+        .filter(|name| !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control))
+        .unwrap_or(sub);
+    let admin = values.get(&config.admin_claim).is_some_and(|value| {
+        value.as_str() == Some(config.admin_value.as_str())
+            || value.as_array().is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|value| value.as_str() == Some(config.admin_value.as_str()))
+            })
+    });
+    let mut identity = Identity {
+        sub: sub.into(),
+        name: name.into(),
+        admin,
+        session_id: pending.previous_session_id,
+        ..Default::default()
+    };
+    let cookie = sessions::create_until(
+        &state,
+        &mut identity,
+        Some(claims.expiration().timestamp_millis()),
+    )
+    .await?;
+    let mut response = Redirect::to("/").into_response();
+    response.headers_mut().append(header::SET_COOKIE, cookie);
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        sessions::cookie(&state, cookie_name(&state), String::new(), 0)?,
+    );
+    Ok(response)
+}

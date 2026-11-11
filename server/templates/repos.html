@@ -1,0 +1,14 @@
+<div class="pagehead"><h1>Repositories</h1><span class="summary">Remote Nix builds</span></div>
+{% for row in rows %}
+<a class="card repocard" href="/repos/{{ row.repo.owner }}/{{ row.repo.name }}"><div class="top"><b>{{ row.repo.owner }}/{{ row.repo.name }}</b><span class="pill">{{ row.status }}</span></div><div class="summary">{{ row.branch }} · {{ row.commit }}{% if !row.repo.enabled %} · disabled{% endif %}</div></a>
+{% else %}<div class="empty">No repositories yet.</div>{% endfor %}
+{% include "pager.html" %}
+{% if identity.browser() && identity.admin %}
+<details><summary>Add repository</summary><form class="grid" method="post" action="/actions/repos/add">
+<input type="hidden" name="csrf" value="{{ identity.csrf }}">
+<label>Repository URL<input name="url" type="url" required placeholder="https://forge.example/team/project.git"></label>
+<label>Owner<input name="owner" required maxlength="100"></label><label>Name<input name="name" required maxlength="100"></label>
+<label>Branch<input name="branch" value="main" required></label><label>Poll interval (seconds)<input name="interval" type="number" value="60" min="1" required></label>
+<label>Forge<select name="forge"><option value="plain">Plain Git</option><option value="gitea">Gitea</option><option value="github">GitHub</option></select></label><div><button>Add repository</button></div>
+</form></details>
+{% endif %}

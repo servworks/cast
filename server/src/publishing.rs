@@ -1,0 +1,610 @@
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use muros::{
+    publish::{Endpoints, Publisher},
+    repo_config::RepoConfig,
+};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+    sea_query::{Expr, OnConflict},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::{io::AsyncReadExt, process::Command, sync::watch, task::JoinSet};
+
+use crate::{
+    AppState,
+    database::{
+        self,
+        entities::{job, job_runtime, pin_generation, publish_payload, publish_queue, repo, run},
+    },
+    scheduler,
+};
+
+const PENDING: [&str; 3] = ["queued", "uploading", "post-build"];
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub repo_id: String,
+    pub owner: String,
+    pub project: String,
+    pub url: String,
+    pub run_id: String,
+    pub generation: String,
+    pub branch: String,
+    pub default_branch: String,
+    pub revision: String,
+    pub tree: Option<String>,
+    pub attr: String,
+    pub system: String,
+    pub drv_path: String,
+    pub outputs: BTreeMap<String, String>,
+    pub run_created_at: i64,
+    pub cached: bool,
+    pub publish: bool,
+    pub commands: Vec<Vec<String>>,
+}
+
+impl Snapshot {
+    fn paths(&self) -> Vec<String> {
+        self.outputs.values().cloned().collect()
+    }
+
+    fn primary(&self) -> Result<&str> {
+        self.outputs
+            .get("out")
+            .or_else(|| {
+                (self.outputs.len() == 1)
+                    .then(|| self.outputs.values().next())
+                    .flatten()
+            })
+            .map(String::as_str)
+            .context("multiple outputs without a primary out output")
+    }
+}
+
+fn root_directory(state: &AppState, id: &str) -> Result<PathBuf> {
+    muros::api::validate_repo_component(id)?;
+    Ok(state.config.build.gc_roots.join("publish").join(id))
+}
+
+async fn retain(state: &AppState, id: &str, snapshot: &Snapshot) -> Result<()> {
+    ensure!(
+        !snapshot.outputs.is_empty(),
+        "cannot retain empty publication outputs"
+    );
+    let directory = root_directory(state, id)?;
+    tokio::fs::create_dir_all(&directory).await?;
+    for (index, path) in snapshot.outputs.values().enumerate() {
+        muros::eval::validate_store_path(path)?;
+        let root = directory.join(index.to_string());
+        match tokio::fs::read_link(&root).await {
+            Ok(existing) => ensure!(
+                existing == std::path::Path::new(path),
+                "publication root has changed"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tokio::fs::symlink(path, root).await?
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+async fn release(state: &AppState, id: &str) -> Result<()> {
+    match tokio::fs::remove_dir_all(root_directory(state, id)?).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub async fn enqueue(
+    state: &AppState,
+    parent: &run::Model,
+    target: &job::Model,
+    generation: &str,
+    outputs: BTreeMap<String, String>,
+    cached: bool,
+) -> Result<bool> {
+    let publishing = state.config.publish.attic_endpoint.is_some();
+    if !publishing && state.config.build.post_build.is_empty() {
+        return Ok(false);
+    }
+    let repo = repo::Entity::find_by_id(&parent.repo_id)
+        .one(&state.db)
+        .await?
+        .context("publication repository removed")?;
+    let config = RepoConfig::from_snapshot(parent.config.clone())?;
+    let destination = config.publish_target_with_default(
+        &target.attr,
+        &target.system,
+        parent.branch == repo.default_branch,
+        &state.config.publish.default_cache,
+    )?;
+    let snapshot = Snapshot {
+        repo_id: repo.id,
+        owner: repo.owner,
+        project: repo.name,
+        url: repo.url,
+        run_id: parent.id.clone(),
+        generation: generation.into(),
+        branch: parent.branch.clone(),
+        default_branch: repo.default_branch,
+        revision: parent.commit.clone(),
+        tree: parent.tree_hash.clone(),
+        attr: target.attr.clone(),
+        system: target.system.clone(),
+        drv_path: target.drv_path.clone(),
+        outputs,
+        run_created_at: parent.created_at,
+        cached,
+        publish: publishing,
+        commands: state.config.build.post_build.clone(),
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    retain(state, &id, &snapshot).await?;
+    let tx = state.db.begin().await?;
+    let current = job::Entity::find_by_id(&target.id)
+        .one(&tx)
+        .await?
+        .context("publication job removed")?;
+    ensure!(
+        current.status == "building" && current.log_id.as_deref() == Some(generation),
+        "publication build attempt changed"
+    );
+    let now = database::now();
+    publish_queue::ActiveModel {
+        id: Set(id.clone()),
+        job_id: Set(target.id.clone()),
+        target_cache: Set(destination.cache),
+        pin_name: Set(destination.pin),
+        attempts: Set(0),
+        last_error: Set(None),
+        next_attempt_at: Set(now),
+        status: Set(if publishing { "queued" } else { "post-build" }.into()),
+    }
+    .insert(&tx)
+    .await?;
+    publish_payload::ActiveModel {
+        id: Set(id),
+        snapshot: Set(serde_json::to_value(&snapshot)?),
+        created_at: Set(now),
+        post_index: Set(0),
+    }
+    .insert(&tx)
+    .await?;
+    job::Entity::update_many()
+        .col_expr(
+            job::Column::Outputs,
+            Expr::value(serde_json::to_value(snapshot.paths())?),
+        )
+        .filter(job::Column::Id.eq(&target.id))
+        .exec(&tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn owns_attempt(state: &AppState, target: &job::Model) -> Result<bool> {
+    for queued in publish_queue::Entity::find()
+        .filter(publish_queue::Column::JobId.eq(&target.id))
+        .filter(publish_queue::Column::Status.is_in(PENDING))
+        .all(&state.db)
+        .await?
+    {
+        if let Some(payload) = publish_payload::Entity::find_by_id(queued.id)
+            .one(&state.db)
+            .await?
+        {
+            let snapshot: Snapshot = serde_json::from_value(payload.snapshot)?;
+            if target.log_id.as_deref() == Some(&snapshot.generation) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub async fn recover(state: &AppState) -> Result<()> {
+    publish_queue::Entity::update_many()
+        .col_expr(publish_queue::Column::Status, Expr::value("queued"))
+        .filter(publish_queue::Column::Status.eq("uploading"))
+        .exec(&state.db)
+        .await?;
+    let mut retained = std::collections::HashSet::new();
+    for blocked in publish_queue::Entity::find()
+        .filter(publish_queue::Column::Status.eq("blocked"))
+        .all(&state.db)
+        .await?
+    {
+        retained.insert(blocked.id);
+    }
+    for queued in publish_queue::Entity::find()
+        .filter(publish_queue::Column::Status.is_in(PENDING))
+        .all(&state.db)
+        .await?
+    {
+        if let Some(payload) = publish_payload::Entity::find_by_id(&queued.id)
+            .one(&state.db)
+            .await?
+        {
+            let snapshot: Snapshot = serde_json::from_value(payload.snapshot)?;
+            retain(state, &queued.id, &snapshot).await?;
+            retained.insert(queued.id);
+        } else {
+            publish_queue::Entity::update_many()
+                .col_expr(publish_queue::Column::Status, Expr::value("blocked"))
+                .col_expr(publish_queue::Column::LastError, Expr::value("legacy publication has no immutable payload; administrator repair required"))
+                .filter(publish_queue::Column::Id.eq(&queued.id)).exec(&state.db).await?;
+            retained.insert(queued.id);
+        }
+    }
+    let directory = state.config.build.gc_roots.join("publish");
+    let mut entries = match tokio::fs::read_dir(directory).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        if let Some(id) = entry.file_name().to_str()
+            && !retained.contains(id)
+        {
+            release(state, id).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn cancelled(
+    state: &AppState,
+    queued: &publish_queue::Model,
+    snapshot: &Snapshot,
+) -> Result<bool> {
+    let current = job::Entity::find_by_id(&queued.job_id)
+        .one(&state.db)
+        .await?;
+    let Some(current) = current.filter(|current| {
+        current.status == "building" && current.log_id.as_deref() == Some(&snapshot.generation)
+    }) else {
+        return Ok(false);
+    };
+    let runtime = job_runtime::Entity::find_by_id(&current.id)
+        .one(&state.db)
+        .await?;
+    if runtime.is_some_and(|runtime| runtime.cancel_requested) {
+        return Ok(true);
+    }
+    Ok(state.config.build.cancel_running
+        && run::Entity::find_by_id(&snapshot.run_id)
+            .one(&state.db)
+            .await?
+            .is_some_and(|run| run.status == "cancelled"))
+}
+
+async fn finish(
+    state: &AppState,
+    queued: &publish_queue::Model,
+    snapshot: &Snapshot,
+    cancelled: bool,
+) -> Result<()> {
+    let tx = state.db.begin().await?;
+    publish_queue::Entity::update_many()
+        .col_expr(
+            publish_queue::Column::Status,
+            Expr::value(if cancelled { "cancelled" } else { "succeeded" }),
+        )
+        .col_expr(
+            publish_queue::Column::LastError,
+            Expr::value(Option::<String>::None),
+        )
+        .filter(publish_queue::Column::Id.eq(&queued.id))
+        .exec(&tx)
+        .await?;
+    job::Entity::update_many()
+        .col_expr(
+            job::Column::Status,
+            Expr::value(if cancelled {
+                "skipped"
+            } else if snapshot.cached {
+                "cached"
+            } else {
+                "succeeded"
+            }),
+        )
+        .col_expr(job::Column::FinishedAt, Expr::value(database::now()))
+        .filter(job::Column::Id.eq(&queued.job_id))
+        .filter(job::Column::LogId.eq(&snapshot.generation))
+        .filter(job::Column::Status.eq("building"))
+        .exec(&tx)
+        .await?;
+    tx.commit().await?;
+    release(state, &queued.id).await?;
+    scheduler::finish_run(state, &snapshot.run_id).await
+}
+
+fn backoff(attempt: i32) -> i64 {
+    (5000_i64 << attempt.saturating_sub(1).clamp(0, 10)).min(3_600_000)
+}
+
+async fn retry(
+    state: &AppState,
+    queued: &publish_queue::Model,
+    error: &anyhow::Error,
+) -> Result<()> {
+    let current = publish_queue::Entity::find_by_id(&queued.id)
+        .one(&state.db)
+        .await?
+        .context("publication removed")?;
+    if !PENDING.contains(&current.status.as_str()) {
+        return Ok(());
+    }
+    let message: String = format!("{error:#}").chars().take(4096).collect();
+    publish_queue::Entity::update_many()
+        .col_expr(
+            publish_queue::Column::Status,
+            Expr::value(if current.status == "post-build" {
+                "post-build"
+            } else {
+                "queued"
+            }),
+        )
+        .col_expr(publish_queue::Column::LastError, Expr::value(message))
+        .col_expr(
+            publish_queue::Column::NextAttemptAt,
+            Expr::value(database::now().saturating_add(backoff(current.attempts))),
+        )
+        .filter(publish_queue::Column::Id.eq(&queued.id))
+        .exec(&state.db)
+        .await?;
+    Ok(())
+}
+
+async fn token(path: Option<&PathBuf>, label: &str) -> Result<String> {
+    let path = path.with_context(|| format!("{label} token file is not configured"))?;
+    let mut value = String::new();
+    tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("opening {label} token file"))?
+        .take(65537)
+        .read_to_string(&mut value)
+        .await
+        .with_context(|| format!("reading {label} token file"))?;
+    ensure!(
+        value.len() <= 65536 && !value.trim().is_empty(),
+        "invalid {label} token file length"
+    );
+    Ok(value.trim().to_owned())
+}
+
+async fn reserve_pin(
+    state: &AppState,
+    endpoint: &url::Url,
+    name: &str,
+    queued: &publish_queue::Model,
+    payload: &publish_payload::Model,
+    snapshot: &Snapshot,
+) -> Result<bool> {
+    let mut base = endpoint.clone();
+    if !base.path().ends_with('/') {
+        base.set_path(&format!("{}/", base.path()));
+    }
+    let key = format!(
+        "{:x}",
+        Sha256::digest(base.join(&format!("-/pins/{name}"))?.as_str().as_bytes())
+    );
+    let tx = state.db.begin().await?;
+    let rank = (
+        snapshot.run_created_at,
+        payload.created_at,
+        queued.id.as_str(),
+    );
+    if pin_generation::Entity::find_by_id(&key)
+        .one(&tx)
+        .await?
+        .is_some_and(|old| {
+            (
+                old.run_created_at,
+                old.queued_at,
+                old.publication_id.as_str(),
+            ) > rank
+        })
+    {
+        return Ok(false);
+    }
+    pin_generation::Entity::insert(pin_generation::ActiveModel {
+        id: Set(key),
+        run_created_at: Set(snapshot.run_created_at),
+        queued_at: Set(payload.created_at),
+        publication_id: Set(queued.id.clone()),
+    })
+    .on_conflict(
+        OnConflict::column(pin_generation::Column::Id)
+            .update_columns([
+                pin_generation::Column::RunCreatedAt,
+                pin_generation::Column::QueuedAt,
+                pin_generation::Column::PublicationId,
+            ])
+            .to_owned(),
+    )
+    .exec(&tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+async fn publish(
+    state: &AppState,
+    queued: &publish_queue::Model,
+    payload: &publish_payload::Model,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    if !snapshot.publish {
+        return Ok(());
+    }
+    let config = &state.config.publish;
+    let attic = config
+        .attic_endpoint
+        .clone()
+        .context("publishing endpoint is not configured")?;
+    let publisher = Publisher::new(
+        Endpoints {
+            attic: attic.clone(),
+            direct: config.direct_endpoint.clone(),
+            upstream: config.upstream.clone(),
+            pins: config.pin_endpoint.clone(),
+        },
+        token(config.attic_token_file.as_ref(), "attic").await?,
+    )?;
+    publisher
+        .publish(&snapshot.paths(), &queued.target_cache)
+        .await?;
+    if let Some(name) = &queued.pin_name {
+        let primary = snapshot.primary()?;
+        let pin_token = token(config.pin_token_file.as_ref(), "pin").await?;
+        if !cancelled(state, queued, snapshot).await?
+            && reserve_pin(
+                state,
+                config.pin_endpoint.as_ref().unwrap_or(&attic),
+                name,
+                queued,
+                payload,
+                snapshot,
+            )
+            .await?
+        {
+            publisher.pin(name, primary, &pin_token).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn command(
+    state: &AppState,
+    queued: &publish_queue::Model,
+    snapshot: &Snapshot,
+    index: usize,
+) -> Result<()> {
+    let argv = &snapshot.commands[index];
+    let executable = argv.first().context("empty post-build command")?;
+    let mut command = Command::new(executable);
+    command
+        .args(&argv[1..])
+        .current_dir(&state.config.state.path)
+        .envs([
+            ("CI_ATTR", snapshot.attr.as_str()),
+            ("CI_SYSTEM", &snapshot.system),
+            ("CI_OUT", snapshot.primary().unwrap_or("")),
+            ("CI_PROJECT", &snapshot.project),
+            ("CI_OWNER", &snapshot.owner),
+            ("CI_REPO_URL", &snapshot.url),
+            ("CI_BRANCH", &snapshot.branch),
+            ("CI_DEFAULT_BRANCH", &snapshot.default_branch),
+            ("CI_REVISION", &snapshot.revision),
+            ("CI_DRV_PATH", &snapshot.drv_path),
+            ("CI_RUN_ID", &snapshot.run_id),
+            ("CI_JOB_ID", &queued.job_id),
+            ("CI_PUBLICATION_ID", &queued.id),
+        ])
+        .env("CI_OUTPUTS", serde_json::to_string(&snapshot.outputs)?)
+        .env("CI_POST_BUILD_INDEX", index.to_string());
+    let output = muros::process::output(&mut command, Duration::from_secs(3600), 1024 * 1024)
+        .await
+        .with_context(|| format!("post-build command {index}"))?;
+    ensure!(
+        output.status.success(),
+        "post-build command {index} exited with {}",
+        output.status
+    );
+    Ok(())
+}
+
+async fn execute(
+    state: &AppState,
+    queued: &publish_queue::Model,
+    payload: &publish_payload::Model,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    if queued.status != "post-build" {
+        publish(state, queued, payload, snapshot).await?;
+        publish_queue::Entity::update_many()
+            .col_expr(publish_queue::Column::Status, Expr::value("post-build"))
+            .filter(publish_queue::Column::Id.eq(&queued.id))
+            .exec(&state.db)
+            .await?;
+    }
+    for index in usize::try_from(payload.post_index)?..snapshot.commands.len() {
+        ensure!(
+            !cancelled(state, queued, snapshot).await?,
+            "publication cancelled"
+        );
+        command(state, queued, snapshot, index).await?;
+        publish_payload::Entity::update_many()
+            .col_expr(
+                publish_payload::Column::PostIndex,
+                Expr::value(i32::try_from(index + 1)?),
+            )
+            .filter(publish_payload::Column::Id.eq(&queued.id))
+            .exec(&state.db)
+            .await?;
+    }
+    finish(
+        state,
+        queued,
+        snapshot,
+        cancelled(state, queued, snapshot).await?,
+    )
+    .await
+}
+
+pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
+    let mut tasks = JoinSet::new();
+    let mut active: Option<(publish_queue::Model, Snapshot)> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            _ = stopped.changed() => break,
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some((queued, _)) = active.take() {
+                    let result = result.unwrap_or_else(|error| Err(anyhow::anyhow!("publication worker stopped: {error}")));
+                    if let Err(error) = result && let Err(error) = retry(&state, &queued, &error).await {
+                        tracing::error!(%error, publication = %queued.id, "persisting publication retry");
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                let result = async {
+                    for queued in publish_queue::Entity::find().filter(publish_queue::Column::Status.is_in(PENDING)).order_by_asc(publish_queue::Column::NextAttemptAt).order_by_asc(publish_queue::Column::Id).all(&state.db).await? {
+                        let payload = publish_payload::Entity::find_by_id(&queued.id).one(&state.db).await?.context("publication payload missing")?;
+                        let snapshot: Snapshot = serde_json::from_value(payload.snapshot.clone())?;
+                        if cancelled(&state, &queued, &snapshot).await? {
+                            if active.as_ref().is_some_and(|(current, _)| current.id == queued.id) {
+                                tasks.abort_all();
+                                while tasks.join_next().await.is_some() {}
+                                active = None;
+                            }
+                            finish(&state, &queued, &snapshot, true).await?;
+                        } else if active.is_none() && queued.next_attempt_at <= database::now() {
+                            publish_queue::Entity::update_many()
+                                .col_expr(publish_queue::Column::Status, Expr::value(if queued.status == "post-build" { "post-build" } else { "uploading" }))
+                                .col_expr(publish_queue::Column::Attempts, Expr::value(queued.attempts.saturating_add(1)))
+                                .filter(publish_queue::Column::Id.eq(&queued.id)).exec(&state.db).await?;
+                            active = Some((queued.clone(), snapshot.clone()));
+                            let state = state.clone();
+                            tasks.spawn(async move { execute(&state, &queued, &payload, &snapshot).await });
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }.await;
+                if let Err(error) = result { tracing::error!(%error, "dispatching publications"); }
+            }
+        }
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}

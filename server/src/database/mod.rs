@@ -1,0 +1,143 @@
+pub mod entities;
+pub mod migrations;
+
+use anyhow::Result;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectOptions, Database, DatabaseConnection, EntityTrait,
+    QueryFilter, Set, TransactionTrait,
+};
+use sea_orm_migration::MigratorTrait;
+
+use entities::repo;
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is before Unix epoch")
+        .as_millis() as i64
+}
+
+pub async fn connect(url: &str) -> Result<DatabaseConnection> {
+    let mut options = ConnectOptions::new(url);
+    options
+        .max_connections(if url.starts_with("sqlite:") { 1 } else { 10 })
+        .sqlx_logging(false);
+    let db = Database::connect(options).await?;
+    let transaction = db.begin().await?;
+    migrations::Migrator::up(&transaction, None).await?;
+    transaction.commit().await?;
+    Ok(db)
+}
+
+pub async fn add_repo(
+    db: &DatabaseConnection,
+    input: muros::api::AddRepo,
+    added_by: &str,
+) -> Result<repo::Model> {
+    input.validate()?;
+    Ok(repo::ActiveModel {
+        id: Set(uuid::Uuid::new_v4().to_string()),
+        forge: Set(input.forge.as_str().into()),
+        url: Set(input.url),
+        owner: Set(input.owner),
+        name: Set(input.name),
+        default_branch: Set(input.default_branch),
+        enabled: Set(true),
+        poll_interval: Set(input.poll_interval as i64),
+        credentials_ref: Set(input.credentials_ref),
+        added_by: Set(added_by.into()),
+        created_at: Set(now()),
+    }
+    .insert(db)
+    .await?)
+}
+
+pub async fn find_repo(
+    db: &DatabaseConnection,
+    owner: &str,
+    name: &str,
+) -> Result<Option<repo::Model>> {
+    Ok(repo::Entity::find()
+        .filter(repo::Column::Owner.eq(owner))
+        .filter(repo::Column::Name.eq(name))
+        .one(db)
+        .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    fn input() -> muros::api::AddRepo {
+        muros::api::AddRepo {
+            url: "https://example.org/team/project.git".into(),
+            owner: "team".into(),
+            name: "project".into(),
+            default_branch: "main".into(),
+            poll_interval: 60,
+            forge: Default::default(),
+            credentials_ref: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_is_idempotent_and_repo_names_are_unique() -> Result<()> {
+        let db = connect("sqlite::memory:").await?;
+        migrations::Migrator::up(&db, None).await?;
+        let repo = add_repo(&db, input(), "test").await?;
+        assert_eq!(
+            find_repo(&db, "team", "project").await?.unwrap().id,
+            repo.id
+        );
+        assert!(add_repo(&db, input(), "test").await.is_err());
+        let fk = db
+            .query_one(Statement::from_string(
+                DbBackend::Sqlite,
+                "PRAGMA foreign_keys",
+            ))
+            .await?
+            .unwrap();
+        assert_eq!(fk.try_get::<i32>("", "foreign_keys")?, 1);
+        migrations::Migrator::down(&db, None).await?;
+        migrations::Migrator::up(&db, None).await?;
+        assert!(find_repo(&db, "team", "project").await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn root_snapshot_migration_preserves_legacy_records() -> Result<()> {
+        use super::entities::{root_record, root_snapshot};
+        let db = connect("sqlite::memory:").await?;
+        migrations::rollback_before(&db, "m0006_root_snapshots").await?;
+        let row = root_record::ActiveModel {
+            id: Set(format!("repo/{}", "a".repeat(64))),
+            run_created_at: Set(123),
+            job_id: Set("old-job".into()),
+        }
+        .insert(&db)
+        .await?;
+        migrations::Migrator::up(&db, None).await?;
+        assert_eq!(
+            root_record::Entity::find_by_id(&row.id).one(&db).await?,
+            Some(row)
+        );
+        assert!(root_snapshot::Entity::find().all(&db).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_survives_reopen() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            temp.path().join("test.db").display()
+        );
+        let db = connect(&url).await?;
+        add_repo(&db, input(), "test").await?;
+        db.close().await?;
+        let reopened = connect(&url).await?;
+        assert!(find_repo(&reopened, "team", "project").await?.is_some());
+        Ok(())
+    }
+}

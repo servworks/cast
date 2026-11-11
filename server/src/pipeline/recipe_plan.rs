@@ -1,0 +1,185 @@
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use muros::{
+    cgroup::Cgroup,
+    eval::{EvalEvent, EvalJob, EvalSettings},
+    recipes::RunContext,
+    repo_config::RepoConfig,
+};
+use sea_orm::EntityTrait;
+use tokio::sync::{mpsc, watch};
+
+use crate::{
+    AppState,
+    database::entities::{repo, run},
+    logs::LiveLog,
+};
+
+pub(super) enum Event {
+    Job {
+        recipe: Option<String>,
+        evaluated: EvalJob,
+    },
+    Diagnostic(Vec<u8>),
+}
+
+pub(super) async fn load(
+    state: &AppState,
+    parent: &run::Model,
+    repository: &repo::Model,
+    worktree: &Path,
+    stopped: &mut watch::Receiver<bool>,
+    capture: &Arc<LiveLog>,
+) -> Result<RepoConfig> {
+    let event = crate::rules::event(state, &parent.id).await?;
+    let fallback = if let Some(event) = &event {
+        event.fallback.clone()
+    } else {
+        crate::rules::settings(state, repository).await?.config
+    };
+    let load = async {
+        if parent.config.get("recipes").is_some() {
+            capture
+                .append(b"[muros: replaying persisted recipe plan]\n".to_vec())
+                .await?;
+            return RepoConfig::from_snapshot(parent.config.clone());
+        }
+        if !crate::rules::configuration_file(worktree)? {
+            let config = RepoConfig::from_snapshot(fallback)?;
+            if config.flake_dir == std::path::Path::new(".") {
+                muros::recipes::source_name(worktree)?;
+            } else {
+                let flake = worktree.join(&config.flake_dir).join("flake.nix");
+                ensure!(
+                    std::fs::symlink_metadata(&flake)?.is_file()
+                        && flake.canonicalize()?.starts_with(worktree.canonicalize()?),
+                    "configured flake must remain inside the repository"
+                );
+            }
+            return Ok(config);
+        }
+        let context = {
+            RunContext {
+                branch: parent.branch.clone(),
+                commit: parent.commit.clone(),
+                default_branch: repository.default_branch.clone(),
+                changed_files: if let Some(event) = &event {
+                    event.changed_files.clone()
+                } else {
+                    muros::git::Git::default().changed_files(worktree).await?
+                },
+                tag: event.as_ref().and_then(|event| event.tag.clone()),
+                event: event
+                    .as_ref()
+                    .map(|event| {
+                        if event.manual {
+                            "manual".into()
+                        } else {
+                            event.kind.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "push".into()),
+            }
+        };
+        let report = crate::recipes::load(
+            worktree,
+            context,
+            state.config.lua.clone(),
+            &std::env::current_exe()?,
+        )
+        .await?;
+        for line in &report.diagnostics {
+            capture
+                .append(format!("[lua] {line}\n").into_bytes())
+                .await?;
+        }
+        report.config()
+    };
+    tokio::pin!(load);
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        tokio::select! {
+            result = &mut load => return result,
+            _ = stopped.changed() => anyhow::bail!("server stopped during recipe configuration"),
+            _ = tick.tick() => {
+                let current = run::Entity::find_by_id(&parent.id).one(&state.db).await?;
+                ensure!(current.is_some_and(|run| run.status == "evaluating"), "recipe configuration cancelled");
+            }
+        }
+    }
+}
+
+pub(super) async fn evaluate(
+    worktree: &Path,
+    config: &RepoConfig,
+    settings: &EvalSettings,
+    group: Option<&Cgroup>,
+    selected: Option<HashMap<String, String>>,
+    sender: mpsc::Sender<Event>,
+) -> Result<()> {
+    let plans = match &config.recipes {
+        Some(recipes) => recipes
+            .iter()
+            .map(|recipe| (Some(recipe.name.clone()), recipe.config()))
+            .collect(),
+        None => vec![(None, config.clone())],
+    };
+    let started = Instant::now();
+    for (index, (name, plan)) in plans.into_iter().enumerate() {
+        if let (Some(selected), Some(name)) = (&selected, &name)
+            && !selected
+                .keys()
+                .any(|attr| attr.starts_with(&format!("{name}::")))
+        {
+            continue;
+        }
+        let mut settings = settings.clone();
+        if let Some(name) = &name {
+            settings.gc_roots = settings.gc_roots.join(format!("recipe-{index}"));
+            tokio::fs::create_dir_all(&settings.gc_roots).await?;
+            sender
+                .send(Event::Diagnostic(
+                    format!(
+                        "\n[muros recipe {name}: {}#{}]\n",
+                        plan.flake_dir.display(),
+                        plan.selection()
+                    )
+                    .into_bytes(),
+                ))
+                .await?;
+        }
+        let remaining = settings
+            .timeout
+            .checked_sub(started.elapsed())
+            .context("recipe evaluation timed out")?;
+        let command = muros::eval::command(worktree, &plan, &settings, group)?;
+        let (tx, mut rx) = mpsc::channel(2);
+        let evaluation = muros::eval::run(command, remaining, tx, group);
+        let forward = async {
+            while let Some(event) = rx.recv().await {
+                let event = match event {
+                    EvalEvent::Job(mut evaluated) => {
+                        if let Some(name) = &name {
+                            evaluated.attr = format!("{name}::{}", evaluated.attr);
+                        }
+                        Event::Job {
+                            recipe: name.clone(),
+                            evaluated,
+                        }
+                    }
+                    EvalEvent::Diagnostic(bytes) => Event::Diagnostic(bytes),
+                };
+                sender.send(event).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(evaluation, forward)?;
+    }
+    Ok(())
+}

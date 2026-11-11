@@ -1,0 +1,213 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+};
+
+use anyhow::{Context, Result};
+use muros::logstore::{Metadata, Writer};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
+use tokio::sync::broadcast;
+
+use crate::{AppState, database::entities::log};
+
+async fn save_metadata(state: &AppState, id: &str, metadata: Metadata) -> Result<()> {
+    log::Entity::update_many()
+        .col_expr(
+            log::Column::Size,
+            Expr::value(metadata.size.min(i64::MAX as u64) as i64),
+        )
+        .col_expr(log::Column::Truncated, Expr::value(metadata.truncated))
+        .filter(log::Column::Id.eq(id))
+        .exec(&state.db)
+        .await?;
+    Ok(())
+}
+
+pub async fn finish(state: &AppState, id: &str, capture: &Arc<LiveLog>) -> Result<()> {
+    save_metadata(state, id, capture.close().await?).await
+}
+
+pub async fn recover(state: &AppState, id: &str) -> Result<()> {
+    if let Some(live) = state.logs.live(id)? {
+        match finish(state, id, &live).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let _ = live.events.send(Event::Closed);
+                tracing::warn!(log = id, %error, "closing interrupted live log failed");
+            }
+        }
+    }
+    if let Some(record) = log::Entity::find_by_id(id).one(&state.db).await? {
+        let sealed =
+            tokio::task::spawn_blocking(move || muros::logstore::seal(Path::new(&record.path)))
+                .await?;
+        match sealed {
+            Ok(metadata) => save_metadata(state, id, metadata).await?,
+            Err(error) => tracing::warn!(log = id, %error, "sealing interrupted log failed"),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub enum Event {
+    Bytes { offset: u64, bytes: Arc<Vec<u8>> },
+    Closed,
+}
+
+pub struct Snapshot {
+    pub bytes: Vec<u8>,
+    pub metadata: Metadata,
+}
+
+pub struct LiveLog {
+    writer: Mutex<Writer>,
+    events: broadcast::Sender<Event>,
+}
+
+impl LiveLog {
+    async fn with<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut Writer, &broadcast::Sender<Event>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let log = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut writer = log
+                .writer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("log writer panicked"))?;
+            f(&mut writer, &log.events)
+        })
+        .await?
+    }
+
+    pub async fn append(self: &Arc<Self>, bytes: Vec<u8>) -> Result<()> {
+        self.with(move |writer, events| {
+            writer.append(&bytes)?;
+            let _ = events.send(Event::Bytes {
+                offset: writer.metadata().size,
+                bytes: Arc::new(bytes),
+            });
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn flush(self: &Arc<Self>) -> Result<()> {
+        self.with(|writer, _| writer.flush()).await
+    }
+
+    pub async fn subscribe(self: &Arc<Self>) -> Result<(Snapshot, broadcast::Receiver<Event>)> {
+        self.with(|writer, events| {
+            let receiver = events.subscribe();
+            let bytes = writer.snapshot()?;
+            Ok((
+                Snapshot {
+                    bytes,
+                    metadata: writer.metadata(),
+                },
+                receiver,
+            ))
+        })
+        .await
+    }
+
+    pub async fn close(self: &Arc<Self>) -> Result<Metadata> {
+        self.with(|writer, events| {
+            let metadata = writer.close()?;
+            let _ = events.send(Event::Closed);
+            Ok(metadata)
+        })
+        .await
+    }
+}
+
+#[derive(Default)]
+pub struct Hub {
+    entries: Mutex<HashMap<String, Weak<LiveLog>>>,
+}
+
+impl Hub {
+    pub async fn create(&self, id: &str, path: PathBuf, cap: usize) -> Result<Arc<LiveLog>> {
+        let writer = tokio::task::spawn_blocking(move || Writer::create(&path, cap)).await??;
+        let (events, _) = broadcast::channel(128);
+        let log = Arc::new(LiveLog {
+            writer: Mutex::new(writer),
+            events,
+        });
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("log registry panicked"))?;
+        entries.retain(|_, entry| entry.strong_count() > 0);
+        entries.insert(id.into(), Arc::downgrade(&log));
+        Ok(log)
+    }
+
+    pub fn live(&self, id: &str) -> Result<Option<Arc<LiveLog>>> {
+        Ok(self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("log registry panicked"))?
+            .get(id)
+            .and_then(Weak::upgrade))
+    }
+
+    pub async fn snapshot(&self, id: &str, path: &Path) -> Result<Snapshot> {
+        if let Some(log) = self.live(id)? {
+            return Ok(log.subscribe().await?.0);
+        }
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let (metadata, bytes) = muros::logstore::read(&path).context("reading stored log")?;
+            Ok(Snapshot { metadata, bytes })
+        })
+        .await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn snapshots_and_subscriptions_have_no_overlap_and_signal_lag() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let hub = Hub::default();
+        let log = hub.create("id", root.path().join("id"), 1024).await?;
+        log.append(b"before".to_vec()).await?;
+        let (snapshot, mut receiver) = log.subscribe().await?;
+        assert_eq!(snapshot.bytes, b"before");
+        assert_eq!(snapshot.metadata.size, 6);
+        log.append(b"after".to_vec()).await?;
+        match receiver.recv().await? {
+            Event::Bytes { offset, bytes } => {
+                assert_eq!(offset, 11);
+                assert_eq!(bytes.as_slice(), b"after");
+            }
+            _ => panic!("missing append"),
+        }
+        for _ in 0..150 {
+            log.append(vec![b'.']).await?;
+        }
+        assert!(matches!(
+            receiver.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        let (snapshot, mut receiver) = log.subscribe().await?;
+        assert_eq!(snapshot.metadata.size, 161);
+        assert_eq!(snapshot.bytes.len(), 161);
+        log.close().await?;
+        assert!(matches!(receiver.recv().await?, Event::Closed));
+        drop(log);
+        assert!(hub.live("id")?.is_none());
+        assert!(
+            hub.snapshot("id", &root.path().join("id"))
+                .await?
+                .metadata
+                .closed
+        );
+        Ok(())
+    }
+}

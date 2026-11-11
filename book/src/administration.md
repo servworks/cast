@@ -1,0 +1,84 @@
+# Administration
+
+## Service and database
+
+Use `services.murosd.settings` for TOML values and `services.murosd.credentials`
+for runtime `LoadCredential` sources. `database.createLocally = true` provisions
+a local PostgreSQL database and owner named `murosd`, authenticated over its Unix
+socket. Otherwise the module uses SQLite under the state directory.
+
+The service runs as `murosd`, with a private runtime directory, restricted writes,
+private temporary files, no capabilities and delegated memory control. It needs
+Nix, Git, bubblewrap, `nix-eval-jobs` and OpenSSH. Static executables do not bundle
+those external programs or a Nix daemon.
+
+The state directory holds the database when using SQLite, worktrees, framed logs
+and generated machines data. Persistent Nix roots live at `build.gc-roots`.
+Do not delete either directory while builds or publication are active.
+
+Startup applies pending schema migrations transactionally, reconciles builders,
+recovers interrupted work and resumes durable queues. You can migrate separately:
+
+```sh
+murosadm -f /secure/admin.toml db migrate
+```
+
+Back up the database, state and configuration before upgrading. Use SQLite's
+backup facility or stop the daemon before copying its database and journal/WAL
+files; use a consistent PostgreSQL dump/snapshot for that backend. Preserve
+referenced Nix outputs/roots as well as database metadata. Restoring only rows
+does not restore missing store paths. Downgrades are not an operator-supported
+automatic migration path.
+
+## Builders and credentials
+
+`muros builder check NAME` checks one builder; `murosadm check-builders` checks
+all registered builders and returns nonzero when any check fails. Admin checks
+use a temporary credential copy and do not rewrite the daemon's machines file.
+Host-key candidates are never saved automatically. Verify replacements separately.
+
+Enabled builders need a valid pinned key and a current successful
+[execution probe](workers.md). Connectivity checks do not create that evidence.
+System assignments select one named
+builder per system; the global cap and each builder's job capacity both apply.
+The scheduler reconciles database state into the machines file before launching
+new work. The NixOS module forces `max-jobs = 0` and `builders-use-substitutes`.
+
+Configuration stores credential references, not token values. Systemd snapshots
+`LoadCredential` sources at service start, so restart the service after rotating
+those source files. Repository `credentials_ref` identifies a credential in the
+service's `CREDENTIALS_DIRECTORY` containing one `Authorization: ...` header.
+Do not embed passwords in Git URLs. SSH Git fetches require independently
+provisioned SSH authentication and known-hosts configuration; the builder key
+is not automatically a repository-fetch key.
+
+## Controls and recovery
+
+- Disabling a repository stops new polling/hook work, not an existing run.
+- Cancelling terminates build subprocess groups and pending publication, but
+  cannot undo external uploads, pins or statuses already accepted.
+- A full run restart re-evaluates the immutable commit. A job restart replaces
+  only that attribute and preserves its siblings. Active runs reject restart.
+- Lua runs retain their resolved recipe plan across restarts; Nix derivations
+  are re-evaluated, but Lua decisions are not recomputed against changed context.
+- Manual restarts bypass failed-result reuse. Already available outputs still
+  take precedence and are not rebuilt.
+- Deleting a repository cancels builds and removes latest-good roots and forge
+  status work. Already queued publication has independent roots and survives
+  deletion. Cancel first if that publication should stop.
+- Forge status delivery is a separate state from the build result. Wait for its
+  acknowledgement before deleting a repository if the forge must see cancellation.
+
+Builds have overall and silence deadlines. Evaluation timeout/OOM, interrupted
+evaluation and interrupted builds become failures, rather than an unbounded
+automatic restart loop. Eligible transport failures receive one build retry;
+ordinary failed derivations do not. Publication and forge delivery retry from
+their durable queues independently.
+
+## Diagnostics
+
+Inspect `journalctl -u murosd`, `/health`, the run/job API and web log pages.
+`/health` checks database reachability, not remote-builder or cache readiness.
+Use builder checks and an actual test build for those. Build/evaluation logs
+are public; repositories must not print secrets into them.
+

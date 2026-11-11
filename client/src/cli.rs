@@ -1,0 +1,204 @@
+use std::{path::PathBuf, time::Duration};
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(version, about = "Build Nix flakes with muros")]
+pub struct Args {
+    #[arg(long, env = "MUROS_CONFIG", global = true)]
+    pub config: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub server: Option<String>,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    Login {
+        name: String,
+        url: url::Url,
+        token: Option<String>,
+    },
+    Use {
+        name: String,
+    },
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommand,
+    },
+    Run {
+        #[command(subcommand)]
+        command: RunCommand,
+    },
+    Job {
+        #[command(subcommand)]
+        command: JobCommand,
+    },
+    Log {
+        id: String,
+        #[arg(long)]
+        follow: bool,
+        #[arg(long, help = "Read an evaluation log by run ID instead of a job log")]
+        eval: bool,
+    },
+    Builder {
+        #[command(subcommand)]
+        command: BuilderCommand,
+    },
+    System {
+        #[command(subcommand)]
+        command: SystemCommand,
+    },
+    Health,
+}
+
+#[derive(Subcommand)]
+pub enum RepoCommand {
+    Add {
+        url: url::Url,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long, default_value = "60s", value_parser = humantime::parse_duration)]
+        interval: Duration,
+        #[arg(long, default_value = "plain", value_parser = ["plain", "gitea", "github"])]
+        forge: String,
+        #[arg(long)]
+        credentials_ref: Option<String>,
+    },
+    List,
+    Remove {
+        repo: String,
+    },
+    Enable {
+        repo: String,
+    },
+    Disable {
+        repo: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RunCommand {
+    List {
+        repo: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "repo",
+            help = "List all repositories, ignoring the checkout"
+        )]
+        all: bool,
+    },
+    Show {
+        id: String,
+    },
+    Manifests {
+        id: String,
+    },
+    Watch {
+        id: String,
+        #[arg(long, default_value = "1s", value_parser = poll_interval)]
+        interval: Duration,
+    },
+    Restart {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum JobCommand {
+    Attempts {
+        id: String,
+    },
+    Observations {
+        attempt: String,
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i64).range(0..))]
+        after: i64,
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=1000))]
+        limit: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum BuilderCommand {
+    List,
+    #[command(about = "Create or replace a builder; disabled unless --enabled is supplied")]
+    Add {
+        name: String,
+        #[arg(long)]
+        address: String,
+        #[arg(long, default_value = "nix-ssh")]
+        user: String,
+        #[arg(long, default_value_t = 4)]
+        jobs: u32,
+        #[arg(long, default_value_t = 1)]
+        speed: u32,
+        #[arg(long, value_delimiter = ',')]
+        systems: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+        #[arg(
+            long,
+            default_value = "",
+            help = "Independently verified SSH algorithm and base64 key"
+        )]
+        host_key: String,
+        #[arg(long)]
+        enabled: bool,
+    },
+    Check {
+        name: String,
+    },
+    #[command(about = "Read worker profile and host resource inventory without executing a build")]
+    Inspect {
+        name: String,
+    },
+    #[command(about = "Run an explicitly authorized target-platform build on a registered worker")]
+    Probe {
+        name: String,
+        #[arg(long)]
+        system: String,
+        #[arg(long, help = "Declare QEMU execution on this native Linux system")]
+        emulated_on: Option<String>,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    Capabilities {
+        name: String,
+    },
+    CancelProbe {
+        name: String,
+        #[arg(long)]
+        system: String,
+    },
+    #[command(about = "Fetch a candidate key without trusting or saving it")]
+    Hostkey {
+        name: String,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SystemCommand {
+    List,
+    Set { system: String, builder: String },
+}
+
+fn poll_interval(value: &str) -> Result<Duration, String> {
+    let duration = humantime::parse_duration(value).map_err(|error| error.to_string())?;
+    if !(Duration::from_millis(100)..=Duration::from_secs(60)).contains(&duration) {
+        return Err("poll interval must be between 100ms and 60s".into());
+    }
+    Ok(duration)
+}

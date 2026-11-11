@@ -1,0 +1,52 @@
+# Written by wing. It records which template generated this project and what each
+# file looked like at the time, so `wing template update` can tell a file you edited
+# from one the template changed. Commit it.
+
+template = "rust"
+name = "muros"
+generated_at = "2026-11-09T00:45:06Z"
+
+[[files]]
+path = ".env.lua"
+hash = "4923876092a6c76f3fa4e75c85effd29"
+
+[[files]]
+path = ".github/workflows/release.yml"
+hash = "04987940c7fca8a9b8701d908f49e3b1"
+
+[[files]]
+path = ".github/workflows/tests.yml"
+hash = "927278f544005e809480b4ef63410301"
+
+[[files]]
+path = ".gitignore"
+hash = "ff65bc3fa09cc4b0dd450d2a6cccfc19"
+
+[[files]]
+path = ".make.lua"
+hash = "24b4d2439aa09963b3c17b56688a6b11"
+
+[[files]]
+path = "Cargo.toml"
+hash = "8662fadbd45cbc862ecf25ddf53c971e"
+
+[[files]]
+path = "PROJECT"
+hash = "641e15ff35a64f63879d90c1dacc8417"
+
+[[files]]
+path = "README.md"
+hash = "b0369449724332a464df64de8548360d"
+
+[[files]]
+path = "examples/main.rs"
+hash = "c98050d38a16804dc9c566027dddaa2b"
+
+[[files]]
+path = "flake.nix"
+hash = "a7934e2831cd1239a903c2c35f06cde3"
+
+[[files]]
+path = "src/lib.rs"
+hash = "ada19fcd55cd7d76469fdda723694416"
+

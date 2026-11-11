@@ -1,0 +1,239 @@
+# Lua recipes
+
+Muros embeds [Luna](https://github.com/onix-os/luna), pinned to an upstream Git
+revision. Lua selects named recipes; Nix still defines and builds derivations.
+Server settings, authentication and credentials remain administrator-controlled.
+
+## Configuration files
+
+Muros reads the checked-out commit. If the root has a regular `flake.nix`, it
+automatically discovers `packages` and `checks` with the server's default cache and no pins. No
+configuration file is needed for an ordinary root flake.
+
+An optional root `.muros.lua` overrides that inference for subfolders, different
+attributes, conditions or cache settings. It works without a root `flake.nix`.
+Malformed or symlinked Lua files fail the run rather than falling back. If neither
+file exists, the run fails with a diagnostic; nested flakes need a Lua override.
+TOML and alternate Lua filenames are not configuration inputs. Modules live under
+`.muros/lua/`.
+
+A present Lua configuration starts with **no recipes**. If all conditions are false,
+the run succeeds without jobs and records that explicit empty plan in its log and
+manifest. An evaluated selection that unexpectedly contains no derivations fails.
+Register at least one recipe to build something.
+The configuration file assigns settings and registers recipes; it returns nothing.
+
+```lua
+local muros = require("muros")
+
+muros.branches = { "release/*" }
+muros.cache = { default = "packages" }
+
+if muros.files.exists("Cargo.toml") then
+    muros.recipe { name = "rust", attribute = "checks" }
+end
+
+if muros.context.is_default_branch then
+    muros.recipe { name = "packages", attribute = "packages" }
+end
+```
+
+## Settings and recipes
+
+Repository settings are `flake_dir`, `attribute`, `discovery`, `lock_file`, `branches`,
+`trigger` and `cache`, as described in [repository configuration](configuration.md#repository-configuration).
+Nested data stays in tables. Unknown settings are errors. The reserved API members
+`recipe`, `files` and `context` cannot be replaced. Ordinary setting assignments
+and recipe declarations validate immediately, with source/line diagnostics.
+
+`muros.recipe { name = "...", ... }` registers a named recipe. It inherits the
+final repository settings and may override `flake_dir`, `attribute`, `discovery`, `lock_file`
+and `cache`. Cache overrides merge their named fields with repository defaults.
+`branches` is repository-wide, not a per-recipe option.
+
+With no `attribute`, a recipe discovers both standard roots. For example,
+`muros.recipe { name = "build" }` discovers `packages` and `checks`.
+`discovery = { "hydraJobs", "nixosConfigurations" }` selects those recognized
+roots instead. An explicit `attribute` takes precedence and keeps its old,
+relative job names. See [job discovery](discovery.md) for all supported roots.
+
+Names contain ASCII letters, digits, dots, underscores or hyphens, are at most
+64 bytes, and cannot be `.` or `..`. At most 128 recipes are allowed. Registering
+the same name again replaces its declaration without changing its position.
+Different recipes may select the same Nix attribute without colliding: job names
+are `recipe::attribute`. The job API also supplies `recipe` and `source_attr`.
+
+Lua cache rules are **ordered arrays**, not unordered maps:
+
+```lua
+local muros = require("muros")
+
+muros.cache = {
+    default = "packages",
+    pin = true,
+    pin_name = "{recipe}-{name}-{system}",
+    no_pin = { "*-temporary" },
+    rules = {
+        { "kernel-*", "kernels" },
+        { "*", "packages" },
+    },
+}
+muros.recipe { name = "release", attribute = "packages" }
+```
+
+The first matching rule wins. Patterns match the original Nix attribute's final
+component. Pin templates additionally support `{recipe}`; include it when two
+recipes would otherwise publish the same pin. Pins remain default-branch-only.
+
+## Files and run context
+
+All paths are relative to the repository root, not `flake_dir`.
+
+| Helper | Result |
+|---|---|
+| `muros.files.exists(path)` | Whether a regular file or directory exists |
+| `muros.files.is_file(path)` | Whether a regular file exists |
+| `muros.files.is_dir(path)` | Whether a directory exists |
+| `muros.files.read(path)` | UTF-8 contents, at most 1 MiB per read |
+| `muros.files.glob(pattern)` | Sorted matching regular-file paths |
+| `muros.files.changed(pattern)` | Whether any changed path matches |
+
+Globs use `/` as a literal directory separator; `**` traverses directories.
+Absolute paths, `..`, `.git`, special files and symlinks are not readable.
+Globs omit symlinks and special files. Reads are capped at 8 MiB total, file
+operations at 10,000, and each glob at 20,000 visited entries and 64 directory
+levels. Missing reads are errors; existence checks return false for missing paths.
+
+`muros.context` is read-only and contains `branch`, `commit`, `default_branch`,
+`is_default_branch` and `changed_files`. Changed paths are compared against the
+commit's **first parent**, including deleted files and both sides of renames.
+A root commit lists every tracked file. This is not a comparison against the last
+successful CI run. Git fetches include the immediate parents for this purpose.
+
+```lua
+local muros = require("muros")
+
+if muros.files.changed("src/**") or muros.files.changed("Cargo.lock") then
+    muros.recipe { name = "changed-rust", attribute = "checks" }
+end
+```
+
+## Reusable modules
+
+`require("muros")` returns the same API table as the `muros` global.
+`require("team.rust")` loads `.muros/lua/team/rust.lua`, or
+`.muros/lua/team/rust/init.lua` when the first path is absent. Modules execute once
+per evaluation and may return helpers. Cyclic imports fail. Modules cannot be
+loaded from the host, downloaded at runtime or supplied as Lua bytecode.
+
+Recipes can be registered by the module itself or by functions it returns.
+Commit the module alongside the configuration so both are pinned to the run.
+
+## Execution, errors and restarts
+
+The worker exposes selected base, string, table, math and UTF-8 functions. It
+does not expose `io`, `os`, `debug`, `package`, filesystem loaders, dynamic `load`,
+bytecode dumps, randomness, coroutines or garbage-collector controls. `print`
+produces bounded evaluation-log diagnostics, not a separate shell command.
+
+Workers run in mandatory user/PID/network namespaces with a read-only checkout,
+no Nix daemon socket and a cleared environment. Only the executable, Nix store,
+request file, devices and private temporary filesystem are mounted. Process
+limits bound address space, CPU, descriptors and output; the VM additionally
+enforces a total fuel budget and checks memory between execution slices.
+
+The administrator's `[lua]` settings are `fuel` (default 5,000,000), `memory-bytes`
+(64 MiB) and `timeout-ms` (5,000). Scripts cannot increase these limits. VM memory
+checks are not exact allocation quotas; OS limits contain overshoot. Configuration
+errors and resource failures fail the run before build scheduling. Cancellation
+and server shutdown terminate the worker process group.
+
+Resolved settings and recipes are persisted in the run. Restarts replay that
+plan and re-evaluate its Nix derivations at the same commit; they do not rerun Lua
+against changed server context. A per-job restart evaluates its owning recipe and
+replaces only the selected job. New commits produce new configuration evaluations.
+
+## Repository trigger rules
+
+Use **Repository → Rules** for projects without a configuration file, or assign
+the same settings in `.muros.lua`. The file on the **registered default branch**
+controls scheduling and overrides UI defaults; invalid Lua fails closed rather
+than falling back to UI settings. The selected build commit supplies its own
+recipes. UI defaults apply to that build only when it has no `.muros.lua`.
+
+```lua
+muros.trigger = {
+    mode = "tag",
+    branches = { "main" },
+    branches_ignore = {},
+    tags = { "v*" },
+    tags_ignore = { "*-rc*" },
+    paths = {},
+    paths_ignore = { "docs/**", "*.md" },
+    manual = true,
+}
+muros.cache = { pin = true, pin_name = "{name}-{system}" }
+muros.recipe { name = "release" }
+```
+
+The modes are `push`, `tag`, `push_or_tag` and `manual` (no automatic builds).
+Empty `branches` means the registered default branch. With nonempty branches,
+only those patterns match; exclusions win. Tag mode requires a nonempty `tags`
+list. Fields are glob arrays, not regular expressions. File globs use `/` as a
+separator: `src/**` includes descendants. An eligible changed file must match
+an include (if provided) and not match an exclude. A docs-only change can therefore
+be skipped even if other ignored paths also changed. Deleted paths are included.
+
+Both lightweight and annotated tags are supported. A tag can be created before
+its commit is merged; it becomes eligible once that commit is reachable from an
+allowed branch, including through a merge commit. Muros builds the tagged commit,
+not the later merge commit. On first enabling a tag policy, only the newest
+eligible tag per branch is scheduled, ordered by commit time and tag name for
+ties. Older eligible tags form the baseline. Subsequent matching tags and moved
+tags are handled once per branch/name/commit. Tags still outside the branch wait
+for a later merge. Push and tag events for the same commit have separate history;
+new pushes do not cancel tag builds.
+
+Push path filters compare against the previous observed head, covering multiple
+commits between polls. Tag filters compare against the previous processed release.
+The first comparison uses all tracked files. A skipped change advances that
+comparison baseline. Git references and policy decisions survive daemon restarts.
+
+`Build now` bypasses path filters, but respects branch selection, tag-only mode
+and `manual = false`. It targets the registered default branch; tag-only mode
+selects its newest eligible tag and refuses an untagged branch. It refreshes Lua
+and UI fallback settings, retries failures and reuses successful Nix outputs.
+Ordinary **Restart** still replays its persisted recipe plan.
+
+The Rules form also exposes `flake_dir`, `attribute`, `lock_file`, cache routing,
+pin enable/name and excluded outputs. It can select a nested flake without adding
+a file. Pinning remains opt-in and only promotes builds on the registered default
+branch; `{name}-{system}` keeps architecture-specific outputs separate. UI changes
+do not rewrite repository files or silently override a checked-in configuration.
+
+Lua is evaluated in the existing isolated worker both for policy discovery and
+for building. `muros.context.event` is `policy`, `push`, `tag`, `manual` or `check`;
+`muros.context.tag` is the selected tag or nil. Recipe conditions should allow
+policy inspection when referring to event-specific context. No registered recipes
+still means no jobs; a rules-only file should register the default recipe as in
+the examples above. File/UI errors and the last scheduling decision are visible
+on the Rules page. Limits are 64 patterns per field, 64 matching branches, 2048
+matching tags, and 64 newly queued runs per scan.
+
+### Local configuration check
+
+```sh
+murosadm check-recipes ./repository --branch main --default-branch main
+```
+
+This reads the current checkout's files and Git HEAD, uses the same isolated Lua
+worker as the daemon, and prints the resolved plan and diagnostics as JSON. It
+does not read server configuration, open a database, run Nix evaluation or build
+anything. A script error exits with status 2. Local uncommitted file edits are
+visible to this command; changed-file context still compares committed HEAD to
+its parent. The daemon always uses its exact-commit checkout.
+
+Use `oslo make test-lua`, `oslo make test-lua-worker` and `oslo make test-lua-vm`
+from the Nix dev shell for the engine, actual isolated worker/CLI and remote-build
+acceptance. The worker suite explicitly exercises namespace isolation, allocation
+failure, output limits, cancellation and descendant cleanup.
