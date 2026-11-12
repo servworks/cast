@@ -339,7 +339,7 @@ async fn execute(
                 return Ok(Outcome::ReusedFailure(source));
             }
         };
-        let cached = job.cache_status != "notBuilt" || reuse;
+        let mut cached = job.cache_status != "notBuilt" || reuse;
         let out_link = roots::temporary(state, &job.run_id, &job.id)?;
         tokio::fs::create_dir_all(out_link.parent().unwrap()).await?;
         for attempt in 1..=2 {
@@ -360,6 +360,13 @@ async fn execute(
                 Ok(result) => result.retryable(),
                 Err(error) => crate::workers::profile_retryable(error),
             };
+            // A cached output that cannot be downloaded is built on a builder instead.
+            let downloaded = matches!(&result, Ok(result) if result.status.success());
+            if attempt == 1 && cached && !downloaded && !*cancelled.borrow() {
+                capture.append(b"\n[muros: the cached output could not be downloaded; building it on a builder]\n".to_vec()).await?;
+                cached = false;
+                continue;
+            }
             if attempt == 1 && retryable {
                 capture.append(b"\n[muros: infrastructure error; retrying once]\n".to_vec()).await?;
                 tokio::select! { _ = cancelled.changed() => anyhow::bail!("build cancelled before retry"), _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
