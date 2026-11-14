@@ -10,6 +10,26 @@ use tokio::process::Command;
 use crate::process;
 
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+/// Fetch tries, waiting 5, 10, 20 and 40 seconds between them.
+const FETCH_ATTEMPTS: u32 = 5;
+
+/// Whether a failed fetch is the forge or network being briefly away, worth a retry.
+fn transient(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    [
+        "returned error: 50",
+        "could not resolve host",
+        "connection refused",
+        "connection reset",
+        "connection timed out",
+        "failed to connect",
+        "operation timed out",
+        "the remote end hung up unexpectedly",
+        "early eof",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
 
 /// Parses a Git remote for validation; fetches must retain its original spelling.
 pub fn remote_url(value: &str) -> Result<url::Url> {
@@ -214,16 +234,31 @@ impl Git {
             tokio::fs::create_dir_all(directory).await?;
             self.run(self.command().arg("init").arg("--quiet").arg(directory))
                 .await?;
-            self.run(self.command().arg("-C").arg(directory).args([
-                "fetch",
-                "--quiet",
-                "--depth=2",
-                "--no-tags",
-                "--",
-                url,
-                commit,
-            ]))
-            .await?;
+            // A forge restarting (a 502, a refused connection) fails one fetch, not the run.
+            let mut wait = Duration::from_secs(5);
+            for attempt in 1.. {
+                let fetched = self
+                    .run(self.command().arg("-C").arg(directory).args([
+                        "fetch",
+                        "--quiet",
+                        "--depth=2",
+                        "--no-tags",
+                        "--",
+                        url,
+                        commit,
+                    ]))
+                    .await;
+                match fetched {
+                    Ok(_) => break,
+                    Err(error) if attempt >= FETCH_ATTEMPTS || !transient(&error) => {
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(wait).await;
+                        wait *= 2;
+                    }
+                }
+            }
             self.run(self.command().arg("-C").arg(directory).args([
                 "checkout",
                 "--quiet",
@@ -378,6 +413,16 @@ pub fn parse_references(output: &str) -> Result<References> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_forge_outages_are_retried() {
+        let outage = anyhow::anyhow!(
+            "fatal: unable to access 'https://git.example.org/a/b/': The requested URL returned error: 502"
+        );
+        let missing = anyhow::anyhow!("fatal: remote error: upload-pack: not our ref ffff");
+        assert!(transient(&outage));
+        assert!(!transient(&missing));
+    }
 
     #[test]
     fn scp_remote_validation_preserves_the_fetch_spelling() -> Result<()> {
