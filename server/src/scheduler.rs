@@ -45,10 +45,10 @@ impl Rotation {
             .map_or(0, |index| (index + 1) % runs.len().max(1));
         for offset in 0..runs.len() {
             let run = &runs[(start + offset) % runs.len()];
+            // The run's first job not already building elsewhere, not just its first job.
             if let Some(job) = jobs
                 .iter()
-                .find(|job| job.run_id == run.id)
-                .filter(|job| !active_drvs.contains(&job.drv_path))
+                .find(|job| job.run_id == run.id && !active_drvs.contains(&job.drv_path))
             {
                 self.last = Some(run.id.clone());
                 return Some(job);
@@ -779,14 +779,16 @@ mod tests {
                 )
                 .is_none()
         );
-        assert!(
+        // A job already building elsewhere does not hold back the rest of its run.
+        assert_eq!(
             rotation
                 .next(
                     &runs,
                     &[job("a", "blocked"), job("a", "later")],
                     &HashSet::from(["blocked".into()])
                 )
-                .is_none()
+                .map(|job| job.id.as_str()),
+            Some("later")
         );
     }
 }
