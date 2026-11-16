@@ -153,14 +153,34 @@ async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
     ))
 }
 
-async fn repos(State(state): State<AppState>) -> Result<Json<Vec<repo::Model>>, ApiError> {
-    Ok(Json(
-        repo::Entity::find()
-            .order_by_asc(repo::Column::Owner)
-            .order_by_asc(repo::Column::Name)
-            .all(&state.db)
-            .await?,
-    ))
+fn public_repo(
+    state: &AppState,
+    identity: &Identity,
+    repo: repo::Model,
+) -> Result<Value, ApiError> {
+    let mut value = serde_json::to_value(repo).map_err(|error| ApiError::Internal(error.into()))?;
+    if identity.hides_infrastructure(state)
+        && let Some(fields) = value.as_object_mut()
+    {
+        fields.remove("added_by");
+        fields.remove("credentials_ref");
+    }
+    Ok(value)
+}
+
+async fn repos(
+    State(state): State<AppState>,
+    identity: Identity,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    repo::Entity::find()
+        .order_by_asc(repo::Column::Owner)
+        .order_by_asc(repo::Column::Name)
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|repo| public_repo(&state, &identity, repo))
+        .collect::<Result<_, _>>()
+        .map(Json)
 }
 
 #[derive(Default, Deserialize)]
@@ -373,13 +393,13 @@ async fn run_jobs(
 
 async fn get_repo(
     State(state): State<AppState>,
+    identity: Identity,
     Path((owner, name)): Path<(String, String)>,
-) -> Result<Json<repo::Model>, ApiError> {
-    Ok(Json(
-        database::find_repo(&state.db, &owner, &name)
-            .await?
-            .ok_or(ApiError::NotFound)?,
-    ))
+) -> Result<Json<Value>, ApiError> {
+    let repo = database::find_repo(&state.db, &owner, &name)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(public_repo(&state, &identity, repo)?))
 }
 
 pub(crate) async fn add_repo(

@@ -89,6 +89,11 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/jobs/{id}/log`, `/runs/{id}/log` | GET raw build/evaluation logs, streamed frame by frame |
 | `/jobs/{id}/log/stream`, `/runs/{id}/log/stream` | GET SSE build/evaluation logs |
 
+With `ui.public-infrastructure = false`, anonymous requests to `/builders` and
+`/repos` (API and pages) omit builder addresses, SSH users, host keys and check
+errors, and repository `added_by` and `credentials_ref`. Signed-in users still
+see them. The default, `true`, keeps today's public view.
+
 Log reads, raw and SSE together, are limited to `api.max-log-streams` at once
 (default 32) and return 429 beyond that. Signed-in administrators fall back to a
 separate pool of `api.admin-log-streams` (default 4), so they are never locked out.

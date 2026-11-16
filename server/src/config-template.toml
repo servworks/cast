@@ -44,6 +44,9 @@ post-build = [] # argv arrays, executed after publishing
 # orphans = true       # delete logs no run, job or attempt refers to
 # interval = "1h"
 
+[ui]
+# public-infrastructure = true # false hides builder addresses, users, errors and repository credentials refs from anonymous users
+
 [api]
 # max-log-streams = 32   # concurrent raw and SSE log reads
 # admin-log-streams = 4  # extra reads reserved for signed-in administrators

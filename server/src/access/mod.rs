@@ -26,6 +26,10 @@ pub struct Identity {
 }
 
 impl Identity {
+    pub(crate) fn hides_infrastructure(&self, state: &AppState) -> bool {
+        !state.config.ui.public_infrastructure && !self.signed_in()
+    }
+
     pub(crate) fn browser(&self) -> bool {
         self.signed_in() && self.claims.is_none()
     }

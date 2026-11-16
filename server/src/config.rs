@@ -27,6 +27,7 @@ pub struct Config {
     pub forges: BTreeMap<String, crate::forge::Instance>,
     pub api: Api,
     pub retention: Retention,
+    pub ui: Ui,
 }
 
 impl Default for Config {
@@ -47,6 +48,20 @@ impl Default for Config {
             forges: BTreeMap::new(),
             api: Api::default(),
             retention: Retention::default(),
+            ui: Ui::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Ui {
+    pub public_infrastructure: bool,
+}
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            public_infrastructure: true,
         }
     }
 }

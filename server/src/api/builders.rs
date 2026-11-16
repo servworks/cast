@@ -103,7 +103,11 @@ async fn cancel_probe(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list(State(state): State<AppState>) -> Result<Json<Vec<Value>>, ApiError> {
+async fn list(
+    State(state): State<AppState>,
+    identity: Identity,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    let hidden = identity.hides_infrastructure(&state);
     let rows = builder::Entity::find()
         .order_by_asc(builder::Column::Name)
         .all(&state.db)
@@ -120,6 +124,11 @@ async fn list(State(state): State<AppState>) -> Result<Json<Vec<Value>>, ApiErro
                 serde_json::to_value(&row).map_err(|error| ApiError::Internal(error.into()))?;
             value["systems"] =
                 serde_json::to_value(systems).map_err(|error| ApiError::Internal(error.into()))?;
+            if hidden && let Some(fields) = value.as_object_mut() {
+                for field in ["address", "user", "host_key", "last_error"] {
+                    fields.remove(field);
+                }
+            }
             Ok(value)
         })
         .collect::<Result<_, ApiError>>()?;

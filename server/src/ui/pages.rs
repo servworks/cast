@@ -376,7 +376,20 @@ pub async fn builders(
                 builder,
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let rows = if identity.hides_infrastructure(&state) {
+        rows.into_iter()
+            .map(|mut row| {
+                row.builder.address = "hidden".into();
+                row.builder.user = "hidden".into();
+                row.builder.host_key.clear();
+                row.error.clear();
+                row
+            })
+            .collect()
+    } else {
+        rows
+    };
     render(&state, identity, "Builders", "builders", |identity| {
         Builders { identity, rows }.render()
     })

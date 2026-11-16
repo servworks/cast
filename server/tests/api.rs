@@ -912,6 +912,23 @@ async fn builders_are_admin_only_and_machine_state_is_reconciled() -> Result<()>
     let list: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
     assert_eq!(list.as_array().unwrap().len(), 2);
     assert!(list[0].get("last_check").is_some());
+    assert!(list[0].get("address").is_some());
+    let mut private = state.clone();
+    std::sync::Arc::make_mut(&mut private.config)
+        .ui
+        .public_infrastructure = false;
+    let private = muros_server::api::router(private);
+    for token in [None, Some(admin.as_str())] {
+        let response = private
+            .clone()
+            .oneshot(request("GET", "/api/v1/builders", token, Value::Null))
+            .await?;
+        let list: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
+        for field in ["address", "user", "host_key", "last_error"] {
+            assert_eq!(list[0].get(field).is_none(), token.is_none(), "{field}");
+        }
+    }
     assert_eq!(
         router
             .clone()
