@@ -65,6 +65,32 @@ async fn read_outputs(state: &AppState, run: &str, job: &str) -> Result<BTreeMap
     }
 }
 
+async fn named_outputs(state: &AppState, row: &job::Model) -> Result<serde_json::Value> {
+    let built = crate::scheduler::output_paths(&row.outputs);
+    let evaluated = crate::database::entities::job_eval::Entity::find_by_id(&row.id)
+        .one(&state.db)
+        .await?
+        .map(|metadata| metadata.raw["outputs"].clone())
+        .and_then(|outputs| outputs.as_object().cloned())
+        .unwrap_or_default();
+    let mut named = serde_json::Map::new();
+    for (name, path) in &evaluated {
+        match path.as_str() {
+            Some(path) if built.iter().any(|built| built == path) => {
+                named.insert(name.clone(), serde_json::json!(path));
+            }
+            _ if evaluated.len() == 1 && built.len() == 1 => {
+                named.insert(name.clone(), serde_json::json!(built[0]));
+            }
+            _ => {}
+        }
+    }
+    if named.is_empty() && built.len() == 1 {
+        named.insert("out".into(), serde_json::json!(built[0]));
+    }
+    Ok(serde_json::Value::Object(named))
+}
+
 async fn recipe_outputs(
     state: &AppState,
     parent: &run::Model,
@@ -86,25 +112,22 @@ async fn recipe_outputs(
         if rows.is_empty() {
             continue;
         }
+        let mut named = Vec::new();
         for row in &rows {
-            if let Some(outputs) = row.outputs.as_object() {
-                paths.extend(
-                    outputs
-                        .values()
-                        .filter_map(|path| path.as_str())
-                        .filter(|path| path.starts_with("/nix/store/"))
-                        .map(str::to_owned),
-                );
-            }
+            paths.extend(
+                crate::scheduler::output_paths(&row.outputs)
+                    .into_iter()
+                    .filter(|path| path.starts_with("/nix/store/")),
+            );
+            named.push((
+                row.attr[prefix.len()..].to_owned(),
+                named_outputs(state, row).await?,
+            ));
         }
-        let value = if let [row] = rows.as_slice() {
-            row.outputs.clone()
+        let value = if named.len() == 1 {
+            named.remove(0).1
         } else {
-            serde_json::Value::Object(
-                rows.iter()
-                    .map(|row| (row.attr[prefix.len()..].to_owned(), row.outputs.clone()))
-                    .collect(),
-            )
+            serde_json::Value::Object(named.into_iter().collect())
         };
         recipes.insert(need.clone(), value);
     }
