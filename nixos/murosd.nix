@@ -142,7 +142,6 @@ in {
         TasksMax = cfg.tasksMax;
         ProtectKernelModules = true;
         ProtectClock = true;
-        ProtectHostname = true;
         LockPersonality = true;
         RestrictRealtime = true;
         RestrictSUIDSGID = true;

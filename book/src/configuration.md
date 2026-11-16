@@ -74,12 +74,12 @@ equivalent to the tested module.
 
 The unit caps itself with `services.murosd.memoryMax` (default `16G`, which must
 exceed `eval.memory-limit`), optional `memoryHigh` and `tasksMax` (default
-8192). It also sets `ProtectKernelModules`, `ProtectClock`, `ProtectHostname`,
+8192). It also sets `ProtectKernelModules`, `ProtectClock`,
 `LockPersonality`, `RestrictRealtime`, `RestrictSUIDSGID`,
 `SystemCallArchitectures=native` and `RestrictAddressFamilies`. It does not set
-`ProtectKernelTunables` or `ProtectKernelLogs`: both overmount parts of `/proc`,
-and Linux then refuses the fresh procfs that the bwrap evaluation sandbox
-mounts. Nor does it set `ProtectControlGroups`, which conflicts with
+`ProtectKernelTunables`, `ProtectKernelLogs` or `ProtectHostname`: each
+overmounts part of `/proc`, and Linux then refuses ("mount too revealing") the
+fresh procfs that the bwrap evaluation sandbox mounts. Nor does it set `ProtectControlGroups`, which conflicts with
 `Delegate=memory`, or `RestrictNamespaces`, since bwrap needs user namespaces.
 
 `murosd` is a Nix trusted user because it passes a per-build `--builders` file
