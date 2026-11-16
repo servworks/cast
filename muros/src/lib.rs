@@ -2,6 +2,7 @@ pub mod api;
 pub mod build;
 pub mod builder;
 pub mod cgroup;
+pub mod envs;
 pub mod eval;
 pub mod git;
 pub mod jobs;

@@ -351,6 +351,70 @@ pub fn lock_command(
     wrap(args, &prepared.worktree, cgroup)
 }
 
+pub fn env_command(
+    worktree: &Path,
+    config: &RepoConfig,
+    settings: &EvalSettings,
+    cgroup: Option<&Cgroup>,
+    select: &str,
+    flake: bool,
+) -> Result<Command> {
+    let mut plan = config.clone();
+    plan.attribute = None;
+    plan.recipes = None;
+    plan.jobs = None;
+    let prepared = prepare(worktree, &plan, settings, cgroup, None)?;
+    let reference = prepared.reference.clone();
+    let mut args = prepared.args.clone();
+    args.push(executable("nix-eval-jobs")?.into_os_string());
+    if flake {
+        args.extend([
+            "--flake".into(),
+            reference.into(),
+            "--select".into(),
+            select.into(),
+        ]);
+    } else {
+        args.extend(["--expr".into(), crate::envs::standalone(select).into()]);
+    }
+    args.extend(common_options(settings));
+    if flake && let Some(lock) = reference_lock(&prepared, &plan, settings) {
+        args.extend(["--reference-lock-file".into(), lock.into_os_string()]);
+    }
+    wrap(args, &prepared.worktree, cgroup)
+}
+
+fn common_options(settings: &EvalSettings) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "--check-cache-status".into(),
+        "--force-recurse".into(),
+        "--workers".into(),
+        settings.workers.to_string().into(),
+        "--max-memory-size".into(),
+        settings.max_memory_size.to_string().into(),
+        "--gc-roots-dir".into(),
+        settings.gc_roots.clone().into_os_string(),
+    ];
+    for (name, value) in [
+        (
+            "extra-experimental-features",
+            "nix-command flakes".to_owned(),
+        ),
+        ("accept-flake-config", "false".into()),
+        ("max-jobs", "0".into()),
+        ("allow-import-from-derivation", "false".into()),
+        ("builders", String::new()),
+        ("substituters", settings.substituters.join(" ")),
+        (
+            "trusted-public-keys",
+            settings.trusted_public_keys.join(" "),
+        ),
+    ] {
+        args.extend(["--option".into(), name.into(), value.into()]);
+    }
+    args
+}
+
 pub fn command(
     worktree: &Path,
     config: &RepoConfig,
