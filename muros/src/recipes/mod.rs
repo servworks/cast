@@ -30,7 +30,12 @@ const SETTINGS: [&str; 7] = [
     "cache",
     "trigger",
 ];
-const RESERVED: [&str; 3] = ["recipe", "files", "context"];
+const RESERVED: [&str; 4] = ["recipe", "job", "files", "context"];
+const JOB_DEFAULTS: &str = "defaults";
+
+fn native_system() -> String {
+    format!("{}-linux", std::env::consts::ARCH)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -179,6 +184,7 @@ fn evaluate_inner(
     let text = files.read(source)?;
     validate_source(&text)?;
     let registered = Rc::new(RefCell::new(IndexMap::<String, Json>::new()));
+    let jobs = Rc::new(RefCell::new(IndexMap::<String, Json>::new()));
     let mut lua = Lua::core();
     let (module, reserved) = lua.try_enter(|ctx| {
         let allowed = ["_G", "_VERSION", "assert", "error", "pcall", "xpcall", "pairs", "ipairs", "next",
@@ -206,6 +212,20 @@ fn evaluate_inner(
                 return Err(RuntimeError::new(anyhow::anyhow!("at most 128 recipes are allowed")).into());
             }
             recipes.insert(name, value);
+            stack.clear();
+            Ok(CallbackReturn::Return)
+        }))?;
+        let job_registration = jobs.clone();
+        module.set(ctx, "job", native_callback(ctx, move |ctx, _, mut stack| {
+            let values = stack.consume::<Table>(ctx)?;
+            let value = value::to_json(ctx, Value::Table(values)).map_err(RuntimeError::new)?;
+            let name = value.get("name").and_then(Json::as_str).ok_or_else(|| RuntimeError::new(anyhow::anyhow!("job requires a string name")))?.to_owned();
+            validate_recipe_name(&name).map_err(RuntimeError::new)?;
+            let mut jobs = job_registration.borrow_mut();
+            if !jobs.contains_key(&name) && jobs.len() >= 256 {
+                return Err(RuntimeError::new(anyhow::anyhow!("at most 256 jobs are allowed")).into());
+            }
+            jobs.insert(name, value);
             stack.clear();
             Ok(CallbackReturn::Return)
         }))?;
@@ -287,6 +307,14 @@ fn evaluate_inner(
         metatable.set(ctx, "__metatable", false)?;
         metatable.set(ctx, "__newindex", native_callback(ctx, move |ctx, _, mut stack| {
             let (target, key, value) = stack.consume::<(Table, String, Value)>(ctx)?;
+            if key == JOB_DEFAULTS {
+                if !matches!(value, Value::Nil | Value::Table(_)) {
+                    return Err(RuntimeError::new(anyhow::anyhow!("muros.defaults must be a table")).into());
+                }
+                target.set(ctx, key, value)?;
+                stack.clear();
+                return Ok(CallbackReturn::Return);
+            }
             if !SETTINGS.contains(&key.as_str()) {
                 return Err(RuntimeError::new(anyhow::anyhow!("unknown or reserved muros setting {key:?}")).into());
             }
@@ -335,6 +363,7 @@ fn evaluate_inner(
             }
         }
         let mut settings = serde_json::Map::new();
+        let mut job_defaults = json!({});
         for (key, value) in module.iter(ctx) {
             let Value::String(key) = key else {
                 return Err(
@@ -343,6 +372,10 @@ fn evaluate_inner(
             };
             let key = std::str::from_utf8(key.as_bytes()).map_err(RuntimeError::new)?;
             if RESERVED.contains(&key) {
+                continue;
+            }
+            if key == JOB_DEFAULTS {
+                job_defaults = value::to_json(ctx, value).map_err(RuntimeError::new)?;
                 continue;
             }
             if !SETTINGS.contains(&key) {
@@ -355,8 +388,9 @@ fn evaluate_inner(
                 value::to_json(ctx, value).map_err(RuntimeError::new)?,
             );
         }
-        Ok(Json::Object(settings))
+        Ok((Json::Object(settings), job_defaults))
     })?;
+    let (settings, job_defaults) = settings;
     let mut defaults = RepoConfig::default().snapshot()?;
     merge(&mut defaults, settings)?;
     let mut config = RepoConfig::from_snapshot(defaults.clone())?;
@@ -384,6 +418,15 @@ fn evaluate_inner(
         });
     }
     config.recipes = Some(recipes);
+    if !jobs.borrow().is_empty() {
+        let system = native_system();
+        config.jobs = Some(
+            jobs.borrow()
+                .values()
+                .map(|fields| crate::jobs::JobSpec::from_lua(&job_defaults, fields, &system))
+                .collect::<Result<_>>()?,
+        );
+    }
     config.validate()?;
     Ok(config)
 }

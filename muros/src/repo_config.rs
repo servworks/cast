@@ -20,6 +20,8 @@ pub struct RepoConfig {
     pub cache: CacheConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipes: Option<Vec<Recipe>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<Vec<crate::jobs::JobSpec>>,
 }
 
 impl Default for RepoConfig {
@@ -33,6 +35,7 @@ impl Default for RepoConfig {
             trigger: None,
             cache: CacheConfig::default(),
             recipes: None,
+            jobs: None,
         }
     }
 }
@@ -218,6 +221,19 @@ impl RepoConfig {
                 ensure!(names.insert(&recipe.name), "duplicate recipe name");
                 recipe.config().validate()?;
             }
+        }
+        if let Some(jobs) = &self.jobs {
+            crate::jobs::validate_all(jobs)?;
+            let recipes: std::collections::HashSet<_> = self
+                .recipes
+                .iter()
+                .flatten()
+                .map(|recipe| &recipe.name)
+                .collect();
+            ensure!(
+                jobs.iter().all(|job| !recipes.contains(&job.name)),
+                "a job and a recipe cannot share a name"
+            );
         }
         for path in [&self.flake_dir, &self.lock_file] {
             ensure!(

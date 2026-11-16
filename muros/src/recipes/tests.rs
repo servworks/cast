@@ -442,3 +442,37 @@ fn runtime_and_module_errors_include_the_source_line() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn jobs_register_by_name_inherit_defaults_and_survive_snapshots() -> Result<()> {
+    let config = run(r#"
+        local muros = require("muros")
+        muros.defaults = { shell = ".#ci", timeout = "20m" }
+        muros.recipe { name = "static", attribute = "packages" }
+        muros.job { name = "test", run = "cargo test" }
+        muros.job { name = "test", run = "cargo test --locked" }
+        muros.job { name = "hello", run = "hello", shell = nil, packages = { "hello" } }
+    "#);
+    let error = config.err().map(|error| format!("{error:#}"));
+    assert!(error.as_deref().unwrap_or_default().contains("set shell or packages"), "{error:?}");
+    let config = run(r#"
+        local muros = require("muros")
+        muros.defaults = { timeout = "20m" }
+        muros.recipe { name = "static", attribute = "packages" }
+        muros.job { name = "test", shell = ".#ci", run = "cargo test" }
+        muros.job { name = "test", shell = ".#ci", run = "cargo test --locked" }
+        muros.job { name = "hello", run = "hello", packages = { "hello" } }
+    "#)?;
+    let jobs = config.jobs.clone().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].name, "test");
+    assert_eq!(jobs[0].run, "cargo test --locked");
+    assert_eq!(jobs[0].timeout_seconds, 1200);
+    assert_eq!(jobs[1].packages, ["hello"]);
+    let restored = RepoConfig::from_snapshot(config.snapshot()?)?;
+    assert_eq!(restored.jobs, config.jobs);
+    assert!(run("local muros = require('muros'); muros.defaults = 3").is_err());
+    assert!(run("local muros = require('muros'); muros.job = nil").is_err());
+    assert!(run("local muros = require('muros'); muros.recipe { name = 'x' }; muros.job { name = 'x', run = 'true' }").is_err());
+    Ok(())
+}
