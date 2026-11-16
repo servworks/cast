@@ -27,6 +27,8 @@ pub struct JobSpec {
     pub optional: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +162,7 @@ impl JobSpec {
         let spec = Self {
             needs: strings(merged.get("needs"), "needs")?,
             artifacts: strings(merged.get("artifacts"), "artifacts")?,
+            secrets: strings(merged.get("secrets"), "secrets")?,
             when,
             optional,
             name: text("name").context("job requires a string name")?,
@@ -213,6 +216,19 @@ impl JobSpec {
         ensure!(
             self.artifacts.len() <= 32,
             "job {}: at most 32 artifact patterns",
+            self.name
+        );
+        ensure!(
+            self.secrets.len() <= 32
+                && self.secrets.iter().all(|name| {
+                    !name.is_empty()
+                        && name.len() <= 64
+                        && name.as_bytes()[0].is_ascii_uppercase()
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                }),
+            "job {}: secrets are at most 32 uppercase names",
             self.name
         );
         for pattern in &self.artifacts {

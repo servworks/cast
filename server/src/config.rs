@@ -28,6 +28,7 @@ pub struct Config {
     pub api: Api,
     pub retention: Retention,
     pub ui: Ui,
+    pub secrets: Secrets,
 }
 
 impl Default for Config {
@@ -49,8 +50,15 @@ impl Default for Config {
             api: Api::default(),
             retention: Retention::default(),
             ui: Ui::default(),
+            secrets: Secrets::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Secrets {
+    pub key_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

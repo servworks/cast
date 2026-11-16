@@ -40,6 +40,7 @@ impl MigratorTrait for Migrator {
             Box::new(RepositoryIsolation),
             Box::new(QueryIndexes),
             Box::new(RunLocks),
+            Box::new(JobPolicy),
         ]
     }
 }
@@ -103,6 +104,42 @@ impl MigrationTrait for BuildAttempts {
         manager
             .drop_table(Table::drop().table(Alias::new("build_attempt")).to_owned())
             .await
+    }
+}
+
+struct JobPolicy;
+impl MigrationName for JobPolicy {
+    fn name(&self) -> &str {
+        "m0019_job_policy"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for JobPolicy {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let mut secrets = frozen::secret();
+        secrets.foreign_key(
+            ForeignKey::create()
+                .from(Alias::new("secret"), Alias::new("repo_id"))
+                .to(Alias::new("repo"), Alias::new("id"))
+                .on_delete(ForeignKeyAction::Cascade),
+        );
+        manager.create_table(secrets).await?;
+        let mut policy = frozen::worker_policy();
+        policy.foreign_key(
+            ForeignKey::create()
+                .from(Alias::new("worker_policy"), Alias::new("id"))
+                .to(Alias::new("builder"), Alias::new("id"))
+                .on_delete(ForeignKeyAction::Cascade),
+        );
+        manager.create_table(policy).await
+    }
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for table in ["worker_policy", "secret"] {
+            manager
+                .drop_table(Table::drop().table(Alias::new(table)).to_owned())
+                .await?;
+        }
+        Ok(())
     }
 }
 

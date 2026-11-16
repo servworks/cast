@@ -2001,6 +2001,7 @@ dependencies = [
  "openidconnect",
  "p256 0.13.2",
  "reqwest",
+ "ring",
  "sea-orm",
  "sea-orm-migration",
  "serde",

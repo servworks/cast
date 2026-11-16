@@ -103,3 +103,8 @@ entity!(build_observation, "build_observation", {
 entity!(pin_owner, "pin_owner", { repo_id: String, endpoint: String, name: String, claimed_at: i64 });
 entity!(repo_cache, "repo_cache", { caches: Json });
 entity!(run_lock, "run_lock", { locks: Json });
+entity!(secret, "secret", {
+    repo_id: Option<String>, name: String, refs: Json, nonce: String, ciphertext: String,
+    created_at: i64,
+});
+entity!(worker_policy, "worker_policy", { trusted: bool, labels: Json });

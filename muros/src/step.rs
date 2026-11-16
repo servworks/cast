@@ -105,6 +105,7 @@ async fn run(
         timeout_seconds,
         inputs,
         artifacts,
+        secrets,
     } = frame
     else {
         bail!("the first job frame must be a specification");
@@ -115,8 +116,24 @@ async fn run(
         job_protocol::VERSION
     );
     let environment = validate_environment(&environment, store)?;
-    for directory in ["source", "home", "tmp"] {
+    for directory in ["source", "home", "tmp", "secrets"] {
         tokio::fs::create_dir_all(workspace.join(directory)).await?;
+    }
+    for (name, value) in &secrets {
+        use std::os::unix::fs::OpenOptionsExt;
+        ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'),
+            "invalid secret name {name:?}"
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(workspace.join("secrets").join(name))?;
+        std::io::Write::write_all(&mut file, value.as_bytes())?;
     }
     let source = workspace.join("source");
     receive(input, &environment, workspace, &source, true).await?;
@@ -140,6 +157,8 @@ async fn run(
         "cd \"$2\"; set -euo pipefail; source \"$3\"",
         &[&source, &path],
     )
+    .envs(&secrets)
+    .env("MUROS_SECRETS", workspace.join("secrets"))
     .spawn()?;
     drop(child.stdin.take());
     let mut stdout = child.stdout.take().context("job stdout")?;
@@ -304,6 +323,7 @@ mod tests {
             timeout_seconds,
             inputs: Vec::new(),
             artifacts: vec!["input.txt".into()],
+            secrets: std::collections::BTreeMap::from([("TOKEN".into(), "value-of-token".into())]),
         };
         job_protocol::write(&mut server, &spec, b"").await?;
         for chunk in tar.stdout.chunks(1000) {
@@ -329,7 +349,7 @@ mod tests {
     #[tokio::test]
     async fn jobs_run_in_their_environment_and_report_exit_codes() -> Result<()> {
         let (logs, result, artifact) =
-            session("cat input.txt; echo \" $GREETING\"; echo oops >&2", 30).await?;
+            session("cat input.txt; echo \" $GREETING\"; echo oops >&2; test \"$TOKEN\" = value-of-token; test \"$(cat \"$MUROS_SECRETS/TOKEN\")\" = value-of-token; test \"$(stat -c %a \"$MUROS_SECRETS/TOKEN\")\" = 600", 30).await?;
         let text = String::from_utf8(logs)?;
         assert!(
             text.contains("from-source from-env") && text.contains("oops"),

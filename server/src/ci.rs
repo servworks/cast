@@ -375,11 +375,31 @@ async fn session(
         .with_context(|| format!("job {name} is absent from the run plan"))?;
     let environment = environment_path(environment)?;
     let step = step_path()?;
-    let binding = crate::workers::bindings(state)
-        .await?
-        .into_iter()
-        .find(|binding| binding.machine.enabled && binding.machine.systems.contains(&spec.system))
-        .with_context(|| format!("no enabled, execution-verified worker for {}", spec.system))?;
+    let mut binding = None;
+    for candidate in crate::workers::bindings(state).await? {
+        if !candidate.machine.enabled || !candidate.machine.systems.contains(&spec.system) {
+            continue;
+        }
+        if !spec.secrets.is_empty()
+            && !crate::secrets::trusted(state, &candidate.machine.name).await?
+        {
+            continue;
+        }
+        binding = Some(candidate);
+        break;
+    }
+    let binding = binding.with_context(|| {
+        if spec.secrets.is_empty() {
+            format!("no enabled, execution-verified worker for {}", spec.system)
+        } else {
+            format!(
+                "job {} uses secrets, and no trusted worker for {} is available",
+                spec.name, spec.system
+            )
+        }
+    })?;
+    let secrets = crate::secrets::grant(state, &parent, &spec.secrets, true).await?;
+    let mut masker = crate::secrets::Masker::new(&secrets);
     let key = crate::builders::prepare_key(state)
         .await?
         .context("builder SSH key is not configured")?;
@@ -466,6 +486,7 @@ async fn session(
         timeout_seconds: spec.timeout_seconds,
         inputs: inputs.iter().map(|(name, _)| name.clone()).collect(),
         artifacts: spec.artifacts.clone(),
+        secrets,
     };
     let mirror = state
         .config
@@ -524,7 +545,12 @@ async fn session(
     let result = loop {
         tokio::select! {
             frame = job_protocol::read(&mut output) => match frame? {
-                Some((Frame::Log, bytes)) => capture.append(bytes).await?,
+                Some((Frame::Log, bytes)) => {
+                    let masked = masker.push(&bytes);
+                    if !masked.is_empty() {
+                        capture.append(masked).await?;
+                    }
+                }
                 Some((Frame::Artifact, bytes)) if bytes.is_empty() => {
                     let (file, size) = upload.take().context("empty artifact")?;
                     file.persist(&target)?;
@@ -542,10 +568,16 @@ async fn session(
                     ensure!(*size <= ARTIFACT_BYTES, "the artifact exceeds {ARTIFACT_BYTES} bytes");
                     file.write_all(&bytes)?;
                 }
-                Some((Frame::Result { code, error }, _)) => break match error {
-                    Some(error) => Err(anyhow::anyhow!("{error}")),
-                    None => Ok(code),
-                },
+                Some((Frame::Result { code, error }, _)) => {
+                    let rest = masker.finish();
+                    if !rest.is_empty() {
+                        capture.append(rest).await?;
+                    }
+                    break match error {
+                        Some(error) => Err(anyhow::anyhow!("{error}")),
+                        None => Ok(code),
+                    };
+                }
                 Some((other, _)) => bail!("unexpected frame from the worker: {other:?}"),
                 None => {
                     let stderr = diagnostics.await.unwrap_or_default();
@@ -601,6 +633,7 @@ mod tests {
             when,
             optional: false,
             artifacts: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 

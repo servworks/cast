@@ -157,6 +157,9 @@ CREATE TABLE "run_manifest" ( "id" varchar NOT NULL PRIMARY KEY, "run_id" varcha
 -- table run_policy
 CREATE TABLE "run_policy" ( "id" varchar NOT NULL PRIMARY KEY, "reuse_failures" boolean NOT NULL, FOREIGN KEY ("id") REFERENCES "run" ("id") ON DELETE CASCADE );
 
+-- table secret
+CREATE TABLE "secret" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar, "name" varchar NOT NULL, "refs" json_text NOT NULL, "nonce" varchar NOT NULL, "ciphertext" varchar NOT NULL, "created_at" bigint NOT NULL, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE );
+
 -- table setting
 CREATE TABLE "setting" ( "id" varchar NOT NULL PRIMARY KEY, "value" varchar NOT NULL );
 
@@ -171,4 +174,7 @@ CREATE TABLE "web_session" ( "id" varchar NOT NULL PRIMARY KEY, "subject" varcha
 
 -- table worker_capability
 CREATE TABLE "worker_capability" ( "id" varchar NOT NULL PRIMARY KEY, "builder_id" varchar NOT NULL, "system" varchar NOT NULL, "generation" varchar NOT NULL, "fingerprint" varchar NOT NULL, "request" json_text NOT NULL, "status" varchar NOT NULL, "requested_at" bigint NOT NULL, "verified_at" bigint, "proof" json_text NOT NULL, "error" varchar, FOREIGN KEY ("builder_id") REFERENCES "builder" ("id") ON DELETE CASCADE );
+
+-- table worker_policy
+CREATE TABLE "worker_policy" ( "id" varchar NOT NULL PRIMARY KEY, "trusted" boolean NOT NULL, "labels" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "builder" ("id") ON DELETE CASCADE );
 

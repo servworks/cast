@@ -19,6 +19,8 @@ pub enum Frame {
         inputs: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         artifacts: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        secrets: std::collections::BTreeMap<String, String>,
     },
     Source,
     Input,
@@ -91,6 +93,7 @@ mod tests {
             timeout_seconds: 60,
             inputs: Vec::new(),
             artifacts: Vec::new(),
+            secrets: Default::default(),
         };
         write(&mut client, &spec, b"").await?;
         write(&mut client, &Frame::Log, b"bytes").await?;

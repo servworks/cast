@@ -12,6 +12,7 @@ pub(crate) mod control;
 pub(crate) mod isolation;
 mod logs;
 pub(crate) mod repo_settings;
+pub(crate) mod secrets;
 pub(crate) mod trigger;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter,
@@ -102,6 +103,7 @@ pub fn router(state: AppState) -> Router {
         .merge(trigger::routes())
         .merge(repo_settings::routes())
         .merge(isolation::routes())
+        .merge(secrets::routes())
         .route("/health", get(health))
         .route("/api/v1/health", get(health))
         .route("/api/v1/repos", get(repos).post(add_repo))

@@ -132,4 +132,9 @@ frozen! {
     pin_owner { repo_id: String, endpoint: String, name: String, claimed_at: i64 }
     repo_cache { caches: Json }
     run_lock { locks: Json }
+    secret {
+        repo_id: Option<String>, name: String, refs: Json, nonce: String, ciphertext: String,
+        created_at: i64,
+    }
+    worker_policy { trusted: bool, labels: Json }
 }

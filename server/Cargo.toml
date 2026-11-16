@@ -34,6 +34,7 @@ humantime-serde.workspace = true
 glob.workspace = true
 openidconnect.workspace = true
 reqwest.workspace = true
+ring = "0.17"
 sea-orm.workspace = true
 sea-orm-migration.workspace = true
 serde.workspace = true

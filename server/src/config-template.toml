@@ -46,6 +46,9 @@ post-build = [] # argv arrays, executed after publishing
 # orphans = true       # delete logs no run, job or attempt refers to
 # interval = "1h"
 
+[secrets]
+# key-file = "/run/credentials/murosd.service/secrets-key" # 32 bytes, hex or base64; enables job secrets
+
 [ui]
 # public-infrastructure = true # false hides builder addresses, users, errors and repository credentials refs from anonymous users
 

@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use cli::{Args, BuilderCommand, Command, JobCommand, RepoCommand, SystemCommand};
+use cli::{Args, BuilderCommand, Command, JobCommand, RepoCommand, SecretCommand, SystemCommand};
 use config::{Config, Server};
 use http::{Api, component, print_json, repo_path};
 use muros::api::{AddRepo, Forge};
@@ -108,6 +108,7 @@ async fn execute(args: Args) -> Result<u8> {
             return Ok(0);
         }
         Command::Builder { command } => return builder(&api, command).await,
+        Command::Secret { command } => secret(&api, command).await?,
         Command::System {
             command: SystemCommand::List,
         } => api.request(Method::GET, "systems", None).await?,
@@ -201,8 +202,47 @@ async fn repo(api: &Api, command: RepoCommand) -> Result<Value> {
     }
 }
 
+async fn secret(api: &Api, command: SecretCommand) -> Result<Value> {
+    let scope = |repo: &Option<String>| -> Result<String> {
+        Ok(match repo {
+            Some(repo) => format!("{}/secrets", repo_path(repo)?),
+            None => "secrets".into(),
+        })
+    };
+    match command {
+        SecretCommand::Set { name, repo, refs } => {
+            let value = config::read_token(std::io::stdin().lock())?;
+            let path = format!("{}/{}", scope(&repo)?, component(&name)?);
+            api.request(
+                Method::PUT,
+                &path,
+                Some(json!({"value": value, "refs": refs})),
+            )
+            .await
+        }
+        SecretCommand::List { repo } => api.request(Method::GET, &scope(&repo)?, None).await,
+        SecretCommand::Rm { name, repo } => {
+            let path = format!("{}/{}", scope(&repo)?, component(&name)?);
+            api.request(Method::DELETE, &path, None).await
+        }
+    }
+}
+
 async fn builder(api: &Api, command: BuilderCommand) -> Result<u8> {
     let value = match command {
+        BuilderCommand::Policy {
+            name,
+            trusted,
+            labels,
+        } => {
+            let path = format!("builders/{}/policy", component(&name)?);
+            api.request(
+                Method::PUT,
+                &path,
+                Some(json!({"trusted": trusted, "labels": labels})),
+            )
+            .await?
+        }
         BuilderCommand::List => api.request(Method::GET, "builders", None).await?,
         BuilderCommand::Add {
             name,

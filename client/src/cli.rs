@@ -51,6 +51,11 @@ pub enum Command {
         #[command(subcommand)]
         command: BuilderCommand,
     },
+    #[command(about = "Manage job secrets; values are read from stdin and never shown again")]
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
     System {
         #[command(subcommand)]
         command: SystemCommand,
@@ -139,7 +144,41 @@ pub enum JobCommand {
 }
 
 #[derive(Subcommand)]
+pub enum SecretCommand {
+    Set {
+        name: String,
+        #[arg(
+            long,
+            help = "Scope the secret to OWNER/NAME instead of the whole server"
+        )]
+        repo: Option<String>,
+        #[arg(
+            long = "ref",
+            help = "Branch or tag pattern allowed to use it; repeatable"
+        )]
+        refs: Vec<String>,
+    },
+    List {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    Rm {
+        name: String,
+        #[arg(long)]
+        repo: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum BuilderCommand {
+    #[command(about = "Mark a worker trusted (it may receive secrets) and set its labels")]
+    Policy {
+        name: String,
+        #[arg(long)]
+        trusted: bool,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+    },
     List,
     #[command(about = "Create or replace a builder; disabled unless --enabled is supplied")]
     Add {

@@ -79,6 +79,24 @@ kills them; keep it below the unit's `TimeoutStopSec`. Eligible transport failur
 ordinary failed derivations do not. Publication and forge delivery retry from
 their durable queues independently.
 
+## Job secrets
+
+Set `secrets.key-file` to a runtime file holding 32 random bytes as hex or
+base64, for example `/run/credentials/murosd.service/secrets-key`. Secrets are
+encrypted with ChaCha20-Poly1305, bound to their name and scope, and never
+returned by the API.
+
+```sh
+printf %s "$TOKEN" | muros secret set DEPLOY_KEY --repo team/project --ref main --ref 'v*'
+muros secret list --repo team/project
+muros builder policy builder-1 --trusted --label kvm
+```
+
+A secret is global or belongs to one repository, and a repository secret
+shadows a global one with the same name. `--ref` patterns name the branches and
+tags that may use it; with none, nothing may. Only workers marked `--trusted`
+receive secrets.
+
 ## Retention
 
 An hourly pass deletes history so the database and `state/logs` stay bounded.

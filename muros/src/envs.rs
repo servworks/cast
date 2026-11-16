@@ -131,6 +131,7 @@ mod tests {
             when: Default::default(),
             optional: false,
             artifacts: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 

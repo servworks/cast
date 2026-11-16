@@ -181,6 +181,13 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   `GET /api/v1/jobs/{id}/artifact`. Jobs that `need` this job find it unpacked
   under `.muros/needs/NAME/` in their checkout. Artifacts are deleted with
   their run by [retention](administration.md#retention).
+- `secrets = { "DEPLOY_KEY" }` names secrets the job may read. Lua only ever
+  sees the names. A granted secret is exported as an environment variable and
+  written to `$MUROS_SECRETS/NAME` (mode 0600). A job with secrets runs only on
+  a trusted worker. It fails before starting if a secret is missing, or if its
+  ref patterns don't match the run's branch or tag. Values are replaced by `***`
+  in the job log, including their base64 and URL-encoded forms. That is defence
+  in depth, not a guarantee.
 
 The environment is built like any recipe and is never published; it appears in
 the run as `@env::NAME`, and the job as `@job::NAME`. The job then runs on an
