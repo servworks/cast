@@ -74,6 +74,13 @@ planning observations, not proof of execution on a particular machine. Worker
 readiness comes from [explicit probes](workers.md); actual job endpoint provenance
 is separate from candidate selection.
 
+Each job entry records an `error_sha256` digest instead of the raw evaluator
+output. A manifest is capped at 32 MiB: past that, `jobs` stops and
+`jobs_truncated` is true, while `job_count` still gives the full count. An
+evaluation producing more than `eval.max-jobs` jobs (default 20 000) fails, an
+evaluator line may not exceed 4 MiB, and each stored evaluation error is cut to
+16 KiB.
+
 An explicit Lua no-recipe result has `empty_reason`; other empty selections fail.
 Evaluation errors may leave a partial manifest. Failures before configuration or
 input-lock validation completes have an evaluation log but no manifest.

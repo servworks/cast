@@ -16,6 +16,7 @@ memory-limit = 12884901888 # bytes across the evaluation cgroup
 sandbox = true
 procfs = "private" # private or explicitly selected parent-read-only
 timeout = "1h"
+# max-jobs = 20000 # an evaluation producing more jobs fails
 
 [lua]
 fuel = 5000000

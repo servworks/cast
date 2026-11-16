@@ -1,5 +1,7 @@
 mod recipe_plan;
 
+const ERROR_BYTES: usize = 16 * 1024;
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -15,8 +17,8 @@ use muros::{
     git::Git,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
-    QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
+    TransactionTrait,
     sea_query::{Expr, OnConflict},
 };
 use serde_json::{Value, json};
@@ -722,8 +724,12 @@ async fn evaluate_inner(
                                 Some(id)
                             } else { None };
                             errors += usize::from(evaluated.error.is_some());
+                            if job_count >= state.config.eval.max_jobs {
+                                break Err(anyhow::anyhow!("evaluation produced more than {} jobs; narrow the selection or raise eval.max-jobs", state.config.eval.max_jobs));
+                            }
+                            let ordinal = job_count as i64;
                             job_count += 1;
-                            if let Err(error) = store_job(state, &run.id, evaluated, replacement.as_deref(), recipe.as_deref()).await { break Err(error); }
+                            if let Err(error) = store_job_at(state, &run.id, evaluated, replacement.as_deref(), recipe.as_deref(), ordinal).await { break Err(error); }
                         }
                         Some(recipe_plan::Event::Diagnostic(bytes)) => {
                             if let Err(error) = capture.append(bytes).await { break Err(error); }
@@ -782,6 +788,7 @@ async fn evaluate_inner(
     Ok(())
 }
 
+#[cfg(test)]
 async fn store_job(
     state: &AppState,
     run_id: &str,
@@ -789,11 +796,33 @@ async fn store_job(
     replacement: Option<&str>,
     recipe: Option<&str>,
 ) -> Result<()> {
-    let transaction = state.db.begin().await?;
+    use sea_orm::PaginatorTrait;
     let ordinal = job::Entity::find()
         .filter(job::Column::RunId.eq(run_id))
-        .count(&transaction)
+        .count(&state.db)
         .await? as i64;
+    store_job_at(state, run_id, evaluated, replacement, recipe, ordinal).await
+}
+
+async fn store_job_at(
+    state: &AppState,
+    run_id: &str,
+    mut evaluated: EvalJob,
+    replacement: Option<&str>,
+    recipe: Option<&str>,
+    ordinal: i64,
+) -> Result<()> {
+    if let Some(error) = &mut evaluated.error
+        && error.len() > ERROR_BYTES
+    {
+        let mut end = ERROR_BYTES;
+        while !error.is_char_boundary(end) {
+            end -= 1;
+        }
+        error.truncate(end);
+        error.push_str("\n[muros: evaluation error truncated]");
+    }
+    let transaction = state.db.begin().await?;
     let status = if evaluated.error.is_some() {
         "failed"
     } else {
@@ -930,6 +959,7 @@ async fn fail_run(state: &AppState, id: &str, error: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::PaginatorTrait;
 
     #[tokio::test]
     async fn source_observations_serialize_per_repo_and_release_on_cancellation() -> Result<()> {
@@ -1300,6 +1330,59 @@ mod tests {
         recover(&state).await?;
         assert!(!stale.exists());
         assert!(kept.exists() && root.path().join(".tmpfile").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_evaluation_errors_and_manifests_are_bounded() -> Result<()> {
+        let (_root, state, repo) = fixture().await?;
+        let id = enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        let mut failing = evaluated()?;
+        failing.error = Some("é".repeat(40_000));
+        store_job_at(&state, &id, failing, None, None, 7).await?;
+        let job = job::Entity::find().one(&state.db).await?.unwrap();
+        let error = job.error.unwrap();
+        assert!(
+            error.len() < ERROR_BYTES + 64
+                && error.ends_with("[muros: evaluation error truncated]")
+        );
+        let raw = job_eval::Entity::find_by_id(&job.id)
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .raw;
+        assert_eq!(raw["error"].as_str(), Some(error.as_str()));
+        assert_eq!(
+            job_runtime::Entity::find_by_id(&job.id)
+                .one(&state.db)
+                .await?
+                .unwrap()
+                .ordinal,
+            7
+        );
+        let parent = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+        crate::manifests::record(
+            &state,
+            &parent,
+            &muros::repo_config::RepoConfig::default(),
+            json!([]),
+            None,
+        )
+        .await?;
+        let manifest = crate::database::entities::run_manifest::Entity::find()
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .content;
+        assert_eq!(manifest["job_count"], 1);
+        assert_eq!(manifest["jobs_truncated"], false);
+        assert!(manifest["jobs"][0].get("evaluation").is_none());
+        assert_eq!(
+            manifest["jobs"][0]["error_sha256"].as_str().map(str::len),
+            Some(64)
+        );
         Ok(())
     }
 

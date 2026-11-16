@@ -15,7 +15,7 @@ use tokio::{
 
 use crate::{api::CacheStatus, cgroup::Cgroup, process::Process, repo_config::RepoConfig};
 
-const LINE_LIMIT: usize = 64 * 1024 * 1024;
+const LINE_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

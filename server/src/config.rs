@@ -123,6 +123,7 @@ pub struct Eval {
     pub procfs: muros::eval::ProcfsMode,
     #[serde(with = "humantime_serde")]
     pub timeout: Duration,
+    pub max_jobs: usize,
 }
 impl Default for Eval {
     fn default() -> Self {
@@ -133,6 +134,7 @@ impl Default for Eval {
             sandbox: true,
             procfs: muros::eval::ProcfsMode::Private,
             timeout: Duration::from_secs(3600),
+            max_jobs: 20_000,
         }
     }
 }
