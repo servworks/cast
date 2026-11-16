@@ -98,6 +98,24 @@ async fn execute(args: Args) -> Result<u8> {
         Command::Repo { command } => repo(&api, command).await?,
         Command::Run { command } => return runs::execute(&api, command).await,
         Command::Job {
+            command: JobCommand::Artifact { id, output },
+        } => {
+            use std::io::Write;
+            let path = format!("jobs/{}/artifact", component(&id)?);
+            let mut response = api
+                .response(reqwest::Method::GET, &path, &[], None, true)
+                .await?;
+            let mut sink: Box<dyn Write> = match &output {
+                Some(path) => Box::new(std::fs::File::create(path)?),
+                None => Box::new(std::io::stdout().lock()),
+            };
+            while let Some(chunk) = response.chunk().await? {
+                sink.write_all(&chunk)?;
+            }
+            sink.flush()?;
+            return Ok(0);
+        }
+        Command::Job {
             command: JobCommand::Attempts { id },
         } => {
             api.request(

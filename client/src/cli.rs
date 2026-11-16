@@ -153,6 +153,12 @@ pub enum RunCommand {
 
 #[derive(Subcommand)]
 pub enum JobCommand {
+    #[command(about = "Download a CI job's artifact archive")]
+    Artifact {
+        id: String,
+        #[arg(long, short, help = "Write to this file instead of stdout")]
+        output: Option<PathBuf>,
+    },
     Attempts {
         id: String,
     },

@@ -706,3 +706,38 @@ async fn redirects_broken_streams_unknown_states_and_invalid_config_fail_closed(
     assert!(repo::Entity::find().all(&f.state.db).await?.len() == 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn job_artifacts_download_to_a_file_or_stdout() -> Result<()> {
+    use muros_server::database::entities::job;
+    use sea_orm::{ActiveModelTrait, IntoActiveModel};
+    let f = Fixture::new().await?;
+    let _live = f.seed("packaged", "succeeded", "main").await?;
+    let mut row = job::Entity::find_by_id("packaged")
+        .one(&f.state.db)
+        .await?
+        .unwrap()
+        .into_active_model();
+    row.attr = sea_orm::Set("@job::package".into());
+    row.update(&f.state.db).await?;
+    let archive = muros_server::ci::artifact_path(&f.state, "packaged", "package");
+    std::fs::create_dir_all(archive.parent().unwrap())?;
+    std::fs::write(&archive, b"\0archive-bytes\xff")?;
+    assert_eq!(
+        f.ok(&["job", "artifact", "packaged"]).await?,
+        b"\0archive-bytes\xff"
+    );
+    let target = tempfile::tempdir()?;
+    let path = target.path().join("out.tar");
+    f.ok(&[
+        "job",
+        "artifact",
+        "packaged",
+        "--output",
+        path.to_str().unwrap(),
+    ])
+    .await?;
+    assert_eq!(std::fs::read(&path)?, b"\0archive-bytes\xff");
+    f.output(&["job", "artifact", "missing"], 2).await?;
+    Ok(())
+}
