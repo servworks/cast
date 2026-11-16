@@ -61,9 +61,8 @@ pub(super) fn provider(state: &AppState) -> Result<String, ApiError> {
 pub(super) fn read_cookie(headers: &HeaderMap, name: &str) -> Result<Option<String>, ApiError> {
     let mut raw = None;
     for header in headers.get_all("cookie") {
-        let header = header.to_str().map_err(|_| ApiError::Unauthorized)?;
-        for cookie in Cookie::split_parse(header) {
-            let cookie = cookie.map_err(|_| ApiError::Unauthorized)?;
+        let header = String::from_utf8_lossy(header.as_bytes());
+        for cookie in Cookie::split_parse(header.as_ref()).flatten() {
             if cookie.name() == name && raw.replace(cookie.value().to_owned()).is_some() {
                 return Err(ApiError::Unauthorized);
             }
@@ -193,4 +192,29 @@ pub(crate) fn check_csrf(
         return Err(ApiError::Forbidden);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_and_malformed_cookies_are_ignored_but_duplicates_are_not() {
+        let session = "A".repeat(43);
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "cookie",
+            axum::http::HeaderValue::from_bytes(
+                format!("theme=caf\u{e9}; broken; muros={session}").as_bytes(),
+            )
+            .unwrap(),
+        );
+        headers.append("cookie", axum::http::HeaderValue::from_static("=; other=1"));
+        assert!(matches!(read_cookie(&headers, "muros"), Ok(Some(found)) if found == session));
+        headers.append(
+            "cookie",
+            axum::http::HeaderValue::from_str(&format!("muros={session}")).unwrap(),
+        );
+        assert!(read_cookie(&headers, "muros").is_err());
+    }
 }
