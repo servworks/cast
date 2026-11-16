@@ -1,5 +1,5 @@
 [workspace]
-members = ["muros", "server", "client", "token"]
+members = ["muros", "server", "client", "token", "forge"]
 resolver = "2"
 
 [workspace.package]

@@ -1,0 +1,618 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::{
+    config::{Config, Instance, Kind, token},
+    murosd::{Murosd, Page, Repo, bounded},
+};
+
+const OWNERS: usize = 10_000;
+const ATTEMPTS: u32 = 8;
+
+pub enum Outcome {
+    Accepted(Value),
+    Retry { error: String, delay: Duration },
+    Rejected(String),
+}
+
+pub fn delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let retry = headers
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .map(Duration::from_secs)
+                .or_else(|| {
+                    httpdate::parse_http_date(value)
+                        .ok()?
+                        .duration_since(SystemTime::now())
+                        .ok()
+                })
+        })
+        .map(|duration| duration.min(Duration::from_secs(86400)));
+    let reset = (headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|value| value == "0"))
+    .then(|| {
+        headers
+            .get("x-ratelimit-reset")?
+            .to_str()
+            .ok()?
+            .parse::<u64>()
+            .ok()
+    })
+    .flatten()
+    .map(|seconds| {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Duration::from_secs(seconds.saturating_sub(now).clamp(1, 86400))
+    });
+    retry.into_iter().chain(reset).max()
+}
+
+struct Store {
+    directory: PathBuf,
+    cursor: i64,
+    owners: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = path.parent().context("state path has no directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+impl Store {
+    fn open(directory: &Path) -> Result<Self> {
+        std::fs::create_dir_all(directory)?;
+        let cursor = match std::fs::read_to_string(directory.join("cursor")) {
+            Ok(text) => text.trim().parse().context("invalid stored cursor")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
+        let order: VecDeque<(String, String)> = match std::fs::read(directory.join("owners.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("invalid stored owners")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => VecDeque::new(),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            directory: directory.into(),
+            cursor,
+            owners: order.iter().cloned().collect(),
+            order: order.into_iter().map(|(commit, _)| commit).collect(),
+        })
+    }
+
+    fn own(&mut self, commit: &str, run: &str) {
+        if self.owners.insert(commit.into(), run.into()).is_none() {
+            self.order.push_back(commit.into());
+            while self.order.len() > OWNERS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.owners.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn save(&self) -> Result<()> {
+        let owners: Vec<(&String, &String)> = self
+            .order
+            .iter()
+            .filter_map(|commit| Some((commit, self.owners.get(commit)?)))
+            .collect();
+        write_atomically(
+            &self.directory.join("owners.json"),
+            &serde_json::to_vec(&owners)?,
+        )?;
+        write_atomically(
+            &self.directory.join("cursor"),
+            self.cursor.to_string().as_bytes(),
+        )
+    }
+}
+
+pub struct Follower {
+    config: Arc<Config>,
+    murosd: Murosd,
+    client: reqwest::Client,
+    store: Store,
+    repos: HashMap<String, Repo>,
+    retry_cap: Duration,
+}
+
+struct Target<'a> {
+    instance: &'a Instance,
+    owner: String,
+    name: String,
+}
+
+fn text(event: &Value, key: &str) -> String {
+    event[key].as_str().unwrap_or_default().to_owned()
+}
+
+fn describe(text: &str) -> String {
+    let mut text: String = text
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    if text.chars().count() > 140 {
+        text = text.chars().take(137).collect::<String>() + "...";
+    }
+    text
+}
+
+impl Follower {
+    pub fn new(config: Arc<Config>, murosd: Murosd) -> Result<Self> {
+        let store = Store::open(&config.state_directory)?;
+        Ok(Self {
+            config,
+            murosd,
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(600))
+                .user_agent(concat!("muros-forge/", env!("CARGO_PKG_VERSION")))
+                .build()?,
+            store,
+            repos: HashMap::new(),
+            retry_cap: Duration::from_secs(600),
+        })
+    }
+
+    pub fn with_retry_cap(mut self, cap: Duration) -> Self {
+        self.retry_cap = cap;
+        self
+    }
+
+    pub fn cursor(&self) -> i64 {
+        self.store.cursor
+    }
+
+    pub async fn run(mut self, mut stopped: watch::Receiver<bool>) {
+        loop {
+            tokio::select! {
+                _ = stopped.changed() => break,
+                result = self.step(Duration::from_secs(30)) => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "following the murosd feed");
+                        tokio::select! {
+                            _ = stopped.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn step(&mut self, wait: Duration) -> Result<usize> {
+        let (events, cursor) = match self.murosd.feed(self.store.cursor, wait).await? {
+            Page::Gone => {
+                tracing::warn!(
+                    cursor = self.store.cursor,
+                    "feed cursor expired; resuming from the oldest event"
+                );
+                self.store.cursor = 0;
+                self.store.save()?;
+                return Ok(0);
+            }
+            Page::Events { events, cursor } => (events, cursor),
+        };
+        for event in &events {
+            if let Err(error) = self.handle(event).await {
+                tracing::warn!(seq = %event["seq"], %error, "handling a feed event");
+            }
+            if let Some(seq) = event["seq"].as_i64() {
+                self.store.cursor = seq;
+                self.store.save()?;
+            }
+        }
+        self.store.cursor = self.store.cursor.max(cursor);
+        self.store.save()?;
+        Ok(events.len())
+    }
+
+    async fn repository(&mut self, name: &str) -> Result<Option<Repo>> {
+        if !self.repos.contains_key(name) {
+            self.repos = self
+                .murosd
+                .repos()
+                .await?
+                .into_iter()
+                .map(|repo| (format!("{}/{}", repo.owner, repo.name), repo))
+                .collect();
+        }
+        Ok(self.repos.get(name).cloned())
+    }
+
+    fn target<'a>(config: &'a Config, repo: &Repo) -> Result<Option<Target<'a>>> {
+        let mut selected = None;
+        for instance in config.forges.values() {
+            if let Some((owner, name)) = instance.repository(&repo.url) {
+                ensure!(
+                    selected.is_none(),
+                    "repository {}/{} matches several forge instances",
+                    repo.owner,
+                    repo.name
+                );
+                selected = Some(Target {
+                    instance,
+                    owner,
+                    name,
+                });
+            }
+        }
+        Ok(selected)
+    }
+
+    async fn handle(&mut self, event: &Value) -> Result<()> {
+        let kind = text(event, "kind");
+        let (run, commit) = (text(event, "run"), text(event, "commit"));
+        muros::git::validate_object_id(&commit)?;
+        let Some(repo) = self.repository(&text(event, "repo")).await? else {
+            return Ok(());
+        };
+        let config = self.config.clone();
+        let Some(target) = Self::target(&config, &repo)? else {
+            return Ok(());
+        };
+        if kind == "run.created" {
+            self.store.own(&commit, &run);
+        } else if self
+            .store
+            .owners
+            .get(&commit)
+            .is_some_and(|owner| owner != &run)
+        {
+            return Ok(());
+        } else {
+            self.store.own(&commit, &run);
+        }
+        if kind == "emit" {
+            return self.emit(&target, event).await;
+        }
+        for (context, state, description) in statuses(target.instance, event) {
+            let payload = json!({
+                "state": state,
+                "description": describe(&description),
+                "context": context,
+                "target_url": self.config.public_url().join(&format!("runs/{run}"))?,
+            });
+            let path = format!("repos/{}/{}/statuses/{commit}", target.owner, target.name);
+            self.deliver(target.instance, &path, &payload).await?;
+        }
+        Ok(())
+    }
+
+    async fn deliver(&self, instance: &Instance, path: &str, payload: &Value) -> Result<Value> {
+        let mut attempt = 0;
+        loop {
+            let outcome = self
+                .send(instance, |client, url| client.post(url).json(payload), path)
+                .await;
+            let (error, wait) = match outcome {
+                Ok(Outcome::Accepted(body)) => return Ok(body),
+                Ok(Outcome::Rejected(error)) => bail!(error),
+                Ok(Outcome::Retry { error, delay }) => (error, delay),
+                Err(error) => (format!("{error:#}"), Duration::ZERO),
+            };
+            attempt += 1;
+            if attempt >= ATTEMPTS {
+                bail!("giving up after {ATTEMPTS} attempts: {error}");
+            }
+            let wait = wait
+                .max(Duration::from_secs(1 << attempt.min(8)))
+                .min(self.retry_cap);
+            tracing::warn!(%error, ?wait, "forge request failed; retrying");
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn send(
+        &self,
+        instance: &Instance,
+        build: impl FnOnce(&reqwest::Client, url::Url) -> reqwest::RequestBuilder,
+        path: &str,
+    ) -> Result<Outcome> {
+        let url = instance.api_endpoint.join(path)?;
+        let request = self.authorize(instance, build(&self.client, url)).await?;
+        let response = request.send().await.map_err(|error| {
+            anyhow::anyhow!(
+                "forge HTTP {}",
+                if error.is_timeout() {
+                    "request timed out"
+                } else if error.is_connect() {
+                    "connection failed"
+                } else {
+                    "transport failed"
+                }
+            )
+        })?;
+        let code = response.status();
+        if code.is_success() {
+            let body = bounded(response, 1024 * 1024).await?;
+            return Ok(Outcome::Accepted(
+                serde_json::from_slice(&body).unwrap_or(Value::Null),
+            ));
+        }
+        let requested = delay(response.headers());
+        let error = format!("forge returned HTTP {}", code.as_u16());
+        let retry = code == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || code.is_server_error()
+            || requested.is_some();
+        Ok(if retry {
+            Outcome::Retry {
+                error,
+                delay: requested.unwrap_or_default(),
+            }
+        } else {
+            Outcome::Rejected(error)
+        })
+    }
+
+    async fn authorize(
+        &self,
+        instance: &Instance,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder> {
+        let path = instance
+            .token_file
+            .as_ref()
+            .context("this forge instance has no token-file")?;
+        let token = token(path).await?;
+        let prefix = if instance.kind == Kind::Github {
+            "Bearer"
+        } else {
+            "token"
+        };
+        let mut authorization =
+            reqwest::header::HeaderValue::from_str(&format!("{prefix} {token}"))?;
+        authorization.set_sensitive(true);
+        let mut request = request.header(reqwest::header::AUTHORIZATION, authorization);
+        if instance.kind == Kind::Github {
+            request = request
+                .header("accept", "application/vnd.github+json")
+                .header("x-github-api-version", "2022-11-28");
+        }
+        Ok(request)
+    }
+
+    async fn emit(&self, target: &Target<'_>, event: &Value) -> Result<()> {
+        if event["trusted"] == json!(false) {
+            tracing::warn!(job = %event["job"], "refusing an emit from an untrusted run");
+            return Ok(());
+        }
+        match event["event"].as_str() {
+            Some("release") => self.release(target, event).await,
+            Some(other) => {
+                tracing::debug!(
+                    event = other,
+                    "ignoring an emit muros-forge does not handle"
+                );
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    async fn release(&self, target: &Target<'_>, event: &Value) -> Result<()> {
+        let data = &event["data"];
+        let tag = data["tag"]
+            .as_str()
+            .context("a release emit needs data.tag")?;
+        ensure!(
+            !tag.is_empty() && tag.len() <= 255 && !tag.chars().any(char::is_control),
+            "invalid release tag"
+        );
+        let body = json!({
+            "tag_name": tag,
+            "name": data["name"].as_str().unwrap_or(tag),
+            "body": data["body"].as_str().unwrap_or_default(),
+            "target_commitish": text(event, "commit"),
+            "draft": data["draft"].as_bool().unwrap_or(false),
+            "prerelease": data["prerelease"].as_bool().unwrap_or(false),
+        });
+        let path = format!("repos/{}/{}/releases", target.owner, target.name);
+        let created = self.deliver(target.instance, &path, &body).await?;
+        if data["assets"] != json!(true) {
+            return Ok(());
+        }
+        let job = text(event, "job_id");
+        ensure!(!job.is_empty(), "the emit has no job_id for its assets");
+        let directory = tempfile::tempdir()?;
+        let archive = directory.path().join("artifact.tar");
+        let size = self.murosd.artifact(&job, &archive).await?;
+        let file = format!("{}.tar", text(event, "job"));
+        self.upload(target, &created, &archive, size, &file).await
+    }
+
+    async fn upload(
+        &self,
+        target: &Target<'_>,
+        release: &Value,
+        archive: &Path,
+        size: u64,
+        file: &str,
+    ) -> Result<()> {
+        use futures_util::StreamExt;
+        let id = release["id"]
+            .as_i64()
+            .context("release response without id")?;
+        let request = match target.instance.kind {
+            Kind::Gitea => {
+                let boundary = format!("muros-{id}-{size}");
+                let head = format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"{file}\"\r\nContent-Type: application/x-tar\r\n\r\n"
+                );
+                let tail = format!("\r\n--{boundary}--\r\n");
+                let length = head.len() as u64 + size + tail.len() as u64;
+                let stream = futures_util::stream::once(async move {
+                    Ok::<_, std::io::Error>(bytes::Bytes::from(head))
+                })
+                .chain(tokio_util::io::ReaderStream::new(
+                    tokio::fs::File::open(archive).await?,
+                ))
+                .chain(futures_util::stream::once(async move {
+                    Ok(bytes::Bytes::from(tail))
+                }));
+                let mut url = target.instance.api_endpoint.join(&format!(
+                    "repos/{}/{}/releases/{id}/assets",
+                    target.owner, target.name
+                ))?;
+                url.query_pairs_mut().append_pair("name", file);
+                self.client
+                    .post(url)
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .header(reqwest::header::CONTENT_LENGTH, length)
+                    .body(reqwest::Body::wrap_stream(stream))
+            }
+            Kind::Github => {
+                let template = release["upload_url"]
+                    .as_str()
+                    .context("release response without upload_url")?;
+                let mut url: url::Url = template.split('{').next().unwrap_or_default().parse()?;
+                ensure!(url.scheme() == "https", "upload_url must use HTTPS");
+                url.query_pairs_mut().append_pair("name", file);
+                self.client
+                    .post(url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
+                    .header(reqwest::header::CONTENT_LENGTH, size)
+                    .body(reqwest::Body::wrap_stream(
+                        tokio_util::io::ReaderStream::new(tokio::fs::File::open(archive).await?),
+                    ))
+            }
+        };
+        let response = self
+            .authorize(target.instance, request)
+            .await?
+            .send()
+            .await
+            .context("uploading a release asset")?;
+        ensure!(
+            response.status().is_success(),
+            "uploading a release asset returned HTTP {}",
+            response.status().as_u16()
+        );
+        Ok(())
+    }
+}
+
+pub fn statuses(instance: &Instance, event: &Value) -> Vec<(String, &'static str, String)> {
+    let context = instance.status_context.clone();
+    let job = |name: &str| format!("{context}/{name}");
+    let status = text(event, "status");
+    match event["kind"].as_str().unwrap_or_default() {
+        "run.created" => vec![(context, "pending", "Build is queued".into())],
+        "run.planned" => {
+            let mut statuses = vec![(context.clone(), "pending", "Build is running".into())];
+            if instance.job_statuses {
+                for planned in event["jobs"].as_array().into_iter().flatten() {
+                    if let Some(name) = planned["name"].as_str() {
+                        statuses.push((job(name), "pending", "Waiting".into()));
+                    }
+                }
+            }
+            statuses
+        }
+        "job.started" if instance.job_statuses => vec![(
+            job(&text(event, "job")),
+            "pending",
+            format!("Running on {}", text(event, "worker")),
+        )],
+        "job.finished" if instance.job_statuses => {
+            let error = text(event, "error");
+            let (state, description) = match status.as_str() {
+                "succeeded" => ("success", "Succeeded".to_owned()),
+                "unneeded" => ("success", "Not needed".to_owned()),
+                "skipped" => (
+                    "error",
+                    if error.is_empty() {
+                        "Skipped".into()
+                    } else {
+                        error
+                    },
+                ),
+                _ => (
+                    "failure",
+                    if error.is_empty() {
+                        "Failed".into()
+                    } else {
+                        error
+                    },
+                ),
+            };
+            vec![(job(&text(event, "job")), state, description)]
+        }
+        "run.finished" => {
+            let (state, description) = match status.as_str() {
+                "succeeded" => ("success", "All jobs succeeded or were cached"),
+                "cancelled" => ("failure", "Build cancelled"),
+                _ => ("failure", "Build failed"),
+            };
+            vec![(context, state, description.into())]
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delays_accept_dates_and_rate_resets_and_have_a_finite_cap() -> Result<()> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(delay(&headers), None);
+        headers.insert("retry-after", "120".parse()?);
+        assert_eq!(delay(&headers), Some(Duration::from_secs(120)));
+        headers.insert("retry-after", "18446744073709551615".parse()?);
+        assert_eq!(delay(&headers), Some(Duration::from_secs(86400)));
+        let future = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(60));
+        headers.insert("retry-after", future.parse()?);
+        assert!((58..=60).contains(&delay(&headers).unwrap().as_secs()));
+        headers.insert("retry-after", "invalid".parse()?);
+        assert_eq!(delay(&headers), None);
+        headers.insert("x-ratelimit-remaining", "0".parse()?);
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_secs();
+        headers.insert("x-ratelimit-reset", (now + 90).to_string().parse()?);
+        assert!((88..=90).contains(&delay(&headers).unwrap().as_secs()));
+        Ok(())
+    }
+
+    #[test]
+    fn owners_are_bounded_and_survive_a_reload() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        for index in 0..OWNERS + 5 {
+            store.own(&format!("{index:040}"), "run");
+        }
+        store.cursor = 42;
+        store.save()?;
+        let store = Store::open(directory.path())?;
+        assert_eq!(store.cursor, 42);
+        assert_eq!(store.owners.len(), OWNERS);
+        assert!(!store.owners.contains_key(&format!("{:040}", 0)));
+        Ok(())
+    }
+}

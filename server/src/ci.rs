@@ -419,6 +419,7 @@ async fn session(
     capture: &Arc<LiveLog>,
     mut cancelled: watch::Receiver<bool>,
 ) -> Result<Option<i32>> {
+    let job_id = target.id.clone();
     let parent = run::Entity::find_by_id(&target.run_id)
         .one(&state.db)
         .await?
@@ -691,6 +692,7 @@ async fn session(
         for (event, data) in emits {
             let mut fields = serde_json::Map::new();
             fields.insert("job".into(), serde_json::json!(spec.name));
+            fields.insert("job_id".into(), serde_json::json!(job_id));
             fields.insert("event".into(), serde_json::json!(event));
             fields.insert("data".into(), data);
             crate::feed::append(state, &parent, "emit", fields).await?;
