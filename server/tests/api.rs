@@ -1246,3 +1246,71 @@ async fn invalid_paths_and_payload_limits() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn dispatch_validates_inputs_and_starts_one_run_per_input_set() -> Result<()> {
+    use muros_server::database::{self, entities::run};
+    use sea_orm::PaginatorTrait;
+    let (root, state) = app().await?;
+    let source = root.path().join("source");
+    commit_trigger_source(&source, true).await?;
+    let repository = database::add_repo(&state.db, serde_json::from_value(json!({
+        "url": url::Url::from_directory_path(&source).unwrap().as_str(), "owner":"team", "name":"project"
+    }))?, "fixture").await?;
+    let (token, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            control: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let app = router(state.clone());
+    let path = "/api/v1/repos/team/project/dispatch";
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            path,
+            Some(&token),
+            json!({"inputs":{"seconds":"60"}}),
+        ))
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(run::Entity::find().count(&state.db).await?, 0);
+    let mut record = muros_server::rules::settings(&state, &repository).await?;
+    let mut config =
+        muros::repo_config::RepoConfig::from_snapshot(record.resolved.clone().unwrap())?;
+    config.inputs = Some(vec![muros::schedule::Input {
+        name: "seconds".into(),
+        default: Some("600".into()),
+        description: String::new(),
+    }]);
+    record.resolved = Some(config.snapshot()?);
+    muros_server::rules::save(&state, record).await?;
+    for seconds in ["60", "120"] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                path,
+                Some(&token),
+                json!({"inputs":{"seconds":seconds}}),
+            ))
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let runs = run::Entity::find().all(&state.db).await?;
+    assert_eq!(runs.len(), 2);
+    let mut given = Vec::new();
+    for current in runs {
+        let event = muros_server::rules::event(&state, &current.id)
+            .await?
+            .unwrap();
+        given.push(event.inputs["seconds"].clone());
+    }
+    given.sort();
+    assert_eq!(given, ["120", "60"]);
+    Ok(())
+}

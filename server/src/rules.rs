@@ -30,6 +30,10 @@ pub struct Event {
     pub changed_files: Vec<String>,
     #[serde(default)]
     pub changed_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
 }
 
 pub struct Candidate {
@@ -267,8 +271,68 @@ fn candidate(
             fallback: policy.record.config.clone(),
             changed_files: changes.files,
             changed_incomplete: !changes.complete,
+            schedule: None,
+            inputs: BTreeMap::new(),
         },
     }
+}
+
+pub fn scheduled(
+    repository: &repo::Model,
+    record: &repo_settings::Model,
+    commit: &str,
+    schedule: &str,
+    minute: i64,
+    inputs: BTreeMap<String, String>,
+) -> Candidate {
+    let occurrence = format!("{schedule}@{minute}");
+    Candidate {
+        branch: repository.default_branch.clone(),
+        commit: commit.into(),
+        event: Event {
+            key: key(
+                &repository.id,
+                &repository.default_branch,
+                "schedule",
+                Some(&occurrence),
+                commit,
+            ),
+            kind: "schedule".into(),
+            tag: None,
+            manual: false,
+            source: record.source.clone(),
+            policy_commit: record.source_head.clone().unwrap_or_default(),
+            fallback: record.config.clone(),
+            changed_files: Vec::new(),
+            changed_incomplete: false,
+            schedule: Some(schedule.into()),
+            inputs,
+        },
+    }
+}
+
+pub fn inputs(
+    config: &RepoConfig,
+    provided: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let declared = config.inputs.clone().unwrap_or_default();
+    for name in provided.keys() {
+        ensure!(
+            declared.iter().any(|input| &input.name == name),
+            "input {name} is not declared with muros.input"
+        );
+    }
+    let mut resolved = BTreeMap::new();
+    for input in declared {
+        let value = provided
+            .get(&input.name)
+            .cloned()
+            .or(input.default)
+            .with_context(|| format!("input {} has no default and was not given", input.name))?;
+        ensure!(value.len() <= 4096, "input {} exceeds 4 KiB", input.name);
+        resolved.insert(input.name, value);
+    }
+    Ok(resolved)
 }
 
 async fn changes(

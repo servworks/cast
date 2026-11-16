@@ -409,3 +409,49 @@ async fn tag_scans_with_many_tags_stay_fast_and_pick_the_newest() -> Result<()> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn schedules_fire_once_per_matching_minute_after_first_sight() -> Result<()> {
+    let (_root, _source, state, repository) = fixture().await?;
+    rules::poll(&state, &repository).await?;
+    let first = runs(&state).await?.len();
+    let mut record = rules::settings(&state, &repository).await?;
+    let mut config = RepoConfig::from_snapshot(record.resolved.clone().unwrap())?;
+    config.schedules = Some(vec![muros::schedule::Schedule {
+        name: "hourly".into(),
+        cron: "0 * * * *".into(),
+    }]);
+    config.inputs = Some(vec![muros::schedule::Input {
+        name: "seconds".into(),
+        default: Some("600".into()),
+        description: String::new(),
+    }]);
+    record.resolved = Some(config.snapshot()?);
+    rules::save(&state, record).await?;
+    let hour = 1_794_844_800_000_i64;
+    assert_eq!(
+        muros_server::schedules::tick(&state, &repository, hour - 30 * 60_000).await?,
+        0
+    );
+    assert_eq!(
+        muros_server::schedules::tick(&state, &repository, hour - 60_000).await?,
+        0
+    );
+    assert_eq!(
+        muros_server::schedules::tick(&state, &repository, hour + 5 * 60_000).await?,
+        1
+    );
+    assert_eq!(
+        muros_server::schedules::tick(&state, &repository, hour + 6 * 60_000).await?,
+        0
+    );
+    let all = runs(&state).await?;
+    assert_eq!(all.len(), first + 1);
+    let event = rules::event(&state, &all.last().unwrap().id)
+        .await?
+        .unwrap();
+    assert_eq!(event.kind, "schedule");
+    assert_eq!(event.schedule.as_deref(), Some("hourly"));
+    assert_eq!(event.inputs["seconds"], "600");
+    Ok(())
+}

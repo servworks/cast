@@ -17,13 +17,41 @@ use crate::{
 };
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/v1/repos/{owner}/{name}/trigger", post(trigger))
+    Router::new()
+        .route("/api/v1/repos/{owner}/{name}/trigger", post(trigger))
+        .route("/api/v1/repos/{owner}/{name}/dispatch", post(dispatch))
 }
 
 pub(crate) async fn trigger(
     State(state): State<AppState>,
     identity: Identity,
     Path((owner, name)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    start(state, identity, owner, name, None).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Dispatch {
+    #[serde(default)]
+    inputs: std::collections::BTreeMap<String, String>,
+}
+
+async fn dispatch(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((owner, name)): Path<(String, String)>,
+    Json(input): Json<Dispatch>,
+) -> Result<Json<Value>, ApiError> {
+    start(state, identity, owner, name, Some(input.inputs)).await
+}
+
+async fn start(
+    state: AppState,
+    identity: Identity,
+    owner: String,
+    name: String,
+    inputs: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     access::require(
         &identity,
@@ -62,6 +90,31 @@ pub(crate) async fn trigger(
                 message
             } else { "could not fetch the configured repository or resolve its rules; check repository settings".into() })
         })?;
+    let mut candidate = candidate;
+    let record = crate::rules::settings(&state, &repository).await?;
+    if let Some(resolved) = record.resolved {
+        let config =
+            muros::repo_config::RepoConfig::from_snapshot(resolved).map_err(ApiError::Internal)?;
+        let provided = inputs.clone().unwrap_or_default();
+        candidate.event.inputs = crate::rules::inputs(&config, &provided)
+            .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?;
+    } else if inputs.as_ref().is_some_and(|inputs| !inputs.is_empty()) {
+        return Err(ApiError::BadRequest(
+            "the repository rules are not resolved yet".into(),
+        ));
+    }
+    if inputs.is_some() && !candidate.event.inputs.is_empty() {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(
+            serde_json::to_vec(&(
+                &candidate.event.key,
+                &candidate.event.inputs,
+                crate::database::now(),
+            ))
+            .map_err(|error| ApiError::Internal(error.into()))?,
+        );
+        candidate.event.key = format!("{digest:x}");
+    }
     if let Some(id) = pipeline::enqueue_event(&state, &repository.id, &candidate).await? {
         return Ok(Json(
             json!({"run_id": id, "status": "queued", "action": "queued"}),

@@ -90,6 +90,12 @@ pub enum RepoCommand {
     Disable {
         repo: String,
     },
+    #[command(about = "Start a run of the default branch, giving values for muros.input")]
+    Run {
+        repo: String,
+        #[arg(long = "input", value_parser = input_pair, help = "NAME=VALUE; repeatable")]
+        inputs: Vec<(String, String)>,
+    },
     #[command(about = "Show the caches a repository may publish to, or replace them (admin)")]
     Caches {
         repo: String,
@@ -250,4 +256,11 @@ fn poll_interval(value: &str) -> Result<Duration, String> {
         return Err("poll interval must be between 100ms and 60s".into());
     }
     Ok(duration)
+}
+
+fn input_pair(value: &str) -> Result<(String, String), String> {
+    value
+        .split_once('=')
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .ok_or_else(|| "expected NAME=VALUE".into())
 }

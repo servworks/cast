@@ -18,6 +18,7 @@ pub mod reuse;
 pub mod roots;
 pub mod rules;
 pub mod scheduler;
+pub mod schedules;
 pub mod secrets;
 mod ui;
 pub mod workers;

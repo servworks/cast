@@ -22,6 +22,10 @@ pub struct RepoConfig {
     pub recipes: Option<Vec<Recipe>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jobs: Option<Vec<crate::jobs::JobSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<Vec<crate::schedule::Schedule>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<crate::schedule::Input>>,
 }
 
 impl Default for RepoConfig {
@@ -36,6 +40,8 @@ impl Default for RepoConfig {
             cache: CacheConfig::default(),
             recipes: None,
             jobs: None,
+            schedules: None,
+            inputs: None,
         }
     }
 }
@@ -222,6 +228,10 @@ impl RepoConfig {
                 recipe.config().validate()?;
             }
         }
+        crate::schedule::validate(
+            self.schedules.as_deref().unwrap_or_default(),
+            self.inputs.as_deref().unwrap_or_default(),
+        )?;
         if let Some(jobs) = &self.jobs {
             let names: Vec<String> = self
                 .recipes

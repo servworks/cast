@@ -106,6 +106,7 @@ levels. Missing reads are errors. `exists`, `is_file` and `is_dir` return false 
 paths, symlinks, special files and paths below a file.
 
 `muros.context` is read-only and contains `branch`, `commit`, `default_branch`,
+`event`, `tag`, `schedule`, `inputs`,
 `is_default_branch` and `changed_files`. Changed paths are compared against the
 commit's **first parent**, including deleted files and both sides of renames.
 A root commit lists every tracked file. This is not a comparison against the last
@@ -196,6 +197,40 @@ enrolled worker with `services.muros-worker.jobs.enable` (see
 private `/tmp`, a read-only system, network access and the worker's memory and
 task limits. The workspace and the user disappear when the job ends. The job's
 output streams to its log like a build log.
+
+## Schedules and inputs
+
+```lua
+local muros = require("muros")
+
+muros.schedule { name = "nightly", cron = "17 3 * * *" }
+muros.input { name = "seconds", default = "600", description = "fuzzing time" }
+
+if muros.context.event == "schedule" then
+    muros.job { name = "fuzz", packages = { "cargo" },
+        run = "cargo fuzz run parser -- -max_total_time=" .. muros.context.inputs.seconds }
+else
+    muros.recipe { name = "build" }
+end
+```
+
+`cron` takes five fields (minute, hour, day of month, month, day of week), in
+UTC. Each field can be `*`, a value, a range `a-b`, a list `a,b`, or a step
+`*/n`. As in cron, a day-of-month and a day-of-week restriction match when
+either one does. A due schedule starts one run of the default branch head, with
+`muros.context.event` set to `schedule` and `muros.context.schedule` set to its
+name. Schedules come from the repository's last resolved rules. A new schedule
+starts counting when the server first sees it, and missed minutes collapse into
+the latest one, so downtime never causes a burst of runs.
+
+`muros.input` declares a value a manual run can give.
+`muros repo run team/project --input seconds=60` (or
+`POST /api/v1/repos/{owner}/{name}/dispatch` with `{"inputs":{...}}`) starts a
+run of the default branch. Undeclared names are rejected, an input without a
+default must be given, and values are capped at 4 KiB. Every run sees all
+declared inputs in `muros.context.inputs`, with defaults filled in. Each
+distinct set of values is a separate run. Up to 32 schedules and 32 inputs may
+be declared.
 
 ## Execution, errors and restarts
 

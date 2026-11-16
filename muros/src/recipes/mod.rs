@@ -30,7 +30,7 @@ const SETTINGS: [&str; 7] = [
     "cache",
     "trigger",
 ];
-const RESERVED: [&str; 4] = ["recipe", "job", "files", "context"];
+const RESERVED: [&str; 6] = ["recipe", "job", "schedule", "input", "files", "context"];
 const JOB_DEFAULTS: &str = "defaults";
 
 fn native_system() -> String {
@@ -45,6 +45,10 @@ pub struct RunContext {
     pub default_branch: String,
     pub changed_files: Vec<String>,
     pub changed_incomplete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub inputs: std::collections::BTreeMap<String, String>,
     pub tag: Option<String>,
     pub event: String,
 }
@@ -185,6 +189,8 @@ fn evaluate_inner(
     validate_source(&text)?;
     let registered = Rc::new(RefCell::new(IndexMap::<String, Json>::new()));
     let jobs = Rc::new(RefCell::new(IndexMap::<String, Json>::new()));
+    let schedules = Rc::new(RefCell::new(IndexMap::<String, Json>::new()));
+    let inputs = Rc::new(RefCell::new(IndexMap::<String, Json>::new()));
     let mut lua = Lua::core();
     let (module, reserved) = lua.try_enter(|ctx| {
         let allowed = ["_G", "_VERSION", "assert", "error", "pcall", "xpcall", "pairs", "ipairs", "next",
@@ -215,6 +221,21 @@ fn evaluate_inner(
             stack.clear();
             Ok(CallbackReturn::Return)
         }))?;
+        for (registrar, map) in [("schedule", schedules.clone()), ("input", inputs.clone())] {
+            module.set(ctx, registrar, native_callback(ctx, move |ctx, _, mut stack| {
+                let values = stack.consume::<Table>(ctx)?;
+                let value = value::to_json(ctx, Value::Table(values)).map_err(RuntimeError::new)?;
+                let name = value.get("name").and_then(Json::as_str).ok_or_else(|| RuntimeError::new(anyhow::anyhow!("{registrar} requires a string name")))?.to_owned();
+                validate_recipe_name(&name).map_err(RuntimeError::new)?;
+                let mut map = map.borrow_mut();
+                if !map.contains_key(&name) && map.len() >= 32 {
+                    return Err(RuntimeError::new(anyhow::anyhow!("at most 32 of muros.{registrar}")).into());
+                }
+                map.insert(name, value);
+                stack.clear();
+                Ok(CallbackReturn::Return)
+            }))?;
+        }
         let job_registration = jobs.clone();
         module.set(ctx, "job", native_callback(ctx, move |ctx, _, mut stack| {
             let values = stack.consume::<Table>(ctx)?;
@@ -262,7 +283,8 @@ fn evaluate_inner(
         let context = value::from_json(ctx, &json!({"branch":context.branch, "commit":context.commit,
             "default_branch":context.default_branch, "is_default_branch":context.branch == context.default_branch,
             "changed_files":context.changed_files, "changed_complete": !context.changed_incomplete,
-            "tag":context.tag, "event":context.event}));
+            "tag":context.tag, "event":context.event, "schedule":context.schedule,
+            "inputs":context.inputs}));
         if let Value::Table(context) = context {
             context.get::<_, Table>(ctx, "changed_files")?.set_readonly(&ctx, true);
             context.set_readonly(&ctx, true);
@@ -418,6 +440,30 @@ fn evaluate_inner(
         });
     }
     config.recipes = Some(recipes);
+    if !schedules.borrow().is_empty() {
+        config.schedules = Some(
+            schedules
+                .borrow()
+                .values()
+                .map(|value| {
+                    serde_json::from_value(value.clone())
+                        .context("invalid muros.schedule; use { name, cron }")
+                })
+                .collect::<Result<_>>()?,
+        );
+    }
+    if !inputs.borrow().is_empty() {
+        config.inputs = Some(
+            inputs
+                .borrow()
+                .values()
+                .map(|value| {
+                    serde_json::from_value(value.clone())
+                        .context("invalid muros.input; use { name, default, description }")
+                })
+                .collect::<Result<_>>()?,
+        );
+    }
     if !jobs.borrow().is_empty() {
         let system = native_system();
         config.jobs = Some(

@@ -104,6 +104,8 @@ async fn context(
         commit: parent.commit.clone(),
         default_branch: repository.default_branch.clone(),
         tag: event.and_then(|event| event.tag.clone()),
+        schedule: event.and_then(|event| event.schedule.clone()),
+        inputs: event.map(|event| event.inputs.clone()).unwrap_or_default(),
         event: event
             .map(|event| {
                 if event.manual {
@@ -267,6 +269,8 @@ mod tests {
             fallback: serde_json::Value::Null,
             changed_files: vec!["README".into(), "src/lib.rs".into()],
             changed_incomplete: false,
+            schedule: None,
+            inputs: Default::default(),
         };
         let context = context(&parent, &repository, Some(&manual), tree).await?;
         assert_eq!(context.changed_files, ["README"]);

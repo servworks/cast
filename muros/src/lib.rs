@@ -12,6 +12,7 @@ pub mod process;
 pub mod publish;
 pub mod recipes;
 pub mod repo_config;
+pub mod schedule;
 pub mod step;
 pub mod triggers;
 pub mod worker;

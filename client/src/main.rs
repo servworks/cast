@@ -149,6 +149,12 @@ async fn repo(api: &Api, command: RepoCommand) -> Result<Value> {
             )
             .await
         }
+        RepoCommand::Run { repo, inputs } => {
+            let path = format!("{}/dispatch", repo_path(&repo)?);
+            let inputs: std::collections::BTreeMap<_, _> = inputs.into_iter().collect();
+            api.request(Method::POST, &path, Some(json!({"inputs": inputs})))
+                .await
+        }
         RepoCommand::Caches { repo, caches } => {
             let path = format!("{}/caches", repo_path(&repo)?);
             if caches.is_empty() {

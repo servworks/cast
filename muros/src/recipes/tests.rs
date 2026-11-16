@@ -482,3 +482,32 @@ fn jobs_register_by_name_inherit_defaults_and_survive_snapshots() -> Result<()> 
     assert!(run("local muros = require('muros'); muros.recipe { name = 'x' }; muros.job { name = 'x', run = 'true' }").is_err());
     Ok(())
 }
+
+#[test]
+fn schedules_and_inputs_register_and_reach_the_context() -> Result<()> {
+    let config = run(r#"
+        local muros = require("muros")
+        muros.schedule { name = "nightly", cron = "17 3 * * *" }
+        muros.input { name = "seconds", default = "600", description = "fuzz seconds" }
+        muros.recipe { name = "build" }
+    "#)?;
+    let schedules = config.schedules.unwrap();
+    assert_eq!(schedules[0].cron, "17 3 * * *");
+    assert_eq!(config.inputs.unwrap()[0].default.as_deref(), Some("600"));
+    assert!(run("local muros = require('muros'); muros.schedule { name = 'bad', cron = 'never' }; muros.recipe { name = 'x' }").is_err());
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join(".muros.lua"),
+        r#"local muros = require("muros")
+        assert(muros.context.event == "schedule")
+        assert(muros.context.schedule == "nightly")
+        assert(muros.context.inputs.seconds == "60")
+        muros.recipe { name = "fuzz" }"#,
+    )?;
+    let mut scheduled = context();
+    scheduled.event = "schedule".into();
+    scheduled.schedule = Some("nightly".into());
+    scheduled.inputs.insert("seconds".into(), "60".into());
+    evaluate(root.path(), ".muros.lua", &scheduled, &Limits::default()).config()?;
+    Ok(())
+}

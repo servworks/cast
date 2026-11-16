@@ -93,6 +93,7 @@ impl Pipeline {
         tasks.spawn(crate::publishing::run_loop(state.clone(), stopped.clone()));
         tasks.spawn(crate::retention::run_loop(state.clone(), stopped.clone()));
         tasks.spawn(crate::ci::run_loop(state.clone(), stopped.clone()));
+        tasks.spawn(crate::schedules::run_loop(state.clone(), stopped.clone()));
         tasks.spawn(crate::forge::hooks::run_loop(
             state.clone(),
             stopped.clone(),
