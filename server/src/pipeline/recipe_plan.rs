@@ -64,29 +64,7 @@ pub(super) async fn load(
             }
             return Ok(config);
         }
-        let context = {
-            RunContext {
-                branch: parent.branch.clone(),
-                commit: parent.commit.clone(),
-                default_branch: repository.default_branch.clone(),
-                changed_files: if let Some(event) = &event {
-                    event.changed_files.clone()
-                } else {
-                    muros::git::Git::default().changed_files(worktree).await?
-                },
-                tag: event.as_ref().and_then(|event| event.tag.clone()),
-                event: event
-                    .as_ref()
-                    .map(|event| {
-                        if event.manual {
-                            "manual".into()
-                        } else {
-                            event.kind.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| "push".into()),
-            }
-        };
+        let context = context(parent, repository, event.as_ref(), worktree).await?;
         let report = crate::recipes::load(
             worktree,
             context,
@@ -113,6 +91,30 @@ pub(super) async fn load(
             }
         }
     }
+}
+
+async fn context(
+    parent: &run::Model,
+    repository: &repo::Model,
+    event: Option<&crate::rules::Event>,
+    worktree: &Path,
+) -> Result<RunContext> {
+    Ok(RunContext {
+        branch: parent.branch.clone(),
+        commit: parent.commit.clone(),
+        default_branch: repository.default_branch.clone(),
+        changed_files: muros::git::Git::default().changed_files(worktree).await?,
+        tag: event.and_then(|event| event.tag.clone()),
+        event: event
+            .map(|event| {
+                if event.manual {
+                    "manual".into()
+                } else {
+                    event.kind.clone()
+                }
+            })
+            .unwrap_or_else(|| "push".into()),
+    })
 }
 
 pub(super) async fn evaluate(
@@ -182,4 +184,88 @@ pub(super) async fn evaluate(
         tokio::try_join!(evaluation, forward)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn git(path: &Path, args: &[&str]) -> Result<String> {
+        let output = muros::git::Git::default()
+            .command()
+            .arg("-C")
+            .arg(path)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .await?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().into())
+    }
+
+    #[tokio::test]
+    async fn lua_always_sees_the_first_parent_diff() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let tree = root.path();
+        git(tree, &["init", "-qb", "main"]).await?;
+        std::fs::create_dir_all(tree.join("src"))?;
+        std::fs::write(tree.join("src/lib.rs"), "")?;
+        git(tree, &["add", "-A"]).await?;
+        git(tree, &["commit", "-qm", "first"]).await?;
+        std::fs::write(tree.join("README"), "docs")?;
+        git(tree, &["add", "-A"]).await?;
+        git(tree, &["commit", "-qm", "second"]).await?;
+        let commit = git(tree, &["rev-parse", "HEAD"]).await?;
+        let parent = run::Model {
+            id: "run".into(),
+            repo_id: "repo".into(),
+            branch: "main".into(),
+            commit: commit.clone(),
+            tree_hash: None,
+            status: "evaluating".into(),
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+            eval_log_id: None,
+            config: serde_json::Value::Null,
+            error: None,
+        };
+        let repository = repo::Model {
+            id: "repo".into(),
+            forge: "plain".into(),
+            url: "https://example.org/team/project".into(),
+            owner: "team".into(),
+            name: "project".into(),
+            default_branch: "main".into(),
+            enabled: true,
+            poll_interval: 60,
+            credentials_ref: None,
+            added_by: "test".into(),
+            created_at: 0,
+        };
+        let manual = crate::rules::Event {
+            key: "key".into(),
+            kind: "push".into(),
+            tag: None,
+            manual: true,
+            source: "defaults".into(),
+            policy_commit: commit.clone(),
+            fallback: serde_json::Value::Null,
+            changed_files: vec!["README".into(), "src/lib.rs".into()],
+        };
+        let context = context(&parent, &repository, Some(&manual), tree).await?;
+        assert_eq!(context.changed_files, ["README"]);
+        assert_eq!(context.event, "manual");
+        Ok(())
+    }
 }

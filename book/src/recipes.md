@@ -108,7 +108,10 @@ levels. Missing reads are errors; existence checks return false for missing path
 `is_default_branch` and `changed_files`. Changed paths are compared against the
 commit's **first parent**, including deleted files and both sides of renames.
 A root commit lists every tracked file. This is not a comparison against the last
-successful CI run. Git fetches include the immediate parents for this purpose.
+successful CI run, and it is the same for every event, including Build now. Git
+fetches include the immediate parents for this purpose. Trigger path filters
+(`paths`, `paths_ignore`) use a different range: every commit since the last
+head muros observed on that branch, so a multi-commit push is judged as a whole.
 
 ```lua
 local muros = require("muros")
