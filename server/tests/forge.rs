@@ -25,7 +25,7 @@ use muros_server::{
         self,
         entities::{hook_delivery, repo, run},
     },
-    forge::{Instance, Kind, hooks},
+    forge::{Instance, Kind},
     pipeline,
 };
 use sea_orm::{
@@ -317,7 +317,7 @@ async fn both_protocols_verify_raw_hmac_before_parsing_and_never_fetch_payload_u
         assert_eq!(body(response).await?["queued"], true);
         assert_eq!(run::Entity::find().count(&f.state.db).await?, 0);
         assert_eq!(f.source.hits.load(Ordering::SeqCst), 0);
-        assert!(hooks::process_one(&f.state).await?);
+        assert!(muros_server::triggers::process_one(&f.state).await?);
         assert!(f.source.hits.load(Ordering::SeqCst) > 0);
         let run = run::Entity::find().one(&f.state.db).await?.unwrap();
         assert_eq!(run.repo_id, f.repo.id);
@@ -374,7 +374,7 @@ async fn deliveries_and_enqueues_are_concurrent_idempotent_and_survive_reopen() 
         StatusCode::CONFLICT
     );
     let reopened = AppState::connect((*f.state.config).clone()).await?;
-    assert!(hooks::process_one(&reopened).await?);
+    assert!(muros_server::triggers::process_one(&reopened).await?);
     let row = hook_delivery::Entity::find()
         .one(&reopened.db)
         .await?
@@ -388,7 +388,7 @@ async fn deliveries_and_enqueues_are_concurrent_idempotent_and_survive_reopen() 
     }
     .update(&reopened.db)
     .await?;
-    assert!(hooks::process_one(&reopened).await?);
+    assert!(muros_server::triggers::process_one(&reopened).await?);
     assert_eq!(run::Entity::find().count(&reopened.db).await?, 1);
     let mut enqueues = tokio::task::JoinSet::new();
     let next = f.advance().await?;
@@ -421,7 +421,7 @@ async fn delayed_heads_retry_failures_and_changed_registrations_cannot_replace_n
     f.send("old", f.payload("main", &f.head)).await?;
     let next = f.advance().await?;
     pipeline::enqueue(&f.state, &f.repo.id, "main", &next).await?;
-    assert!(hooks::process_one(&f.state).await?);
+    assert!(muros_server::triggers::process_one(&f.state).await?);
     assert_eq!(
         hook_delivery::Entity::find()
             .one(&f.state.db)
@@ -434,7 +434,7 @@ async fn delayed_heads_retry_failures_and_changed_registrations_cannot_replace_n
     let third = f.advance().await?;
     f.send("third", f.payload("main", &third)).await?;
     f.source.failing.store(true, Ordering::SeqCst);
-    assert!(hooks::process_one(&f.state).await?);
+    assert!(muros_server::triggers::process_one(&f.state).await?);
     let row = hook_delivery::Entity::find()
         .filter(hook_delivery::Column::Status.eq("pending"))
         .one(&f.state.db)
@@ -446,7 +446,7 @@ async fn delayed_heads_retry_failures_and_changed_registrations_cannot_replace_n
         row.last_error
             .as_ref()
             .unwrap()
-            .contains("verifying webhook branch head")
+            .contains("verifying the triggered ref")
     );
     f.source.failing.store(false, Ordering::SeqCst);
     hook_delivery::ActiveModel {
@@ -456,7 +456,10 @@ async fn delayed_heads_retry_failures_and_changed_registrations_cannot_replace_n
     }
     .update(&f.state.db)
     .await?;
-    assert!(hooks::process_one(&AppState::connect((*f.state.config).clone()).await?).await?);
+    assert!(
+        muros_server::triggers::process_one(&AppState::connect((*f.state.config).clone()).await?)
+            .await?
+    );
     assert_eq!(run::Entity::find().count(&f.state.db).await?, 2);
     f.send("changed-source", f.payload("main", &third)).await?;
     repo::ActiveModel {
@@ -467,7 +470,7 @@ async fn delayed_heads_retry_failures_and_changed_registrations_cannot_replace_n
     .update(&f.state.db)
     .await?;
     let hits = f.source.hits.load(Ordering::SeqCst);
-    assert!(hooks::process_one(&f.state).await?);
+    assert!(muros_server::triggers::process_one(&f.state).await?);
     assert_eq!(f.source.hits.load(Ordering::SeqCst), hits);
     repo::ActiveModel {
         id: Set(f.repo.id.clone()),
@@ -491,7 +494,7 @@ async fn delayed_heads_retry_failures_and_changed_registrations_cannot_replace_n
     .await?;
     f.send("deleted-repo", f.payload("main", &third)).await?;
     muros_server::roots::delete_repo(&f.state, &f.repo.id).await?;
-    assert!(hooks::process_one(&f.state).await?);
+    assert!(muros_server::triggers::process_one(&f.state).await?);
     assert_eq!(f.source.hits.load(Ordering::SeqCst), hits);
     assert!(
         pipeline::enqueue(&f.state, &f.repo.id, "main", &third)
@@ -578,7 +581,7 @@ async fn source_identity_and_loaded_branch_policy_gate_admission_and_dispatch() 
         body(f.send("release", f.payload("release/one", &next)).await?).await?["queued"],
         true
     );
-    assert!(hooks::process_one(&f.state).await?);
+    assert!(muros_server::triggers::process_one(&f.state).await?);
     assert_eq!(
         run::Entity::find()
             .filter(run::Column::Branch.eq("release/one"))
@@ -601,7 +604,7 @@ async fn source_identity_and_loaded_branch_policy_gate_admission_and_dispatch() 
     settings.source_head = None;
     muros_server::rules::save(&f.state, settings).await?;
     let hits = f.source.hits.load(Ordering::SeqCst);
-    assert!(hooks::process_one(&f.state).await?);
+    assert!(muros_server::triggers::process_one(&f.state).await?);
     assert_eq!(f.source.hits.load(Ordering::SeqCst), hits);
     database::add_repo(
         &f.state.db,
@@ -635,7 +638,7 @@ async fn tag_webhooks_use_verified_remote_refs_and_the_same_release_policy() -> 
         body(f.send("tag-release", payload.clone()).await?).await?["queued"],
         true
     );
-    assert!(hooks::process_one(&f.state).await?);
+    assert!(muros_server::triggers::process_one(&f.state).await?);
     let runs = run::Entity::find().all(&f.state.db).await?;
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].commit, f.head);
@@ -648,7 +651,7 @@ async fn tag_webhooks_use_verified_remote_refs_and_the_same_release_policy() -> 
         Some("v1")
     );
     f.send("tag-release-again", payload).await?;
-    assert!(hooks::process_one(&f.state).await?);
+    assert!(muros_server::triggers::process_one(&f.state).await?);
     assert_eq!(run::Entity::find().count(&f.state.db).await?, 1);
     Ok(())
 }

@@ -1404,3 +1404,71 @@ async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn triggers_are_hints_verified_against_the_repository() -> Result<()> {
+    use muros_server::database::{
+        self,
+        entities::{hook_delivery, run},
+    };
+    use sea_orm::PaginatorTrait;
+    let (root, state) = app().await?;
+    let source = root.path().join("source");
+    let head = commit_trigger_source(&source, true).await?;
+    database::add_repo(&state.db, serde_json::from_value(json!({
+        "url": url::Url::from_directory_path(&source).unwrap().as_str(), "owner":"team", "name":"project"
+    }))?, "fixture").await?;
+    let control = Permissions {
+        control: true,
+        ..Default::default()
+    };
+    let read = Permissions {
+        read: true,
+        ..Default::default()
+    };
+    let (token, _) = issue(&state, "team/*", control).await?;
+    let (reader, _) = issue(&state, "team/*", read).await?;
+    let app = router(state.clone());
+    let path = "/api/v1/repos/team/project/triggers";
+    let send = |token: String, body: Value| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(request("POST", path, Some(&token), body))
+                .await?;
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+            Ok::<_, anyhow::Error>((status, body))
+        }
+    };
+    let push = json!({"kind": "push", "ref": "refs/heads/main", "commit": head});
+    assert_eq!(send(reader, push.clone()).await?.0, StatusCode::FORBIDDEN);
+    for bad in [
+        json!({"kind": "change", "ref": "refs/pull/1/head", "commit": head}),
+        json!({"kind": "push", "ref": "main", "commit": head}),
+        json!({"kind": "push", "ref": "refs/heads/main", "commit": "nope"}),
+    ] {
+        assert_eq!(send(token.clone(), bad).await?.0, StatusCode::BAD_REQUEST);
+    }
+    let (status, body) = send(token.clone(), push.clone()).await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["queued"], true);
+    assert_eq!(send(token.clone(), push).await?.1["duplicate"], true);
+    let stale = json!({"kind": "push", "ref": "refs/heads/main", "commit": "b".repeat(40)});
+    assert_eq!(send(token.clone(), stale).await?.1["queued"], true);
+    let ignored = json!({"kind": "push", "ref": "refs/heads/feature", "commit": head});
+    assert_eq!(send(token, ignored).await?.1["ignored"], true);
+    while muros_server::triggers::process_one(&state).await? {}
+    let deliveries = hook_delivery::Entity::find().all(&state.db).await?;
+    let mut statuses: Vec<_> = deliveries.iter().map(|row| row.status.as_str()).collect();
+    statuses.sort();
+    assert_eq!(statuses, ["ignored", "processed"]);
+    assert!(
+        deliveries
+            .iter()
+            .all(|row| row.provider == "trigger:tester")
+    );
+    assert_eq!(run::Entity::find().count(&state.db).await?, 1);
+    Ok(())
+}

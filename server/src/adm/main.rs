@@ -37,6 +37,11 @@ enum Command {
         )]
         dry_run: bool,
     },
+    #[command(about = "Issue a revocable token for an integration such as muros-forge")]
+    Integration {
+        #[command(subcommand)]
+        command: IntegrationCommand,
+    },
     MakeToken {
         #[arg(long)]
         sub: String,
@@ -62,6 +67,19 @@ enum Command {
     Pin {
         #[command(subcommand)]
         command: PinCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum IntegrationCommand {
+    Add {
+        name: String,
+        #[arg(long, required = true, num_args = 1.., help = "Repository patterns such as team/*")]
+        repos: Vec<String>,
+        #[arg(long, value_delimiter = ',', default_value = "trigger,feed")]
+        scope: Vec<String>,
+        #[arg(long, default_value = "1y", value_parser = humantime::parse_duration)]
+        validity: Duration,
     },
 }
 
@@ -161,7 +179,42 @@ async fn execute(args: Args) -> Result<u8> {
     }
     tokio::fs::create_dir_all(&config.state.path).await?;
     let db = database::connect(&config.database.url).await?;
-    match args.command {
+    let command = match args.command {
+        Command::Integration {
+            command:
+                IntegrationCommand::Add {
+                    name,
+                    repos,
+                    scope,
+                    validity,
+                },
+        } => {
+            for scope in &scope {
+                anyhow::ensure!(
+                    matches!(scope.as_str(), "trigger" | "feed"),
+                    "integration scopes are trigger and feed"
+                );
+            }
+            let granted = |wanted: &str| {
+                if scope.iter().any(|scope| scope == wanted) {
+                    repos.clone()
+                } else {
+                    Vec::new()
+                }
+            };
+            Command::MakeToken {
+                sub: format!("integration:{name}"),
+                validity,
+                read: granted("feed"),
+                control: granted("trigger"),
+                admin: Vec::new(),
+                name: Some(format!("integration {name}")),
+            }
+        }
+        command => command,
+    };
+    match command {
+        Command::Integration { .. } => unreachable!(),
         Command::CheckBuilders
         | Command::CheckRecipes { .. }
         | Command::ImportState { .. }

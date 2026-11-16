@@ -90,6 +90,7 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/jobs/{id}/log/stream`, `/runs/{id}/log/stream` | GET SSE build/evaluation logs |
 | `/jobs/{id}/artifact` | GET a CI job's artifact archive |
 | `/repos/{owner}/{name}/dispatch` | POST start a default-branch run with `muros.input` values (control) |
+| `/repos/{owner}/{name}/triggers` | POST a push or tag hint from an [integration](integrations.md) (control) |
 | `/repos/{owner}/{name}/caches` | GET, PUT the caches a repository may publish to (admin) |
 | `/pins`, `/pins/{key}`, `/pins/{key}/transfer` | GET pin owners, DELETE, POST transfer (admin) |
 | `/secrets`, `/secrets/{name}` | GET names, PUT `{value, refs}`, DELETE server-wide secrets (admin) |

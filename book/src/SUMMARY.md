@@ -7,6 +7,7 @@
   - [Worker enrollment](workers.md)
   - [Authentication](authentication.md)
   - [Publishing and retention](publishing.md)
+  - [Integrations](integrations.md)
   - [Forges](forges.md)
   - [Importing state](migration.md)
 - [Reference](reference.md)

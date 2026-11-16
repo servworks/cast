@@ -108,6 +108,7 @@ pub fn router(state: AppState) -> Router {
         .merge(isolation::routes())
         .merge(secrets::routes())
         .merge(feed::routes())
+        .merge(crate::triggers::routes())
         .route("/health", get(health))
         .route("/api/v1/health", get(health))
         .route("/api/v1/repos", get(repos).post(add_repo))

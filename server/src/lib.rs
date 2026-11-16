@@ -21,6 +21,7 @@ pub mod rules;
 pub mod scheduler;
 pub mod schedules;
 pub mod secrets;
+pub mod triggers;
 mod ui;
 pub mod workers;
 
