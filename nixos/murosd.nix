@@ -46,6 +46,21 @@ in {
       default = "http://${builtins.replaceStrings [ "[::]" "0.0.0.0" ] [ "[::1]" "127.0.0.1" ] cfg.settings.listen}/health";
       description = "Local health URL used by ExecStartPost.";
     };
+    memoryMax = lib.mkOption {
+      type = lib.types.str;
+      default = "16G";
+      description = "MemoryMax for murosd, including its evaluation cgroup; at least eval.memory-limit plus headroom.";
+    };
+    memoryHigh = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional MemoryHigh throttling threshold below memoryMax.";
+    };
+    tasksMax = lib.mkOption {
+      type = lib.types.int;
+      default = 8192;
+      description = "TasksMax for murosd and its evaluator and Git subprocesses.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -122,6 +137,17 @@ in {
         CapabilityBoundingSet = "";
         UMask = "0077";
         Delegate = "memory";
+        MemoryMax = cfg.memoryMax;
+        MemoryHigh = lib.mkIf (cfg.memoryHigh != null) cfg.memoryHigh;
+        TasksMax = cfg.tasksMax;
+        ProtectKernelModules = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        LockPersonality = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
+        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK" ];
       };
     };
   };

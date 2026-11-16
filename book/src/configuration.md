@@ -72,6 +72,22 @@ directories and a managed remote-only Nix configuration. Non-NixOS installations
 must arrange those facilities themselves; starting the executable alone is not
 equivalent to the tested module.
 
+The unit caps itself with `services.murosd.memoryMax` (default `16G`, which must
+exceed `eval.memory-limit`), optional `memoryHigh` and `tasksMax` (default
+8192). It also sets `ProtectKernelModules`, `ProtectClock`, `ProtectHostname`,
+`LockPersonality`, `RestrictRealtime`, `RestrictSUIDSGID`,
+`SystemCallArchitectures=native` and `RestrictAddressFamilies`. It does not set
+`ProtectKernelTunables` or `ProtectKernelLogs`: both overmount parts of `/proc`,
+and Linux then refuses the fresh procfs that the bwrap evaluation sandbox
+mounts. Nor does it set `ProtectControlGroups`, which conflicts with
+`Delegate=memory`, or `RestrictNamespaces`, since bwrap needs user namespaces.
+
+`murosd` is a Nix trusted user because it passes a per-build `--builders` file
+to the daemon, which Nix only accepts from trusted users. Running evaluation as
+a separate unprivileged user is possible future work. Controllers outside NixOS
+must set `NIX_SSHOPTS` on the nix-daemon service, not on murosd, because builds
+reach workers through the daemon.
+
 ## Repository configuration
 
 A root `flake.nix` automatically selects `packages` and `checks`; no repository configuration is
