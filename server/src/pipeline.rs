@@ -444,9 +444,12 @@ async fn enqueue_inner(
     }
     for old in cancelled {
         crate::forge::status::record(state, &transaction, &old, false).await?;
+        crate::feed::record_run(&transaction, &old).await?;
     }
     crate::forge::status::record(state, &transaction, &id, true).await?;
+    crate::feed::record_run(&transaction, &id).await?;
     transaction.commit().await?;
+    state.feed.notify();
     for old in old_builds {
         if let Err(error) = crate::scheduler::finish_run(state, &old).await {
             tracing::error!(run = %old, %error, "finishing superseded run");
@@ -824,6 +827,7 @@ async fn evaluate_inner(
         let updated = run::Entity::update_many().col_expr(run::Column::Status, Expr::value("building"))
             .filter(run::Column::Id.eq(&run.id)).filter(run::Column::Status.eq("evaluating")).exec(&state.db).await?;
         ensure!(updated.rows_affected == 1, "evaluation cancelled before job handoff");
+        crate::feed::append_run(state, &run.id).await?;
         state.dispatch.notify_one();
         Ok(())
     }.await;
@@ -1033,7 +1037,9 @@ async fn fail_run(state: &AppState, id: &str, error: &str) -> Result<()> {
         .exec(&transaction)
         .await?;
     crate::forge::status::record(state, &transaction, id, false).await?;
+    crate::feed::record_run(&transaction, id).await?;
     transaction.commit().await?;
+    state.feed.notify();
     Ok(())
 }
 

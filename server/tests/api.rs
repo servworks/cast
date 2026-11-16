@@ -1361,15 +1361,22 @@ async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()
     }
     let (status, page) = get("/api/v1/feed".into(), Some(token.clone())).await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(page["events"].as_array().unwrap().len(), 1);
-    let event = &page["events"][0];
+    let kinds: Vec<&str> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["run.created", "emit"]);
+    assert_eq!(page["events"][0]["status"], "queued");
+    let event = &page["events"][1];
     assert_eq!(event["repo"], "team/project");
     assert_eq!(event["kind"], "emit");
     assert_eq!(event["job"], "deploy");
     assert_eq!(event["commit"], "a".repeat(40));
-    assert_eq!(page["cursor"], 2);
+    assert_eq!(page["cursor"], 4);
     let waiting = tokio::spawn(get(
-        "/api/v1/feed?after=2&wait=10s".into(),
+        "/api/v1/feed?after=4&wait=10s".into(),
         Some(token.clone()),
     ));
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1378,13 +1385,13 @@ async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()
     let (_, page) = waiting.await??;
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(page["events"][0]["kind"], "job.finished");
-    assert_eq!(page["cursor"], 3);
-    let (_, page) = get("/api/v1/feed?after=3".into(), Some(token.clone())).await?;
+    assert_eq!(page["cursor"], 5);
+    let (_, page) = get("/api/v1/feed?after=5".into(), Some(token.clone())).await?;
     assert!(page["events"].as_array().unwrap().is_empty());
-    assert_eq!(page["cursor"], 3);
+    assert_eq!(page["cursor"], 5);
     muros_server::feed::append(&state, &parents[0], "run.finished", Default::default()).await?;
     tokio::time::sleep(Duration::from_millis(5)).await;
-    assert_eq!(muros_server::feed::expire(&state, Duration::ZERO).await?, 3);
+    assert_eq!(muros_server::feed::expire(&state, Duration::ZERO).await?, 5);
     assert_eq!(
         get("/api/v1/feed?after=1".into(), Some(token.clone()))
             .await?
@@ -1392,8 +1399,8 @@ async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()
         StatusCode::GONE
     );
     assert_eq!(
-        get("/api/v1/feed?after=3".into(), Some(token)).await?.1["cursor"],
-        4
+        get("/api/v1/feed?after=5".into(), Some(token)).await?.1["cursor"],
+        6
     );
     Ok(())
 }

@@ -155,6 +155,16 @@ hook capacity. Do not interpret HTTP health as a successful remote build.
 - Events are kept for `retention.feed-age` (default 14 days). A cursor older
   than that gets `410 Gone`; resynchronise from `/api/v1/runs` and continue
   from the newest cursor.
-- `emit` events come from [`step.emit`](recipes.md#run-functions), published
-  when the emitting job succeeds. Muros doesn't interpret them; an integration
-  acts on the kinds it knows.
+- Every event carries `repo`, `run`, `ref` and `commit`. The kinds are:
+
+  | Kind | When | Extra fields |
+  |---|---|---|
+  | `run.created` | a run is queued, or requeued by a restart | `status` |
+  | `run.planned` | evaluation finished and building starts | `recipes`, `jobs` (`name`, `needs`, `when`, `optional`) |
+  | `job.started` | a CI job was handed to a worker | `job`, `job_id`, `worker` |
+  | `job.finished` | a CI job ended | `job`, `job_id`, `status`, `error` |
+  | `run.finished` | the run ended | `status` (`succeeded`, `failed`, `cancelled`), `error` |
+  | `emit` | a job that called `step.emit` succeeded | `job`, `event`, `data` |
+
+- `emit` events come from [`step.emit`](recipes.md#run-functions). Muros
+  doesn't interpret them; an integration acts on the kinds it knows.

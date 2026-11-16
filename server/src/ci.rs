@@ -121,7 +121,7 @@ fn store_directory(path: &std::path::Path) -> Result<PathBuf> {
 }
 
 async fn terminal(state: &AppState, id: &str, status: &str, error: Option<String>) -> Result<()> {
-    job::Entity::update_many()
+    let updated = job::Entity::update_many()
         .col_expr(job::Column::Status, Expr::value(status))
         .col_expr(job::Column::Error, Expr::value(error))
         .col_expr(job::Column::FinishedAt, Expr::value(database::now()))
@@ -129,6 +129,9 @@ async fn terminal(state: &AppState, id: &str, status: &str, error: Option<String
         .filter(job::Column::Status.is_in(["queued", "building"]))
         .exec(&state.db)
         .await?;
+    if updated.rows_affected == 1 {
+        crate::feed::append_job(state, id, "job.finished", Default::default()).await?;
+    }
     Ok(())
 }
 
@@ -465,6 +468,7 @@ async fn session(
         .filter(job::Column::Id.eq(&target.id))
         .exec(&state.db)
         .await?;
+    crate::feed::append_job(state, &target.id, "job.started", Default::default()).await?;
     capture
         .append(
             format!(

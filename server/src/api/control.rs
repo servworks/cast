@@ -88,7 +88,9 @@ pub(crate) async fn cancel(
         .exec(&tx)
         .await?;
     crate::forge::status::record(&state, &tx, &id, false).await?;
+    crate::feed::record_run(&tx, &id).await?;
     tx.commit().await?;
+    state.feed.notify();
     scheduler::finish_run(&state, &id).await?;
     state.dispatch.notify_one();
     Ok(StatusCode::NO_CONTENT)
@@ -277,7 +279,9 @@ async fn schedule_restart(
         .exec(&tx)
         .await?;
     crate::forge::status::record(state, &tx, id, true).await?;
+    crate::feed::record_run(&tx, id).await?;
     tx.commit().await?;
+    state.feed.notify();
     Ok(Json(
         json!({"id": selected.unwrap_or(id), "run_id": id, "status": "queued"}),
     ))

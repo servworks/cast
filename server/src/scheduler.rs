@@ -688,7 +688,9 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
             .exec(&tx)
             .await?;
         crate::forge::status::record(state, &tx, id, false).await?;
+        crate::feed::record_run(&tx, id).await?;
         tx.commit().await?;
+        state.feed.notify();
     }
     roots::cleanup_run(state, id).await
 }
