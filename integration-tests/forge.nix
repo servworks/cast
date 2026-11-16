@@ -205,8 +205,11 @@ in pkgs.testers.runNixOSTest {
         commit = push("${bad}", "test:failed forge build")
         run = wait_run(commit, "failed")
         wait_status(commit, "failure")
+        statuses = base + "repos/fixture/project/statuses/" + commit
+        pending = len([item for item in request(base, "GET", "repos/fixture/project/statuses/" + commit) if item["status"] == "pending"])
         api("POST", "runs/" + run["id"] + "/restart")
-        wait_status(commit, "pending")
+        selector = '[.[] | select(.status == "pending")] | length > ' + str(pending)
+        server.wait_until_succeeds("curl -fsS " + statuses + " | jq -e " + shlex.quote(selector), timeout=120)
         wait_run(commit, "failed")
         wait_status(commit, "failure")
 
