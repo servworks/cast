@@ -17,6 +17,21 @@ async fn app() -> Result<(tempfile::TempDir, AppState)> {
     std::fs::write(&secret, [42; 32])?;
     let mut config = Config::default();
     config.database.url = "sqlite::memory:".into();
+    if let Ok(base) = std::env::var("MUROS_TEST_FORGE_POSTGRES") {
+        use sea_orm::{ConnectionTrait, Database, Statement};
+        let db = Database::connect(&base).await?;
+        let schema = format!("api_test_{}", uuid::Uuid::new_v4().simple());
+        db.execute(Statement::from_string(
+            db.get_database_backend(),
+            format!("CREATE SCHEMA {schema}"),
+        ))
+        .await?;
+        db.close().await?;
+        let mut url = url::Url::parse(&base)?;
+        url.query_pairs_mut()
+            .append_pair("options", &format!("-c search_path={schema}"));
+        config.database.url = url.into();
+    }
     config.state.path = root.path().into();
     config.build.gc_roots = root.path().join("persistent-roots");
     config.token.hs256_secret_file = Some(secret);
