@@ -31,8 +31,10 @@ Implemented and covered by unit, integration and NixOS VM tests:
 
 Job caches follow the poisoning rule: a ref writes only its own caches.
 
-Not implemented yet: concurrency groups,
-`cancel = false`, and worker labels and resources for jobs.
+Concurrency groups, `cancel = false` and the `interrupted` state are implemented.
+
+Not implemented yet:
+worker labels, resources and features for jobs.
 
 Passing local tests does not establish a live deployment. Verify a real
 deployment with an actual build before relying on it.

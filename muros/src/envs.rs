@@ -134,6 +134,8 @@ mod tests {
             secrets: Vec::new(),
             function: false,
             cache: None,
+            cancel: true,
+            concurrency: None,
         }
     }
 

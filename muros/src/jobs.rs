@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 3600;
+
+fn enabled() -> bool {
+    true
+}
 const MAX_TIMEOUT_SECONDS: u64 = 24 * 3600;
 const MAX_JOBS: usize = 256;
 const MAX_PACKAGES: usize = 128;
@@ -33,6 +37,10 @@ pub struct JobSpec {
     pub function: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<Cache>,
+    #[serde(default = "enabled", skip_serializing_if = "Clone::clone")]
+    pub cancel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,7 +195,9 @@ impl JobSpec {
                     "artifacts",
                     "secrets",
                     "function",
-                    "cache"
+                    "cache",
+                    "cancel",
+                    "concurrency"
                 ]
                 .contains(&key.as_str()),
                 "unknown job field {key:?}"
@@ -234,6 +244,11 @@ impl JobSpec {
                 .map(|value| serde_json::from_value(value.clone()))
                 .transpose()
                 .context("cache must be { key = \"...\", paths = { ... } }")?,
+            cancel: match merged.get("cancel") {
+                None => true,
+                Some(value) => value.as_bool().context("cancel must be a boolean")?,
+            },
+            concurrency: text("concurrency"),
             shell: text("shell"),
             packages,
             system: text("system").unwrap_or_else(|| default_system.to_owned()),
@@ -302,6 +317,10 @@ impl JobSpec {
             "job {}: secrets are at most 32 uppercase names",
             self.name
         );
+        if let Some(group) = &self.concurrency {
+            crate::repo_config::validate_recipe_name(group)
+                .with_context(|| format!("job {}: invalid concurrency group", self.name))?;
+        }
         if let Some(cache) = &self.cache {
             cache
                 .validate()

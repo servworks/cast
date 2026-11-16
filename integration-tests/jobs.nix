@@ -28,6 +28,10 @@ let
     muros.job { name = "cleanup", needs = { "greet" }, when = "always", run = "echo cleanup-ran" }
     muros.job { name = "notify", needs = { "greet" }, when = "failure", run = "echo should-not-run" }
     muros.job { name = "flaky", optional = true, run = "exit 7" }
+    for _, name in ipairs({ "serial-a", "serial-b" }) do
+      muros.job { name = name, concurrency = "serial", cancel = false,
+        run = "echo start=$(date +%s%N); sleep 3; echo end=$(date +%s%N)" }
+    end
     muros.job {
       name = "cached",
       cache = { key = "deps-" .. string.sub(muros.files.hash("marker"), 1, 12), paths = { "target" } },
@@ -173,6 +177,12 @@ in pkgs.testers.runNixOSTest {
     report = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{by_name['@job::report']['id']}/log")
     def job_log(job):
         return server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{job['id']}/log")
+    def window(job):
+        text = job_log(job)
+        values = dict(line.split("=", 1) for line in text.splitlines() if line.startswith(("start=", "end=")))
+        return int(values["start"]), int(values["end"])
+    first, second = sorted([window(by_name["@job::serial-a"]), window(by_name["@job::serial-b"])])
+    assert first[1] <= second[0], (first, second)
     first_cache = job_log(by_name["@job::cached"])
     assert "cache-miss" in first_cache and "saved cache deps-" in first_cache, first_cache
     assert "report-read-artifact" in report, report

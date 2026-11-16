@@ -646,7 +646,7 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
         .await?;
     if jobs
         .iter()
-        .any(|job| matches!(job.status.as_str(), "queued" | "building"))
+        .any(|job| matches!(job.status.as_str(), "queued" | "building" | "interrupted"))
     {
         return Ok(());
     }

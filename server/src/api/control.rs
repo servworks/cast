@@ -154,6 +154,25 @@ pub(crate) async fn restart_job(
         .one(&state.db)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if job.status == "interrupted" {
+        authorize(&state, &identity, &job.run_id).await?;
+        let requeued = job::Entity::update_many()
+            .col_expr(job::Column::Status, Expr::value("queued"))
+            .col_expr(job::Column::Error, Expr::value(Option::<String>::None))
+            .col_expr(job::Column::StartedAt, Expr::value(Option::<i64>::None))
+            .col_expr(job::Column::FinishedAt, Expr::value(Option::<i64>::None))
+            .filter(job::Column::Id.eq(&id))
+            .filter(job::Column::Status.eq("interrupted"))
+            .exec(&state.db)
+            .await?;
+        if requeued.rows_affected != 1 {
+            return Err(ApiError::Conflict);
+        }
+        state.dispatch.notify_one();
+        return Ok(Json(
+            json!({"id": job.run_id, "run_id": job.run_id, "status": "queued"}),
+        ));
+    }
     schedule_restart(&state, &identity, &job.run_id, Some(&id), false, None).await
 }
 

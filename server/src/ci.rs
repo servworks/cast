@@ -39,9 +39,17 @@ pub fn artifact_path(state: &AppState, run: &str, job: &str) -> PathBuf {
     artifacts_directory(state, run).join(format!("{job}.tar"))
 }
 
+struct Stop {
+    cancelled: watch::Receiver<bool>,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+    cancellable: bool,
+}
+
 struct Active {
     run: String,
     cancel: watch::Sender<bool>,
+    cancellable: bool,
+    group: Option<(String, String)>,
 }
 
 pub fn outputs_path(state: &AppState, run: &str, job: &str) -> PathBuf {
@@ -138,6 +146,7 @@ async fn terminal(state: &AppState, id: &str, status: &str, error: Option<String
 pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
     let mut tasks = JoinSet::<(String, String)>::new();
     let mut active = HashMap::<String, Active>::new();
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
@@ -151,12 +160,13 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
                 }
             }
             _ = tick.tick() => {
-                if let Err(error) = dispatch(&state, &mut active, &mut tasks).await {
+                if let Err(error) = dispatch(&state, &mut active, &mut tasks, &stopping).await {
                     tracing::error!(%error, "dispatching jobs");
                 }
             }
         }
     }
+    stopping.store(true, std::sync::atomic::Ordering::SeqCst);
     for entry in active.values() {
         let _ = entry.cancel.send(true);
     }
@@ -179,11 +189,14 @@ async fn dispatch(
     state: &AppState,
     active: &mut HashMap<String, Active>,
     tasks: &mut JoinSet<(String, String)>,
+    stopping: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     for (id, entry) in active.iter() {
         let parent = run::Entity::find_by_id(&entry.run).one(&state.db).await?;
         let runtime = job_runtime::Entity::find_by_id(id).one(&state.db).await?;
-        if parent.is_none_or(|run| run.status == "cancelled")
+        let superseded = parent.as_ref().is_some_and(|run| run.status == "cancelled");
+        if parent.is_none()
+            || (superseded && entry.cancellable)
             || runtime.is_some_and(|runtime| runtime.cancel_requested)
         {
             let _ = entry.cancel.send(true);
@@ -276,6 +289,20 @@ async fn dispatch(
             }
             _ => continue,
         }
+        let group = match &spec.concurrency {
+            Some(group) => {
+                let repository = run::Entity::find_by_id(&target.run_id)
+                    .one(&state.db)
+                    .await?
+                    .context("run removed")?
+                    .repo_id;
+                Some((repository, group.clone()))
+            }
+            None => None,
+        };
+        if group.is_some() && active.values().any(|entry| entry.group == group) {
+            continue;
+        }
         let claimed = job::Entity::update_many()
             .col_expr(job::Column::Status, Expr::value("building"))
             .col_expr(job::Column::StartedAt, Expr::value(database::now()))
@@ -292,13 +319,22 @@ async fn dispatch(
             Active {
                 run: target.run_id.clone(),
                 cancel,
+                cancellable: spec.cancel,
+                group,
             },
         );
         let state = state.clone();
+        let stopping = stopping.clone();
+        let cancellable = spec.cancel;
         tasks.spawn(async move {
             let id = target.id.clone();
             let run = target.run_id.clone();
-            if let Err(error) = execute(&state, &target, &environment, cancelled).await {
+            let stop = Stop {
+                cancelled,
+                stopping,
+                cancellable,
+            };
+            if let Err(error) = execute(&state, &target, &environment, stop).await {
                 tracing::warn!(job = %id, %error, "job failed");
             }
             (id, run)
@@ -371,7 +407,7 @@ async fn execute(
     state: &AppState,
     target: &job::Model,
     environment: &job::Model,
-    cancelled: watch::Receiver<bool>,
+    stop: Stop,
 ) -> Result<()> {
     let id = uuid::Uuid::new_v4().to_string();
     let path = state.config.state.path.join("logs").join(&id);
@@ -392,11 +428,23 @@ async fn execute(
         .filter(job::Column::Id.eq(&target.id))
         .exec(&state.db)
         .await?;
+    let cancelled = stop.cancelled.clone();
     let result = session(state, target, environment, &capture, cancelled.clone()).await;
+    let shutdown = *cancelled.borrow() && stop.stopping.load(std::sync::atomic::Ordering::SeqCst);
     let (status, error) = match &result {
         Ok(Some(0)) => ("succeeded", None),
         Ok(Some(code)) => ("failed", Some(format!("job exited with code {code}"))),
         Ok(None) => ("failed", Some("job ended without an exit code".into())),
+        Err(_) if shutdown && stop.cancellable => (
+            "building",
+            Some("the server stopped; the job will run again".into()),
+        ),
+        Err(_) if shutdown => (
+            "interrupted",
+            Some(
+                "the server stopped while this job ran; check its effects, then restart it".into(),
+            ),
+        ),
         Err(_) if *cancelled.borrow() => ("skipped", Some("job cancelled".into())),
         Err(error) => ("failed", Some(format!("{error:#}"))),
     };
@@ -408,7 +456,9 @@ async fn execute(
     if let Err(error) = crate::logs::finish(state, &id, &capture).await {
         tracing::error!(%error, "closing job log");
     }
-    terminal(state, &target.id, status, error).await?;
+    if status != "building" {
+        terminal(state, &target.id, status, error).await?;
+    }
     result.map(|_| ())
 }
 
@@ -804,6 +854,8 @@ mod tests {
             secrets: Vec::new(),
             function: false,
             cache: None,
+            cancel: true,
+            concurrency: None,
         }
     }
 
