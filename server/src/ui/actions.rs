@@ -22,6 +22,10 @@ pub fn routes() -> Router<AppState> {
         .route("/actions/repos/{owner}/{name}/toggle", post(toggle_repo))
         .route("/actions/repos/{owner}/{name}/remove", post(remove_repo))
         .route("/actions/repos/{owner}/{name}/trigger", post(trigger_repo))
+        .route(
+            "/actions/repos/{owner}/{name}/dispatch",
+            post(dispatch_repo),
+        )
         .route("/actions/runs/{id}/{action}", post(run_action))
         .route("/actions/jobs/{id}/restart", post(restart_job))
         .route("/actions/publications/{id}/retry", post(retry_publication))
@@ -133,6 +137,32 @@ async fn trigger_repo(
         .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("trigger returned no run")))?;
     Ok(Redirect::to(&format!("/runs/{id}")).into_response())
 }
+async fn dispatch_repo(
+    State(state): State<AppState>,
+    identity: Identity,
+    headers: HeaderMap,
+    Path((owner, name)): Path<(String, String)>,
+    Form(form): Form<std::collections::BTreeMap<String, String>>,
+) -> Result<Response, Error> {
+    let csrf = form.get("csrf").cloned().unwrap_or_default();
+    write(&state, &identity, &headers, &csrf)?;
+    let mut inputs = std::collections::BTreeMap::new();
+    for (key, value) in form {
+        if key == "csrf" {
+            continue;
+        }
+        let name = key
+            .strip_prefix("input.")
+            .ok_or_else(|| ApiError::BadRequest(format!("unexpected form field {key}")))?;
+        inputs.insert(name.to_owned(), value);
+    }
+    let Json(result) = api::trigger::start(state, identity, owner, name, Some(inputs)).await?;
+    let id = result["run_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("dispatch returned no run")))?;
+    Ok(Redirect::to(&format!("/runs/{id}")).into_response())
+}
+
 async fn run_action(
     State(state): State<AppState>,
     identity: Identity,

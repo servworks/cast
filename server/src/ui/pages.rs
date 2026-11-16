@@ -111,6 +111,7 @@ struct Repository<'a> {
     rows: Vec<RunRow>,
     page: u32,
     more: bool,
+    inputs: Vec<muros::schedule::Input>,
 }
 
 pub async fn repository(
@@ -140,6 +141,12 @@ pub async fn repository(
             run,
         })
         .collect();
+    let inputs = crate::rules::settings(&state, &repo)
+        .await?
+        .resolved
+        .and_then(|resolved| muros::repo_config::RepoConfig::from_snapshot(resolved).ok())
+        .and_then(|config| config.inputs)
+        .unwrap_or_default();
     let title = format!("{owner}/{name}");
     render(&state, identity, &title, "repos", |identity| {
         Repository {
@@ -148,6 +155,7 @@ pub async fn repository(
             rows,
             page: query.page,
             more,
+            inputs,
         }
         .render()
     })

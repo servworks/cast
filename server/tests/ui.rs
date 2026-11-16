@@ -645,3 +645,68 @@ async fn hive_parity() -> Result<()> {
     assert!(result?.success(), "original Hive parity checks failed");
     Ok(())
 }
+
+#[tokio::test]
+async fn declared_inputs_offer_a_run_form_that_rejects_unknown_fields() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let repo = database::find_repo(&fixture.state.db, "team", "project")
+        .await?
+        .unwrap();
+    let mut record = muros_server::rules::settings(&fixture.state, &repo).await?;
+    let config = muros::repo_config::RepoConfig {
+        inputs: Some(vec![
+            muros::schedule::Input {
+                name: "seconds".into(),
+                default: Some("600".into()),
+                description: "fuzz <time>".into(),
+            },
+            muros::schedule::Input {
+                name: "target".into(),
+                default: None,
+                description: String::new(),
+            },
+        ]),
+        ..Default::default()
+    };
+    record.resolved = Some(config.snapshot()?);
+    muros_server::rules::save(&fixture.state, record).await?;
+    let (cookie, csrf) = fixture.session().await?;
+    let headers = [
+        ("x-user", "alice"),
+        ("x-groups", "admin"),
+        ("cookie", cookie.as_str()),
+        ("origin", "http://localhost:8090"),
+    ];
+    let text = body(
+        fixture
+            .request("GET", "/repos/team/project", &headers, &[])
+            .await?,
+    )
+    .await?;
+    assert!(text.contains("Run with inputs"), "{text}");
+    assert!(text.contains("name=\"input.seconds\" value=\"600\""));
+    assert!(text.contains("name=\"input.target\" value=\"\" required"));
+    assert!(text.contains("fuzz &#60;time&#62;"));
+    let public = body(
+        fixture
+            .request("GET", "/repos/team/project", &[], &[])
+            .await?,
+    )
+    .await?;
+    assert!(!public.contains("Run with inputs"));
+    let path = "/actions/repos/team/project/dispatch";
+    let response = fixture
+        .request("POST", path, &headers, &[("csrf", &csrf), ("other", "x")])
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = fixture
+        .request(
+            "POST",
+            path,
+            &headers,
+            &[("csrf", "wrong"), ("input.target", "x")],
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}

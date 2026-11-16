@@ -295,7 +295,8 @@ starts counting when the server first sees it, and missed minutes collapse into
 the latest one, so downtime never causes a burst of runs.
 
 `muros.input` declares a value a manual run can give.
-`muros repo run team/project --input seconds=60` (or
+`muros repo run team/project --input seconds=60`, the "Run with inputs" form on
+the repository page (or
 `POST /api/v1/repos/{owner}/{name}/dispatch` with `{"inputs":{...}}`) starts a
 run of the default branch. Undeclared names are rejected, an input without a
 default must be given, and values are capped at 4 KiB. Every run sees all

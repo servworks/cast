@@ -46,7 +46,7 @@ async fn dispatch(
     start(state, identity, owner, name, Some(input.inputs)).await
 }
 
-async fn start(
+pub(crate) async fn start(
     state: AppState,
     identity: Identity,
     owner: String,
