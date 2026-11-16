@@ -704,6 +704,7 @@ async fn pins_belong_to_the_first_repository_that_publishes_them() -> Result<()>
 #[tokio::test]
 async fn publications_only_reach_caches_the_repository_may_use() -> Result<()> {
     let (_root, state, parent, target) = fixture(vec![], true).await?;
+    assert!(allowed_caches(&state, &parent.repo_id).await?.is_none());
     crate::api::isolation::store_caches(&state, &parent.repo_id, &["other".into()])
         .await
         .map_err(|_| anyhow::anyhow!("storing caches"))?;
@@ -743,7 +744,7 @@ async fn publications_only_reach_caches_the_repository_may_use() -> Result<()> {
         .await?
     );
     assert_eq!(
-        allowed_caches(&state, &parent.repo_id).await?,
+        allowed_caches(&state, &parent.repo_id).await?.unwrap(),
         ["other", "packages"]
     );
     Ok(())

@@ -134,17 +134,17 @@ pub async fn enqueue(
         parent.branch == repo.default_branch,
         &state.config.publish.default_cache,
     )?;
-    if publishing {
-        let allowed = allowed_caches(state, &repo.id).await?;
-        if !allowed.contains(&destination.cache) {
-            return Err(muros::publish::permanent(anyhow::anyhow!(
-                "cache {} is not allowed for {}/{}; allowed: {}",
-                destination.cache,
-                repo.owner,
-                repo.name,
-                allowed.join(", ")
-            )));
-        }
+    if publishing
+        && let Some(allowed) = allowed_caches(state, &repo.id).await?
+        && !allowed.contains(&destination.cache)
+    {
+        return Err(muros::publish::permanent(anyhow::anyhow!(
+            "cache {} is not allowed for {}/{}; allowed: {}",
+            destination.cache,
+            repo.owner,
+            repo.name,
+            allowed.join(", ")
+        )));
     }
     let snapshot = Snapshot {
         repo_id: repo.id,
@@ -560,16 +560,12 @@ pub fn pin_key(endpoint: &url::Url, name: &str) -> Result<(url::Url, String)> {
     Ok((base, key))
 }
 
-pub async fn allowed_caches(state: &AppState, repo_id: &str) -> Result<Vec<String>> {
-    Ok(
-        match repo_cache::Entity::find_by_id(repo_id)
-            .one(&state.db)
-            .await?
-        {
-            Some(row) => serde_json::from_value(row.caches)?,
-            None => vec![state.config.publish.default_cache.clone()],
-        },
-    )
+pub async fn allowed_caches(state: &AppState, repo_id: &str) -> Result<Option<Vec<String>>> {
+    repo_cache::Entity::find_by_id(repo_id)
+        .one(&state.db)
+        .await?
+        .map(|row| serde_json::from_value(row.caches).map_err(Into::into))
+        .transpose()
 }
 
 async fn reserve_pin(

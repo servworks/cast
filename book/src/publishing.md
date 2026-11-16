@@ -62,11 +62,11 @@ it with `murosadm pin list`, `murosadm pin release NAME` and
 `murosadm pin transfer NAME OWNER/REPO`, or through `GET /api/v1/pins`,
 `DELETE /api/v1/pins/{key}` and `POST /api/v1/pins/{key}/transfer`.
 
-Each repository may only publish to its allowed caches, by default
-`publish.default-cache` alone. A global administrator sets the list with
-`muros repo caches OWNER/NAME CACHE…` or
-`PUT /api/v1/repos/{owner}/{name}/caches`. Evaluation logs warn about
-configured caches outside the list, and publishing to one fails permanently.
+A repository may publish to any cache the server token can write until a
+global administrator restricts it with `muros repo caches OWNER/NAME CACHE…` or
+`PUT /api/v1/repos/{owner}/{name}/caches`. Once a list exists, evaluation logs
+warn about configured caches outside it, and publishing to one fails
+permanently. `GET` on the same path reports the list and whether it is set.
 
 Cancelling stops pending work but cannot undo an accepted upload or pin. Deleting
 a repository alone does not discard already queued publication: its own output

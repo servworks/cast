@@ -675,8 +675,9 @@ async fn evaluate_inner(
     let mut group = None;
     let result = async {
     let config = recipe_plan::load(state, run, repository, worktree, stopped, &capture).await?;
-    if state.config.publish.attic_endpoint.is_some() {
-        let allowed = crate::publishing::allowed_caches(state, &repository.id).await?;
+    if state.config.publish.attic_endpoint.is_some()
+        && let Some(allowed) = crate::publishing::allowed_caches(state, &repository.id).await?
+    {
         let caches = config
             .recipes
             .iter()

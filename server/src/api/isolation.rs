@@ -120,7 +120,9 @@ async fn caches(
     )
     .await?;
     let caches = crate::publishing::allowed_caches(&state, &repo.id).await?;
-    Ok(Json(json!({"caches": caches})))
+    Ok(Json(
+        json!({"caches": caches, "restricted": caches.is_some()}),
+    ))
 }
 
 #[derive(Deserialize)]

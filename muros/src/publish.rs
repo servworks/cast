@@ -22,22 +22,22 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 
 #[derive(Debug)]
-pub struct Permanent;
+pub struct Permanent(anyhow::Error);
 
 impl std::fmt::Display for Permanent {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("permanent publication failure")
+        write!(formatter, "{:#}", self.0)
     }
 }
 
 impl std::error::Error for Permanent {}
 
 pub fn permanent(error: anyhow::Error) -> anyhow::Error {
-    error.context(Permanent)
+    anyhow::Error::new(Permanent(error))
 }
 
 pub fn is_permanent(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<Permanent>().is_some()
+    error.chain().any(|cause| cause.is::<Permanent>())
         || error.chain().any(|cause| {
             cause
                 .downcast_ref::<reqwest::Error>()
