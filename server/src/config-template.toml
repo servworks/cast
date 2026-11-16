@@ -48,6 +48,8 @@ upstream = "https://cache.nixos.org"
 default-cache = "packages"
 # attic-token-file = "/run/credentials/murosd.service/attic-token"
 # pin-token-file = "/run/credentials/murosd.service/pin-token"
+# max-attempts = 10 # transient failures retry with backoff; then the job fails
+# concurrency = 4   # publications that upload or run post-build commands at once
 
 [auth.oidc]
 issuer = "https://id.bresilla.com/oauth2/openid/build"

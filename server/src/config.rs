@@ -162,6 +162,8 @@ pub struct Publish {
     pub default_cache: String,
     pub attic_token_file: Option<PathBuf>,
     pub pin_token_file: Option<PathBuf>,
+    pub max_attempts: i32,
+    pub concurrency: usize,
 }
 impl Default for Publish {
     fn default() -> Self {
@@ -173,6 +175,8 @@ impl Default for Publish {
             default_cache: "packages".into(),
             attic_token_file: None,
             pin_token_file: None,
+            max_attempts: 10,
+            concurrency: 4,
         }
     }
 }
@@ -229,6 +233,19 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.lua.validate()?;
+        ensure!(
+            (1..=100).contains(&self.publish.max_attempts),
+            "publish.max-attempts must be between 1 and 100"
+        );
+        ensure!(
+            (1..=64).contains(&self.publish.concurrency),
+            "publish.concurrency must be between 1 and 64"
+        );
+        if self.publish.attic_endpoint.is_some() && self.publish.direct_endpoint.is_none() {
+            tracing::warn!(
+                "publish.attic-endpoint is set without publish.direct-endpoint; NARs over 95 MB will fail to publish"
+            );
+        }
         ensure!(
             self.forges.len() <= 16,
             "at most 16 forge instances are supported"

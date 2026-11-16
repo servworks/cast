@@ -16,7 +16,9 @@ use crate::{
     access::Identity,
     database::{
         self,
-        entities::{job, job_restart, job_reuse, job_runtime, repo, run, run_policy},
+        entities::{
+            job, job_restart, job_reuse, job_runtime, publish_queue, repo, run, run_policy,
+        },
     },
     scheduler,
 };
@@ -26,6 +28,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/runs/{id}/cancel", post(cancel))
         .route("/api/v1/runs/{id}/restart", post(restart))
         .route("/api/v1/jobs/{id}/restart", post(restart_job))
+        .route("/api/v1/publications/{id}/retry", post(retry_publication))
 }
 
 async fn authorize(
@@ -105,6 +108,31 @@ pub(crate) async fn restart_enabled(
     event: &crate::rules::Event,
 ) -> Result<Json<Value>, ApiError> {
     schedule_restart(state, identity, id, None, true, Some(event)).await
+}
+
+pub(crate) async fn retry_publication(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let publication = publish_queue::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let job = job::Entity::find_by_id(&publication.job_id)
+        .one(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    authorize(&state, &identity, &job.run_id).await?;
+    if !crate::publishing::retry_failed(&state, &id)
+        .await
+        .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?
+    {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(
+        json!({"id": id, "run_id": job.run_id, "status": "queued"}),
+    ))
 }
 
 pub(crate) async fn restart_job(

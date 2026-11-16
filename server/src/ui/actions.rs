@@ -24,6 +24,7 @@ pub fn routes() -> Router<AppState> {
         .route("/actions/repos/{owner}/{name}/trigger", post(trigger_repo))
         .route("/actions/runs/{id}/{action}", post(run_action))
         .route("/actions/jobs/{id}/restart", post(restart_job))
+        .route("/actions/publications/{id}/retry", post(retry_publication))
         .route("/actions/builders/save", post(save_builder))
         .route("/actions/builders/{name}/{action}", post(builder_action))
 }
@@ -166,6 +167,19 @@ async fn restart_job(
         .ok_or(ApiError::NotFound)?;
     let _ = api::control::restart_job(State(state), identity, Path(id)).await?;
     Ok(Redirect::to(&format!("/runs/{}", job.run_id)).into_response())
+}
+
+async fn retry_publication(
+    State(state): State<AppState>,
+    identity: Identity,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<Csrf>,
+) -> Result<Response, Error> {
+    write(&state, &identity, &headers, &form.csrf)?;
+    let Json(result) = api::control::retry_publication(State(state), identity, Path(id)).await?;
+    let run = result["run_id"].as_str().unwrap_or_default();
+    Ok(Redirect::to(&format!("/runs/{run}")).into_response())
 }
 
 #[derive(Deserialize)]

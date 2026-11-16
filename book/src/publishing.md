@@ -37,6 +37,21 @@ but do not occupy remote-build capacity while waiting. The queue stores immutabl
 named outputs and independent GC roots, attempts, backoff and sanitized errors.
 Restart resumes pending work. Job API responses expose the publication state.
 
+Transient failures (connection errors, timeouts, 5xx, 408 and 429 responses,
+uncertain upstream answers) retry with backoff up to `publish.max-attempts`
+(default 10, about 1.8 hours). Permanent failures stop at once: other 4xx
+responses, a NAR over 95 MB without `publish.direct-endpoint`, an output set
+without a primary `out`, a missing token, an invalid cache or pin name, and a
+post-build command that exits non-zero. Either way the publication becomes
+`failed`, the job fails with `publication failed: …`, its roots are released and
+the run finishes; the previous pin stays. An administrator can retry a failed
+publication with **Retry publication** on the run page or
+`POST /api/v1/publications/{id}/retry`, which resumes post-build commands from
+their checkpoint.
+
+Up to `publish.concurrency` publications (default 4) run at once. Two
+publications for the same job, or for the same pin name, never run together.
+
 Cancelling stops pending work but cannot undo an accepted upload or pin. Deleting
 a repository alone does not discard already queued publication: its own output
 roots remain until completion/cancellation. Cancel first when deleting should

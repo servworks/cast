@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use muros::{
@@ -328,6 +332,94 @@ async fn finish(
     scheduler::finish_run(state, &snapshot.run_id).await
 }
 
+async fn fail(state: &AppState, queued: &publish_queue::Model, message: &str) -> Result<()> {
+    let payload = publish_payload::Entity::find_by_id(&queued.id)
+        .one(&state.db)
+        .await?
+        .context("publication payload missing")?;
+    let snapshot: Snapshot = serde_json::from_value(payload.snapshot)?;
+    let tx = state.db.begin().await?;
+    publish_queue::Entity::update_many()
+        .col_expr(publish_queue::Column::Status, Expr::value("failed"))
+        .col_expr(publish_queue::Column::LastError, Expr::value(message))
+        .filter(publish_queue::Column::Id.eq(&queued.id))
+        .filter(publish_queue::Column::Status.is_in(PENDING))
+        .exec(&tx)
+        .await?;
+    job::Entity::update_many()
+        .col_expr(job::Column::Status, Expr::value("failed"))
+        .col_expr(
+            job::Column::Error,
+            Expr::value(format!("publication failed: {message}")),
+        )
+        .col_expr(job::Column::FinishedAt, Expr::value(database::now()))
+        .filter(job::Column::Id.eq(&queued.job_id))
+        .filter(job::Column::LogId.eq(&snapshot.generation))
+        .filter(job::Column::Status.eq("building"))
+        .exec(&tx)
+        .await?;
+    tx.commit().await?;
+    release(state, &queued.id).await?;
+    scheduler::finish_run(state, &snapshot.run_id).await
+}
+
+pub async fn retry_failed(state: &AppState, id: &str) -> Result<bool> {
+    let Some(queued) = publish_queue::Entity::find_by_id(id).one(&state.db).await? else {
+        return Ok(false);
+    };
+    ensure!(
+        queued.status == "failed",
+        "only failed publications can be retried"
+    );
+    let payload = publish_payload::Entity::find_by_id(id)
+        .one(&state.db)
+        .await?
+        .context("publication payload missing")?;
+    let snapshot: Snapshot = serde_json::from_value(payload.snapshot)?;
+    let _control = state.run_control.lock().await;
+    retain(state, id, &snapshot).await?;
+    let tx = state.db.begin().await?;
+    let job = job::Entity::update_many()
+        .col_expr(job::Column::Status, Expr::value("building"))
+        .col_expr(job::Column::Error, Expr::value(Option::<String>::None))
+        .col_expr(job::Column::FinishedAt, Expr::value(Option::<i64>::None))
+        .filter(job::Column::Id.eq(&queued.job_id))
+        .filter(job::Column::LogId.eq(&snapshot.generation))
+        .filter(job::Column::Status.eq("failed"))
+        .exec(&tx)
+        .await?;
+    ensure!(
+        job.rows_affected == 1,
+        "the job was rebuilt since this publication failed; restart the job instead"
+    );
+    run::Entity::update_many()
+        .col_expr(run::Column::Status, Expr::value("building"))
+        .col_expr(run::Column::FinishedAt, Expr::value(Option::<i64>::None))
+        .filter(run::Column::Id.eq(&snapshot.run_id))
+        .filter(run::Column::Status.is_in(["building", "failed"]))
+        .exec(&tx)
+        .await?;
+    publish_queue::Entity::update_many()
+        .col_expr(
+            publish_queue::Column::Status,
+            Expr::value(if snapshot.publish {
+                "queued"
+            } else {
+                "post-build"
+            }),
+        )
+        .col_expr(publish_queue::Column::Attempts, Expr::value(0))
+        .col_expr(
+            publish_queue::Column::NextAttemptAt,
+            Expr::value(database::now()),
+        )
+        .filter(publish_queue::Column::Id.eq(id))
+        .exec(&tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 fn backoff(attempt: i32) -> i64 {
     (5000_i64 << attempt.saturating_sub(1).clamp(0, 10)).min(3_600_000)
 }
@@ -345,6 +437,10 @@ async fn retry(
         return Ok(());
     }
     let message: String = format!("{error:#}").chars().take(4096).collect();
+    if muros::publish::is_permanent(error) || current.attempts >= state.config.publish.max_attempts
+    {
+        return fail(state, &current, &message).await;
+    }
     publish_queue::Entity::update_many()
         .col_expr(
             publish_queue::Column::Status,
@@ -451,7 +547,8 @@ async fn publish(
     let attic = config
         .attic_endpoint
         .clone()
-        .context("publishing endpoint is not configured")?;
+        .context("publishing endpoint is not configured")
+        .map_err(muros::publish::permanent)?;
     let publisher = Publisher::new(
         Endpoints {
             attic: attic.clone(),
@@ -459,14 +556,18 @@ async fn publish(
             upstream: config.upstream.clone(),
             pins: config.pin_endpoint.clone(),
         },
-        token(config.attic_token_file.as_ref(), "attic").await?,
+        token(config.attic_token_file.as_ref(), "attic")
+            .await
+            .map_err(muros::publish::permanent)?,
     )?;
     publisher
         .publish(&snapshot.paths(), &queued.target_cache)
         .await?;
     if let Some(name) = &queued.pin_name {
-        let primary = snapshot.primary()?;
-        let pin_token = token(config.pin_token_file.as_ref(), "pin").await?;
+        let primary = snapshot.primary().map_err(muros::publish::permanent)?;
+        let pin_token = token(config.pin_token_file.as_ref(), "pin")
+            .await
+            .map_err(muros::publish::permanent)?;
         if !cancelled(state, queued, snapshot).await?
             && reserve_pin(
                 state,
@@ -516,11 +617,12 @@ async fn command(
     let output = muros::process::output(&mut command, Duration::from_secs(3600), 1024 * 1024)
         .await
         .with_context(|| format!("post-build command {index}"))?;
-    ensure!(
-        output.status.success(),
-        "post-build command {index} exited with {}",
-        output.status
-    );
+    if !output.status.success() {
+        return Err(muros::publish::permanent(anyhow::anyhow!(
+            "post-build command {index} exited with {}",
+            output.status
+        )));
+    }
     Ok(())
 }
 
@@ -562,19 +664,36 @@ async fn execute(
     .await
 }
 
+struct Active {
+    queued: publish_queue::Model,
+    task: tokio::task::AbortHandle,
+}
+
+fn conflicts(active: &HashMap<String, Active>, queued: &publish_queue::Model) -> bool {
+    active.values().any(|running| {
+        running.queued.job_id == queued.job_id
+            || (queued.pin_name.is_some() && running.queued.pin_name == queued.pin_name)
+    })
+}
+
 pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
-    let mut tasks = JoinSet::new();
-    let mut active: Option<(publish_queue::Model, Snapshot)> = None;
+    let mut tasks = JoinSet::<(String, Result<()>)>::new();
+    let mut active = HashMap::<String, Active>::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
             _ = stopped.changed() => break,
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                if let Some((queued, _)) = active.take() {
-                    let result = result.unwrap_or_else(|error| Err(anyhow::anyhow!("publication worker stopped: {error}")));
-                    if let Err(error) = result && let Err(error) = retry(&state, &queued, &error).await {
-                        tracing::error!(%error, publication = %queued.id, "persisting publication retry");
+                let (id, result) = match result {
+                    Ok(done) => done,
+                    Err(error) if error.is_cancelled() => continue,
+                    Err(error) => {
+                        let Some(id) = active.iter().find_map(|(id, running)| (running.task.id() == error.id()).then(|| id.clone())) else { continue };
+                        (id, Err(anyhow::anyhow!("publication worker stopped: {error}")))
                     }
+                };
+                if let Some(running) = active.remove(&id) && let Err(error) = result && let Err(error) = retry(&state, &running.queued, &error).await {
+                    tracing::error!(%error, publication = %id, "persisting publication retry");
                 }
             }
             _ = tick.tick() => {
@@ -583,20 +702,27 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
                         let payload = publish_payload::Entity::find_by_id(&queued.id).one(&state.db).await?.context("publication payload missing")?;
                         let snapshot: Snapshot = serde_json::from_value(payload.snapshot.clone())?;
                         if cancelled(&state, &queued, &snapshot).await? {
-                            if active.as_ref().is_some_and(|(current, _)| current.id == queued.id) {
-                                tasks.abort_all();
-                                while tasks.join_next().await.is_some() {}
-                                active = None;
+                            if let Some(running) = active.remove(&queued.id) {
+                                running.task.abort();
                             }
                             finish(&state, &queued, &snapshot, true).await?;
-                        } else if active.is_none() && queued.next_attempt_at <= database::now() {
+                        } else if !active.contains_key(&queued.id)
+                            && active.len() < state.config.publish.concurrency
+                            && queued.next_attempt_at <= database::now()
+                            && !conflicts(&active, &queued)
+                        {
                             publish_queue::Entity::update_many()
                                 .col_expr(publish_queue::Column::Status, Expr::value(if queued.status == "post-build" { "post-build" } else { "uploading" }))
                                 .col_expr(publish_queue::Column::Attempts, Expr::value(queued.attempts.saturating_add(1)))
                                 .filter(publish_queue::Column::Id.eq(&queued.id)).exec(&state.db).await?;
-                            active = Some((queued.clone(), snapshot.clone()));
-                            let state = state.clone();
-                            tasks.spawn(async move { execute(&state, &queued, &payload, &snapshot).await });
+                            let mut running = queued.clone();
+                            running.attempts = queued.attempts.saturating_add(1);
+                            let worker = state.clone();
+                            let task = tasks.spawn(async move {
+                                let result = execute(&worker, &queued, &payload, &snapshot).await;
+                                (queued.id, result)
+                            });
+                            active.insert(running.id.clone(), Active { queued: running, task });
                         }
                     }
                     Ok::<_, anyhow::Error>(())

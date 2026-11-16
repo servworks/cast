@@ -21,6 +21,37 @@ const DIRECT_UPLOAD_BYTES: u64 = 95_000_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 
+#[derive(Debug)]
+pub struct Permanent;
+
+impl std::fmt::Display for Permanent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("permanent publication failure")
+    }
+}
+
+impl std::error::Error for Permanent {}
+
+pub fn permanent(error: anyhow::Error) -> anyhow::Error {
+    error.context(Permanent)
+}
+
+pub fn is_permanent(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Permanent>().is_some()
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                .is_some_and(|status| {
+                    status.is_client_error()
+                        && !matches!(
+                            status,
+                            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                        )
+                })
+        })
+}
+
 pub fn validate_cache_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -223,24 +254,27 @@ pub struct Publisher {
 
 impl Publisher {
     pub fn new(endpoints: Endpoints, token: String) -> Result<Self> {
-        ensure!(!token.trim().is_empty(), "attic token is empty");
+        let configured = (|| {
+            ensure!(!token.trim().is_empty(), "attic token is empty");
+            Ok(Endpoints {
+                attic: base_url(endpoints.attic)?,
+                direct: endpoints.direct.map(base_url).transpose()?,
+                upstream: base_url(endpoints.upstream)?,
+                pins: endpoints.pins.map(base_url).transpose()?,
+            })
+        })();
         Ok(Self {
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(REQUEST_TIMEOUT)
                 .build()?,
-            endpoints: Endpoints {
-                attic: base_url(endpoints.attic)?,
-                direct: endpoints.direct.map(base_url).transpose()?,
-                upstream: base_url(endpoints.upstream)?,
-                pins: endpoints.pins.map(base_url).transpose()?,
-            },
+            endpoints: configured.map_err(permanent)?,
             token,
         })
     }
 
     pub async fn missing(&self, infos: Vec<PathInfo>, cache: &str) -> Result<Vec<PathInfo>> {
-        validate_cache_name(cache)?;
+        validate_cache_name(cache).map_err(permanent)?;
         let mut checks = JoinSet::new();
         let mut pending = infos.into_iter();
         let mut own = Vec::new();
@@ -315,7 +349,8 @@ impl Publisher {
             self.endpoints
                 .direct
                 .as_ref()
-                .context("uploads over 95 MB require publish.direct-endpoint")?
+                .context("uploads over 95 MB require publish.direct-endpoint")
+                .map_err(permanent)?
         } else {
             &self.endpoints.attic
         };
@@ -390,9 +425,13 @@ impl Publisher {
     }
 
     pub async fn pin(&self, name: &str, output: &str, token: &str) -> Result<()> {
-        validate_pin_name(name)?;
-        validate_store_path(output)?;
-        ensure!(!token.trim().is_empty(), "pin token is empty");
+        (|| {
+            validate_pin_name(name)?;
+            validate_store_path(output)?;
+            ensure!(!token.trim().is_empty(), "pin token is empty");
+            Ok(())
+        })()
+        .map_err(permanent)?;
         let endpoint = self
             .endpoints
             .pins
@@ -639,6 +678,63 @@ mod tests {
                 .is_err()
         );
         task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_errors_and_configuration_are_permanent_but_overload_is_not() -> Result<()> {
+        let status = Arc::new(AtomicUsize::new(401));
+        let shared = status.clone();
+        let app = Router::new().route(
+            "/-/pins/{name}",
+            put(move || {
+                let status = shared.clone();
+                async move { StatusCode::from_u16(status.load(Ordering::SeqCst) as u16).unwrap() }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let endpoints = |attic: Url| Endpoints {
+            attic,
+            direct: None,
+            upstream: Url::parse("https://cache.nixos.org/").unwrap(),
+            pins: None,
+        };
+        let publisher = Publisher::new(endpoints(base), "push-secret".into())?;
+        let output = info('1').path;
+        for (code, expected) in [
+            (401, true),
+            (404, true),
+            (408, false),
+            (429, false),
+            (503, false),
+        ] {
+            status.store(code, Ordering::SeqCst);
+            let error = publisher
+                .pin("pkg", &output, "pin-secret")
+                .await
+                .unwrap_err();
+            assert_eq!(is_permanent(&error), expected, "{code}");
+        }
+        assert!(is_permanent(
+            &publisher.pin("bad/name", &output, "pin").await.unwrap_err()
+        ));
+        assert!(is_permanent(
+            &publisher
+                .upload_endpoint(DIRECT_UPLOAD_BYTES + 1)
+                .unwrap_err()
+        ));
+        assert!(is_permanent(
+            &Publisher::new(endpoints(Url::parse("http://127.0.0.1:1/")?), " ".into())
+                .err()
+                .unwrap()
+        ));
+        let refused = Publisher::new(endpoints(Url::parse("http://127.0.0.1:1/")?), "t".into())?;
+        assert!(!is_permanent(
+            &refused.pin("pkg", &output, "pin").await.unwrap_err()
+        ));
+        server.abort();
         Ok(())
     }
 
