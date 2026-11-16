@@ -195,7 +195,10 @@ its commit is merged; it becomes eligible once that commit is reachable from an
 allowed branch, including through a merge commit. Muros builds the tagged commit,
 not the later merge commit. On first enabling a tag policy, only the newest
 eligible tag per branch is scheduled, ordered by commit time and tag name for
-ties. Older eligible tags form the baseline. Subsequent matching tags and moved
+ties. Older eligible tags form the baseline. Changing the mode or the tag
+patterns starts a new baseline the same way; other rule edits, such as branch or
+path filters, keep it. Saving repository settings keeps the observed branch
+heads, so the next push comparison is not the whole tree. Subsequent matching tags and moved
 tags are handled once per branch/name/commit. Tags still outside the branch wait
 for a later merge. Push and tag events for the same commit have separate history;
 new pushes do not cancel tag builds.

@@ -414,7 +414,11 @@ pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
             let eligible = tags(repository, &policy, &branch).await?;
             let epoch = format!(
                 "tags:{branch}:{:x}",
-                Sha256::digest(serde_json::to_vec(&rules)?)
+                Sha256::digest(serde_json::to_vec(&(
+                    &rules.mode,
+                    &rules.tags,
+                    &rules.tags_ignore
+                ))?)
             );
             if !observed.contains_key(&epoch) {
                 for (_, tag, commit) in eligible.iter().take(eligible.len().saturating_sub(1)) {

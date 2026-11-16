@@ -103,7 +103,9 @@ pub(crate) async fn write(
     record.config = config.snapshot()?;
     record.resolved = None;
     record.source_head = None;
-    record.observed = json!({});
+    if let Some(observed) = record.observed.as_object_mut() {
+        observed.remove("scan");
+    }
     record.error = None;
     record.decision = "Saved; effective rules refresh on the next poll or Build now".into();
     rules::save(&state, record).await?;

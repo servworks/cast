@@ -301,3 +301,30 @@ async fn failed_policy_loads_never_queue_builds_and_keep_the_last_good_rules() -
     assert_eq!(record.decision, "Queued 1 matching build(s)");
     Ok(())
 }
+
+#[tokio::test]
+async fn rule_edits_that_keep_tag_patterns_keep_the_tag_baseline() -> Result<()> {
+    let (_root, source, state, repository) = fixture().await?;
+    let tag_rules = |paths_ignore: Vec<String>| TriggerRules {
+        mode: Mode::Tag,
+        paths_ignore,
+        ..Default::default()
+    };
+    configure(&state, &repository, tag_rules(Vec::new())).await?;
+    git(&source, &["tag", "v0.1"]).await?;
+    rules::poll(&state, &repository).await?;
+    assert_eq!(runs(&state).await?.len(), 1);
+    commit(&source, "second", "second release").await?;
+    git(&source, &["tag", "v0.2"]).await?;
+    commit(&source, "third", "third release").await?;
+    git(&source, &["tag", "v0.3"]).await?;
+    configure(&state, &repository, tag_rules(vec!["docs/**".into()])).await?;
+    rules::poll(&state, &repository).await?;
+    let mut tags = Vec::new();
+    for run in runs(&state).await? {
+        tags.push(rules::event(&state, &run.id).await?.unwrap().tag.unwrap());
+    }
+    tags.sort();
+    assert_eq!(tags, ["v0.1", "v0.2", "v0.3"]);
+    Ok(())
+}
