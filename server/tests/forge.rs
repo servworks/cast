@@ -667,31 +667,34 @@ async fn body_and_inflight_bounds_apply_before_reading_and_release_after_cancell
         StatusCode::BAD_REQUEST
     );
     let payload = serde_json::to_vec(&f.payload("main", &f.head))?;
-    let (started, mut started_rx) = tokio::sync::mpsc::channel(8);
+    let (started, mut started_rx) = tokio::sync::mpsc::channel(64);
     let mut tasks = tokio::task::JoinSet::new();
-    for index in 0..8 {
-        let mut request = signed(f.kind, &format!("slow-{index}"), "push", &payload, SECRET);
-        let started = started.clone();
-        *request.body_mut() = Body::from_stream(async_stream::stream! {
-            started.send(()).await.unwrap();
-            std::future::pending::<()>().await;
-            yield Ok::<_, std::io::Error>(Vec::<u8>::new());
-        });
-        let app = app.clone();
-        tasks.spawn(async move { app.oneshot(request).await });
-    }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        for _ in 0..8 {
-            started_rx.recv().await.unwrap();
+    for (from, to, delivery, expected) in [
+        (0, 8, "during-slow", StatusCode::ACCEPTED),
+        (8, 64, "overload", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        for index in from..to {
+            let mut request = signed(f.kind, &format!("slow-{index}"), "push", &payload, SECRET);
+            let started = started.clone();
+            *request.body_mut() = Body::from_stream(async_stream::stream! {
+                started.send(()).await.unwrap();
+                std::future::pending::<()>().await;
+                yield Ok::<_, std::io::Error>(Vec::<u8>::new());
+            });
+            let app = app.clone();
+            tasks.spawn(async move { app.oneshot(request).await });
         }
-    })
-    .await?;
-    assert_eq!(
-        f.send("overload", f.payload("main", &f.head))
-            .await?
-            .status(),
-        StatusCode::TOO_MANY_REQUESTS
-    );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in from..to {
+                started_rx.recv().await.unwrap();
+            }
+        })
+        .await?;
+        assert_eq!(
+            f.send(delivery, f.payload("main", &f.head)).await?.status(),
+            expected
+        );
+    }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     assert_eq!(
@@ -700,7 +703,7 @@ async fn body_and_inflight_bounds_apply_before_reading_and_release_after_cancell
             .status(),
         StatusCode::ACCEPTED
     );
-    assert_eq!(hook_delivery::Entity::find().count(&f.state.db).await?, 1);
+    assert_eq!(hook_delivery::Entity::find().count(&f.state.db).await?, 2);
     let mut slow = signed(f.kind, "timeout", "push", &payload, SECRET);
     *slow.body_mut() = Body::from_stream(async_stream::stream! {
         std::future::pending::<()>().await;

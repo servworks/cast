@@ -79,8 +79,8 @@ struct Push {
 }
 
 async fn receive(state: &AppState, request: Request, kind: Kind) -> Result<Response, ApiError> {
-    let _permit = state
-        .hook_limit
+    let body_permit = state
+        .hook_bodies
         .try_acquire()
         .map_err(|_| ApiError::TooManyRequests)?;
     let prefix = kind.as_str();
@@ -116,12 +116,17 @@ async fn receive(state: &AppState, request: Request, kind: Kind) -> Result<Respo
         ));
     }
     let body = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(3),
         to_bytes(request.into_body(), 1024 * 1024),
     )
     .await
     .map_err(|_| ApiError::BadRequest("webhook body timed out".into()))?
     .map_err(|_| ApiError::BadRequest("webhook body exceeds 1 MiB or could not be read".into()))?;
+    drop(body_permit);
+    let _permit = state
+        .hook_limit
+        .try_acquire()
+        .map_err(|_| ApiError::TooManyRequests)?;
     let mut authenticated = None;
     for (name, instance) in &state.config.forges {
         if instance.kind != kind {

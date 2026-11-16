@@ -35,6 +35,7 @@ pub struct AppState {
     pub(crate) evaluating: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub(crate) oidc_limit: Arc<tokio::sync::Semaphore>,
     pub(crate) hook_limit: Arc<tokio::sync::Semaphore>,
+    pub(crate) hook_bodies: Arc<tokio::sync::Semaphore>,
     pub(crate) source_locks: Arc<pipeline::SourceLocks>,
     pub(crate) status_dispatch: Arc<tokio::sync::Mutex<()>>,
     pub(crate) forge_client: reqwest::Client,
@@ -66,6 +67,7 @@ impl AppState {
             evaluating: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             oidc_limit: Arc::new(tokio::sync::Semaphore::new(8)),
             hook_limit: Arc::new(tokio::sync::Semaphore::new(8)),
+            hook_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
             source_locks: Arc::default(),
             status_dispatch: Arc::default(),
             forge_client: reqwest::Client::builder()
