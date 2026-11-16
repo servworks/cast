@@ -65,7 +65,7 @@ oslo make build
 ## CLI
 
 ```sh
-muros login local https://build.example.org TOKEN
+printf %s "$TOKEN" | muros login local https://build.example.org -
 muros use local
 muros repo add https://example.org/team/project.git --branch main --interval 60s
 muros repo list

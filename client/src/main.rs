@@ -35,8 +35,26 @@ async fn execute(args: Args) -> Result<u8> {
     let path = args.config.map(Ok).unwrap_or_else(config::default_path)?;
     let mut config = Config::load(&path)?;
     let command = match args.command {
-        Command::Login { name, url, token } => {
+        Command::Login {
+            name,
+            url,
+            token,
+            insecure_http,
+        } => {
             ensure!(!name.is_empty(), "server name cannot be empty");
+            config::ensure_transport(&url, insecure_http)?;
+            let token = match token.as_deref() {
+                Some("-") => Some(config::read_token(std::io::stdin().lock())?),
+                Some(_) => {
+                    eprintln!(
+                        "warning: a token passed as an argument is visible in shell history and process listings; use - or MUROS_TOKEN"
+                    );
+                    token
+                }
+                None => std::env::var("MUROS_TOKEN")
+                    .ok()
+                    .filter(|token| !token.is_empty()),
+            };
             config
                 .servers
                 .insert(name.clone(), Server::new(url, token)?);

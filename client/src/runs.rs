@@ -101,7 +101,9 @@ async fn git(args: &[&str]) -> Result<muros::process::Output> {
 }
 
 async fn checkout_repo(api: &Api) -> Result<Option<String>> {
-    let inside = git(&["rev-parse", "--is-inside-work-tree"]).await?;
+    let Ok(inside) = git(&["rev-parse", "--is-inside-work-tree"]).await else {
+        return Ok(None);
+    };
     if !inside.status.success() || inside.stdout != b"true\n" {
         return Ok(None);
     }

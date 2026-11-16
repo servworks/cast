@@ -37,12 +37,21 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        use std::io::Write;
+        use std::{io::Write, os::unix::fs::DirBuilderExt};
+        let path = match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => std::fs::canonicalize(path)
+                .context("resolving the symlinked client configuration")?,
+            _ => path.to_owned(),
+        };
+        let path = path.as_path();
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(toml::to_string(self)?.as_bytes())?;
         file.as_file().sync_all()?;
@@ -58,6 +67,29 @@ impl Config {
             .get(name)
             .with_context(|| format!("unknown server {name}"))
     }
+}
+
+pub fn ensure_transport(url: &url::Url, insecure: bool) -> Result<()> {
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    };
+    ensure!(
+        url.scheme() != "http" || loopback || insecure,
+        "refusing to send a token over plain HTTP to {}; use HTTPS or pass --insecure-http",
+        url.host_str().unwrap_or_default()
+    );
+    Ok(())
+}
+
+pub fn read_token(mut input: impl std::io::BufRead) -> Result<String> {
+    let mut token = String::new();
+    input.read_line(&mut token)?;
+    let token = token.trim_end_matches(['\r', '\n']).to_owned();
+    ensure!(!token.is_empty(), "no token on stdin");
+    Ok(token)
 }
 
 impl Server {
@@ -110,6 +142,55 @@ mod tests {
         );
         assert_eq!(loaded.selected(None)?.token.as_deref(), Some("secret"));
         assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn plain_http_is_loopback_only_unless_insecure_and_tokens_read_from_stdin() -> Result<()> {
+        for (url, allowed) in [
+            ("http://localhost:8090/", true),
+            ("http://127.0.0.1:8090/", true),
+            ("http://[::1]:8090/", true),
+            ("https://ci.example.org/", true),
+            ("http://ci.example.org/", false),
+            ("http://10.0.0.2/", false),
+        ] {
+            let url = url::Url::parse(url)?;
+            assert_eq!(ensure_transport(&url, false).is_ok(), allowed, "{url}");
+            ensure_transport(&url, true)?;
+        }
+        assert_eq!(read_token(&b"secret-token\n"[..])?, "secret-token");
+        assert!(read_token(&b"\n"[..]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn saving_through_a_symlink_keeps_the_link_and_private_directories() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("dotfiles/muros.toml");
+        std::fs::create_dir_all(target.parent().unwrap())?;
+        std::fs::write(&target, "")?;
+        let link = root.path().join("config/muros/config.toml");
+        std::fs::create_dir_all(link.parent().unwrap())?;
+        std::os::unix::fs::symlink(&target, &link)?;
+        let mut config = Config::default();
+        config.default_server = Some("x".into());
+        config.save(&link)?;
+        assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
+        assert!(std::fs::read_to_string(&target)?.contains("default_server"));
+        let fresh = root.path().join("fresh/nested/config.toml");
+        config.save(&fresh)?;
+        let mode = std::fs::metadata(fresh.parent().unwrap())?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
         Ok(())
     }
 }

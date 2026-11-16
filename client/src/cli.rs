@@ -18,7 +18,12 @@ pub enum Command {
     Login {
         name: String,
         url: url::Url,
+        #[arg(
+            help = "Token, or - to read it from stdin; MUROS_TOKEN is used when omitted. A literal token is visible in shell history and process listings"
+        )]
         token: Option<String>,
+        #[arg(long, help = "Allow plain HTTP to a host other than loopback")]
+        insecure_http: bool,
     },
     Use {
         name: String,

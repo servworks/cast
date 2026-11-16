@@ -9,7 +9,7 @@ or `--server NAME` to override the default server. Credential writes are atomic
 and mode 0600. Login without a token permits anonymous reads.
 
 ```text
-muros login NAME URL [TOKEN]
+muros login NAME URL [TOKEN|-] [--insecure-http]
 muros use NAME
 muros health
 muros repo add URL [--owner OWNER] [--name NAME] [--branch main]

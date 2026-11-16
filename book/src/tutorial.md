@@ -62,8 +62,7 @@ service runs and may not be readable from an ordinary shell. Give the admin tool
 a separately authorized runtime reference to the same key, not a different key.
 
 ```sh
-murosadm -f /secure/admin.toml make-token --sub operator --admin '*/*'
-muros login local http://localhost:8090 TOKEN_FROM_PREVIOUS_COMMAND
+murosadm -f /secure/admin.toml make-token --sub operator --admin '*/*' | muros login local http://localhost:8090 -
 muros health
 ```
 
