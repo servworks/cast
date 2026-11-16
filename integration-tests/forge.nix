@@ -2,6 +2,22 @@
 let
   keys = import (pkgs.path + "/nixos/tests/ssh-keys.nix") pkgs;
   hookSecret = "fixture-only-gitea-hook-secret";
+  baseShell = (pkgs.mkShell { packages = map (name: pkgs.${name}) [ "bash" "coreutils" "findutils" "gnugrep" "gnused" "gnutar" "gzip" "git" "curl" ]; }).inputDerivation;
+  releaseConfig = pkgs.writeText "muros-release.lua" ''
+    local muros = require("muros")
+    muros.recipe { name = "ci", attribute = "checks" }
+    if muros.context.event == "manual" then
+      muros.job {
+        name = "publish",
+        cancel = false,
+        run = function(step)
+          step.sh("mkdir -p dist; echo release-payload > dist/app")
+          step.artifact("dist", { "dist/app" })
+          step.emit("release", { tag = "v1.0.0", body = "released by muros", assets = true })
+        end,
+      }
+    end
+  '';
   buildConfig = pkgs.writeText "muros.lua" ''
     local muros = require("muros")
     assert(muros.context.branch == "main")
@@ -42,10 +58,13 @@ in pkgs.testers.runNixOSTest {
     builder = { ... }: {
       environment.systemPackages = [ pkgs.bash ];
       imports = [ (import ./worker-node.nix { inherit keys; }) ];
+      services.muros-worker.jobs.enable = true;
+      system.extraDependencies = [ baseShell ];
       nix.settings = { experimental-features = [ "nix-command" ]; substituters = pkgs.lib.mkForce [ ]; max-jobs = 2; };
       services.openssh.hostKeys = [ { type = "ed25519"; path = "/etc/ssh/test_host_key"; } ];
       systemd.tmpfiles.rules = [ "C /etc/ssh/test_host_key 0600 root root - ${keys.snakeOilEd25519PrivateKey}" ];
-      virtualisation.memorySize = 1536;
+      virtualisation.memorySize = 2048;
+      virtualisation.diskSize = 4096;
     };
     server = { ... }: {
       imports = [ module (import ../nixos/forge.nix { packages.${pkgs.stdenv.hostPlatform.system}.muros = package; }) ];
@@ -72,7 +91,7 @@ in pkgs.testers.runNixOSTest {
           listen = "127.0.0.1:8090";
           polling.spread = "24h";
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
-          build = { max-concurrent = 1; timeout = "60s"; max-silent-time = "45s"; cancel-running = true; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
+          build = { max-concurrent = 1; timeout = "60s"; max-silent-time = "45s"; cancel-running = true; ssh-key-file = "/run/credentials/murosd.service/builder-key"; default-nixpkgs = "path:${pkgs.path}"; };
           token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
         };
       };
@@ -102,6 +121,8 @@ in pkgs.testers.runNixOSTest {
         "f /run/muros-fixture-integration 0400 root root - placeholder-until-provisioning"
       ];
       nix.settings.substituters = pkgs.lib.mkForce [ ];
+      system.extraDependencies = [ pkgs.path baseShell ];
+      virtualisation.diskSize = 4096;
       environment.systemPackages = [ package pkgs.gitea pkgs.git pkgs.jq pkgs.curl ];
     };
   };
@@ -219,6 +240,24 @@ in pkgs.testers.runNixOSTest {
         statuses = wait_status(commit, "success")
         assert statuses[0]["target_url"].endswith("/runs/" + run["id"])
         assert len([item for item in api("GET", "runs") if item["commit"] == commit]) == 1
+
+    with subtest("A manual run's release emit becomes a Gitea release with the job's artifacts"):
+        server.succeed("cp ${releaseConfig} /tmp/repo/.muros.lua")
+        commit = push("${good}", "test:release job")
+        wait_run(commit, "succeeded")
+        dispatched = api("POST", "repos/alias/project/dispatch", {"inputs": {}})
+        server.wait_until_succeeds("curl -fsS " + muros + "runs/" + dispatched["run_id"] + " | jq -e '.status == \"succeeded\"'", timeout=300)
+        jobs = api("GET", "runs/" + dispatched["run_id"] + "/jobs")
+        publish = next(job for job in jobs if job["attr"] == "@job::publish")
+        assert publish["status"] == "succeeded", publish
+        server.wait_until_succeeds("curl -fsS " + base + "repos/fixture/project/releases/tags/v1.0.0 | jq -e '.assets | length == 1'", timeout=120)
+        release = request(base, "GET", "repos/fixture/project/releases/tags/v1.0.0")
+        assert release["body"] == "released by muros", release
+        assert release["assets"][0]["name"] == "publish.tar", release
+        server.succeed("curl -fsSL -o /tmp/publish.tar " + shlex.quote(release["assets"][0]["browser_download_url"]))
+        server.succeed("tar -xOf /tmp/publish.tar dist/dist/app | grep release-payload")
+        statuses = request(base, "GET", "repos/fixture/project/statuses/" + commit)
+        assert any(item["context"] == "muros/publish" and item["status"] == "success" for item in statuses), statuses
     print("MUROS_GITEA_FORGE_OK")
   '';
 }

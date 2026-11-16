@@ -7,7 +7,7 @@ let
       inputs.nixpkgs.url = "path:${pkgs.path}";
       outputs = { nixpkgs, ... }: let pkgs = nixpkgs.legacyPackages.${system}; in {
         devShells.${system}.ci = pkgs.mkShell { packages = [ pkgs.hello ]; };
-        packages.${system}.greeting = pkgs.writeText "greeting" "hi-from-recipe";
+        packages.${system}.greeting = builtins.derivation { name = "greeting"; system = "${system}"; builder = "/bin/sh"; args = [ "-c" "echo hi-from-recipe > $out" ]; };
       };
     }
   '';
@@ -44,7 +44,7 @@ let
     }
     muros.job {
       name = "scripted",
-      needs = { "greet" },
+      needs = { "greet", "greeting" },
       packages = { "hello" },
       run = function(step)
         step.group("hello", function() step.sh("hello") end)
