@@ -42,91 +42,34 @@
         let
           pkgs = import nixpkgs { inherit system; };
           build = buildFor pkgs;
+          vm = file: import file {
+            inherit pkgs;
+            package = self.packages.${system}.muros;
+            module = self.nixosModules.murosd;
+          };
+          tests = {
+            service = ./integration-tests/service.nix;
+            eval = ./integration-tests/eval.nix;
+            auth = ./integration-tests/auth.nix;
+            oidc = ./integration-tests/oidc.nix;
+            forge = ./integration-tests/forge.nix;
+            import-state = ./integration-tests/import.nix;
+            fairness = ./integration-tests/fairness.nix;
+            container = ./integration-tests/container.nix;
+            builders = ./integration-tests/builders.nix;
+            pipeline = ./integration-tests/pipeline.nix;
+            recipes = ./integration-tests/recipes.nix;
+            retry = ./integration-tests/retry.nix;
+            reuse = ./integration-tests/reuse.nix;
+            publish-queue = ./integration-tests/publish-queue.nix;
+            publish = ./integration-tests/publish.nix;
+          };
         in {
           inherit (build) tests clippy fmt;
           book = self.packages.${system}.book;
-          service = import ./integration-tests/service.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          eval = import ./integration-tests/eval.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          auth = import ./integration-tests/auth.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          oidc = import ./integration-tests/oidc.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          forge = import ./integration-tests/forge.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          import-state = import ./integration-tests/import.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          fairness = import ./integration-tests/fairness.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          container = import ./integration-tests/container.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
           worker-policy = import ./integration-tests/worker-policy.nix { inherit pkgs; };
-          builders = import ./integration-tests/builders.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          pipeline = import ./integration-tests/pipeline.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          recipes = import ./integration-tests/recipes.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          retry = import ./integration-tests/retry.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          reuse = import ./integration-tests/reuse.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          publish-queue = import ./integration-tests/publish-queue.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-          publish = import ./integration-tests/publish.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
-        } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          worker-emulation = import ./integration-tests/worker-emulation.nix {
-            inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
-          };
+        } // builtins.mapAttrs (_: vm) tests // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          worker-emulation = vm ./integration-tests/worker-emulation.nix;
           selfhost = import ./integration-tests/selfhost.nix {
             inherit pkgs;
             package = self.packages.${system}.muros;
