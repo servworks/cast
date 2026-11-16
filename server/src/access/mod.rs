@@ -9,7 +9,7 @@ use sea_orm::EntityTrait;
 
 use crate::{AppState, api::ApiError, database::entities::token};
 
-mod oidc;
+pub(crate) mod oidc;
 mod routes;
 pub(crate) mod sessions;
 pub use routes::routes;
@@ -21,6 +21,7 @@ pub struct Identity {
     pub admin: bool,
     pub csrf: String,
     pub(crate) session_id: Option<String>,
+    pub(crate) peer: Option<std::net::IpAddr>,
     claims: Option<Claims>,
 }
 
@@ -52,7 +53,8 @@ impl FromRequestParts<AppState> for Identity {
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|peer| peer.0);
-        let identity = authenticate(state, &parts.headers, peer).await?;
+        let mut identity = authenticate(state, &parts.headers, peer).await?;
+        identity.peer = peer.map(|peer| peer.ip());
         if !parts.method.is_safe()
             && parts.uri.path().starts_with("/api/")
             && identity.signed_in()
@@ -137,6 +139,7 @@ async fn authenticate(
                 .unwrap_or_default(),
             session_id: session.map(|session| session.id),
             claims: None,
+            peer: None,
         });
     }
     if state.config.auth.oidc.is_some()
@@ -149,6 +152,7 @@ async fn authenticate(
             csrf: session.csrf,
             session_id: Some(session.id),
             claims: None,
+            peer: None,
         });
     }
     Ok(Identity::default())

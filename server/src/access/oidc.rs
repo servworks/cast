@@ -38,6 +38,54 @@ type Client = CoreClient<
     EndpointMaybeSet,
     EndpointMaybeSet,
 >;
+
+const METADATA_SECONDS: u64 = 600;
+const LOGINS_PER_CLIENT: usize = 20;
+const TRACKED_CLIENTS: usize = 100_000;
+
+pub(crate) struct OidcState {
+    metadata: tokio::sync::Mutex<Option<(std::time::Instant, CoreProviderMetadata)>>,
+    clients: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, Vec<i64>>>,
+    pub(crate) callbacks: tokio::sync::Semaphore,
+}
+
+impl Default for OidcState {
+    fn default() -> Self {
+        Self {
+            metadata: tokio::sync::Mutex::new(None),
+            clients: std::sync::Mutex::new(std::collections::HashMap::new()),
+            callbacks: tokio::sync::Semaphore::new(8),
+        }
+    }
+}
+
+impl OidcState {
+    fn admit(&self, client: Option<std::net::IpAddr>, now: i64) -> bool {
+        let Some(client) = client else {
+            return true;
+        };
+        let Ok(mut clients) = self.clients.lock() else {
+            return false;
+        };
+        let horizon = now - LOGIN_SECONDS * 1000;
+        if clients.len() >= TRACKED_CLIENTS {
+            clients.retain(|_, logins| {
+                logins.retain(|started| *started > horizon);
+                !logins.is_empty()
+            });
+            if clients.len() >= TRACKED_CLIENTS {
+                return false;
+            }
+        }
+        let logins = clients.entry(client).or_default();
+        logins.retain(|started| *started > horizon);
+        if logins.len() >= LOGINS_PER_CLIENT {
+            return false;
+        }
+        logins.push(now);
+        true
+    }
+}
 type ClaimsToken = IdToken<
     ExtraClaims,
     CoreGenderClaim,
@@ -105,7 +153,7 @@ impl Transport {
     }
 }
 
-async fn client(state: &AppState) -> Result<(Client, Transport), ApiError> {
+async fn client(state: &AppState, refresh: bool) -> Result<(Client, Transport), ApiError> {
     let config = state.config.auth.oidc.as_ref().ok_or(ApiError::NotFound)?;
     let mut secret = String::new();
     tokio::fs::File::open(&config.client_secret_file)
@@ -127,10 +175,25 @@ async fn client(state: &AppState) -> Result<(Client, Transport), ApiError> {
             .build()
             .map_err(|_| ApiError::Unavailable)?,
     );
-    let issuer = IssuerUrl::new(config.issuer.clone()).map_err(|_| ApiError::Unavailable)?;
-    let metadata = CoreProviderMetadata::discover_async(issuer, &transport)
-        .await
-        .map_err(|_| ApiError::Unavailable)?;
+    let metadata = {
+        let mut cached = state.oidc.metadata.lock().await;
+        match cached.as_ref() {
+            Some((fetched, metadata))
+                if !refresh && fetched.elapsed() < Duration::from_secs(METADATA_SECONDS) =>
+            {
+                metadata.clone()
+            }
+            _ => {
+                let issuer =
+                    IssuerUrl::new(config.issuer.clone()).map_err(|_| ApiError::Unavailable)?;
+                let metadata = CoreProviderMetadata::discover_async(issuer, &transport)
+                    .await
+                    .map_err(|_| ApiError::Unavailable)?;
+                *cached = Some((std::time::Instant::now(), metadata.clone()));
+                metadata
+            }
+        }
+    };
     for endpoint in [
         metadata.authorization_endpoint().url(),
         metadata
@@ -176,7 +239,10 @@ pub(super) async fn login(
         .oidc_limit
         .try_acquire()
         .map_err(|_| ApiError::TooManyRequests)?;
-    let (client, _) = client(state).await?;
+    if !state.oidc.admit(identity.peer, database::now()) {
+        return Err(ApiError::TooManyRequests);
+    }
+    let (client, _) = client(state, false).await?;
     let browser = sessions::random()?;
     let csrf = sessions::random()?;
     let nonce = sessions::random()?;
@@ -239,7 +305,8 @@ pub(super) async fn callback(
 ) -> Result<Response, ApiError> {
     let config = state.config.auth.oidc.as_ref().ok_or(ApiError::NotFound)?;
     let _permit = state
-        .oidc_limit
+        .oidc
+        .callbacks
         .try_acquire()
         .map_err(|_| ApiError::TooManyRequests)?;
     let browser = sessions::read_cookie(&headers, cookie_name(&state))?.ok_or_else(failure)?;
@@ -273,7 +340,7 @@ pub(super) async fn callback(
             .filter(|code| !code.is_empty() && code.len() <= 8192)
             .ok_or_else(failure)?,
     );
-    let (client, transport) = client(&state).await?;
+    let (mut client, transport) = client(&state, false).await?;
     let tokens = client
         .exchange_code(code.clone())
         .map_err(|_| failure())?
@@ -287,6 +354,9 @@ pub(super) async fn callback(
         .to_string()
         .parse()
         .map_err(|_| failure())?;
+    if token.signing_key(&client.id_token_verifier()).is_err() {
+        client = self::client(&state, true).await?.0;
+    }
     let verifier = client
         .id_token_verifier()
         .set_issue_time_verifier_fn(|time| {
@@ -372,4 +442,22 @@ pub(super) async fn callback(
         sessions::cookie(&state, cookie_name(&state), String::new(), 0)?,
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outstanding_logins_are_capped_per_client_and_expire() {
+        let limiter = OidcState::default();
+        let client = "192.0.2.1".parse().ok();
+        for _ in 0..LOGINS_PER_CLIENT {
+            assert!(limiter.admit(client, 1000));
+        }
+        assert!(!limiter.admit(client, 1000));
+        assert!(limiter.admit("192.0.2.2".parse().ok(), 1000));
+        assert!(limiter.admit(None, 1000));
+        assert!(limiter.admit(client, 1000 + LOGIN_SECONDS * 1000 + 1));
+    }
 }

@@ -633,21 +633,23 @@ async fn oidc_bounds_inflight_logins_and_uses_secure_browser_state_cookies() -> 
         }));
     }
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while fixture.provider.discovery_hits.load(Ordering::SeqCst) != 8 {
+        while fixture.provider.discovery_hits.load(Ordering::SeqCst) != 1 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let response = router(fixture.state.clone())
         .oneshot(request("GET", "/auth/login", "", ""))
         .await?;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(fixture.provider.discovery_hits.load(Ordering::SeqCst), 8);
+    assert_eq!(fixture.provider.discovery_hits.load(Ordering::SeqCst), 1);
     fixture.provider.behavior.lock().unwrap().discovery = "";
     fixture.provider.release.notify_waiters();
     for task in tasks {
         assert_eq!(task.await?.status(), StatusCode::SEE_OTHER);
     }
+    assert_eq!(fixture.provider.discovery_hits.load(Ordering::SeqCst), 1);
     Arc::make_mut(&mut fixture.state.config).api_endpoint = "https://localhost:8090/".parse()?;
     let response = router(fixture.state.clone())
         .oneshot(request("GET", "/auth/login", "", ""))
