@@ -147,7 +147,42 @@ async fn recover(state: &AppState) -> Result<()> {
         )
         .await;
     }
+    sweep_temporary(state).await;
     Ok(())
+}
+
+async fn sweep_temporary(state: &AppState) {
+    use std::os::unix::fs::MetadataExt;
+    let uid = nix::unistd::getuid().as_raw();
+    let stale = state.config.build.timeout + Duration::from_secs(3600);
+    for (directory, prefix, age) in [
+        (state.config.state.path.as_path(), ".tmp", None),
+        (Path::new("/tmp"), "muros-events-", Some(stale)),
+    ] {
+        let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let Ok(metadata) = tokio::fs::symlink_metadata(entry.path()).await else {
+                continue;
+            };
+            let old = age.is_none_or(|age| {
+                metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.elapsed().ok())
+                    .is_some_and(|elapsed| elapsed > age)
+            });
+            if entry.file_name().to_string_lossy().starts_with(prefix)
+                && metadata.is_dir()
+                && metadata.uid() == uid
+                && old
+                && let Err(error) = tokio::fs::remove_dir_all(entry.path()).await
+            {
+                tracing::warn!(path = %entry.path().display(), %error, "removing stale temporary directory");
+            }
+        }
+    }
 }
 
 async fn poll_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
@@ -411,8 +446,10 @@ async fn enqueue_inner(
     }
     crate::forge::status::record(state, &transaction, &id, true).await?;
     transaction.commit().await?;
-    for id in old_builds {
-        crate::scheduler::finish_run(state, &id).await?;
+    for old in old_builds {
+        if let Err(error) = crate::scheduler::finish_run(state, &old).await {
+            tracing::error!(run = %old, %error, "finishing superseded run");
+        }
     }
     Ok(Some(id))
 }
@@ -545,7 +582,12 @@ async fn evaluate(
     let roots = state.config.state.path.join("gcroots").join(&run.id);
     let result = evaluate_inner(state, run, &repository, &worktree, &roots, cgroups, stopped).await;
     let _ = tokio::fs::remove_dir_all(&worktree).await;
-    if result.is_err() {
+    if result.is_err()
+        && run::Entity::find_by_id(&run.id)
+            .one(&state.db)
+            .await?
+            .is_none_or(|current| current.status != "building")
+    {
         let _ = tokio::fs::remove_dir_all(&roots).await;
     }
     result
@@ -727,8 +769,15 @@ async fn evaluate_inner(
             String::from_utf8_lossy(tail)
         )));
     }
-    log_result?;
-    group_result
+    for (what, result) in [
+        ("closing evaluation log", log_result),
+        ("cleaning up evaluation cgroup", group_result),
+    ] {
+        if let Err(error) = result {
+            tracing::warn!(run = %run.id, %error, "{what} after job handoff");
+        }
+    }
+    Ok(())
 }
 
 async fn store_job(
@@ -817,13 +866,24 @@ async fn store_job(
 }
 
 async fn fail_run(state: &AppState, id: &str, error: &str) -> Result<()> {
+    let error: String = error.chars().take(4096).collect();
+    let error = error.as_str();
     let transaction = state.db.begin().await?;
+    let Some(current) = run::Entity::find_by_id(id).one(&transaction).await? else {
+        return Ok(());
+    };
+    if !matches!(
+        current.status.as_str(),
+        "queued" | "evaluating" | "cancelled"
+    ) {
+        return Ok(());
+    }
     run::Entity::update_many()
         .col_expr(run::Column::Status, Expr::value("failed"))
         .col_expr(run::Column::Error, Expr::value(error))
         .col_expr(run::Column::FinishedAt, Expr::value(database::now()))
         .filter(run::Column::Id.eq(id))
-        .filter(run::Column::Status.ne("cancelled"))
+        .filter(run::Column::Status.is_in(["queued", "evaluating"]))
         .exec(&transaction)
         .await?;
     job::Entity::update_many()
@@ -1198,6 +1258,60 @@ mod tests {
             .await?;
         crate::scheduler::finish_run(&state, &id).await?;
         assert!(!directory.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_removes_stale_temporary_directories_only() -> Result<()> {
+        let (root, state, _repo) = fixture().await?;
+        let stale = root.path().join(".tmpAbC123");
+        let kept = root.path().join("logs");
+        std::fs::create_dir_all(stale.join("nested"))?;
+        std::fs::create_dir_all(&kept)?;
+        std::fs::write(root.path().join(".tmpfile"), "file")?;
+        recover(&state).await?;
+        assert!(!stale.exists());
+        assert!(kept.exists() && root.path().join(".tmpfile").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failures_after_job_handoff_leave_the_run_building() -> Result<()> {
+        let (_root, state, repo) = fixture().await?;
+        let id = enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        store_job(&state, &id, evaluated()?, None, None).await?;
+        for (status, run_after, job_after) in [
+            ("building", "building", "queued"),
+            ("cancelled", "cancelled", "skipped"),
+        ] {
+            run::Entity::update_many()
+                .col_expr(run::Column::Status, Expr::value(status))
+                .filter(run::Column::Id.eq(&id))
+                .exec(&state.db)
+                .await?;
+            job::Entity::update_many()
+                .col_expr(job::Column::Status, Expr::value("queued"))
+                .filter(job::Column::RunId.eq(&id))
+                .exec(&state.db)
+                .await?;
+            fail_run(&state, &id, &"x".repeat(10_000)).await?;
+            let current = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+            assert_eq!(current.status, run_after);
+            assert!(current.error.is_none());
+            let job = job::Entity::find().one(&state.db).await?.unwrap();
+            assert_eq!(job.status, job_after);
+        }
+        run::Entity::update_many()
+            .col_expr(run::Column::Status, Expr::value("evaluating"))
+            .filter(run::Column::Id.eq(&id))
+            .exec(&state.db)
+            .await?;
+        fail_run(&state, &id, &"x".repeat(10_000)).await?;
+        let current = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+        assert_eq!(current.status, "failed");
+        assert_eq!(current.error.unwrap().len(), 4096);
         Ok(())
     }
 

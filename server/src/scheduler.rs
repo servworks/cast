@@ -47,8 +47,7 @@ impl Rotation {
             let run = &runs[(start + offset) % runs.len()];
             if let Some(job) = jobs
                 .iter()
-                .find(|job| job.run_id == run.id)
-                .filter(|job| !active_drvs.contains(&job.drv_path))
+                .find(|job| job.run_id == run.id && !active_drvs.contains(&job.drv_path))
             {
                 self.last = Some(run.id.clone());
                 return Some(job);
@@ -384,7 +383,9 @@ async fn execute(
             .append(format!("\n[muros: {error}]\n").into_bytes())
             .await;
     }
-    crate::logs::finish(state, &id, &capture).await?;
+    if let Err(error) = crate::logs::finish(state, &id, &capture).await {
+        tracing::error!(job = %job.id, %error, "closing build log");
+    }
     match result {
         Ok(Outcome::Built(outputs, named_outputs, cached, reuse)) => {
             if reuse {
@@ -779,14 +780,15 @@ mod tests {
                 )
                 .is_none()
         );
-        assert!(
+        assert_eq!(
             rotation
                 .next(
                     &runs,
                     &[job("a", "blocked"), job("a", "later")],
                     &HashSet::from(["blocked".into()])
                 )
-                .is_none()
+                .map(|job| job.id.as_str()),
+            Some("later")
         );
     }
 }
