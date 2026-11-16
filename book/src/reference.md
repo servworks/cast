@@ -13,8 +13,16 @@ muros login NAME URL [TOKEN|-] [--insecure-http]
 muros use NAME
 muros health
 muros repo add URL [--owner OWNER] [--name NAME] [--branch main]
-  [--interval 60s] [--forge plain|github|gitea] [--credentials-ref NAME]
+  [--interval 60s] [--forge LABEL] [--credentials-ref NAME]
 muros repo list|enable OWNER/NAME|disable OWNER/NAME|remove OWNER/NAME
+muros repo run OWNER/NAME [--input NAME=VALUE]...
+muros repo caches OWNER/NAME [CACHE...]
+muros exec JOB [--event push|tag|manual|schedule] [--tag TAG]
+  [--input NAME=VALUE]... [--secret NAME=VALUE|NAME=@FILE]... [--only] [--no-sandbox]
+muros secret set NAME [--repo OWNER/NAME] [--ref PATTERN]...   (value on stdin)
+muros secret list|rm NAME [--repo OWNER/NAME]
+muros builder policy NAME [--trusted] [--label LABEL]... [--slots N]
+muros builder probe-jobs NAME
 muros run list [OWNER/NAME] [--branch BRANCH] [--all]
 muros run show|watch|restart|cancel RUN_ID
 muros run manifests RUN_ID
@@ -34,6 +42,8 @@ muros system list
 muros system set SYSTEM BUILDER
 murosadm -f CONFIG make-token --sub SUBJECT [--validity 1y] [--name NAME]
   [--read PATTERN] [--control PATTERN] [--admin PATTERN]
+murosadm -f CONFIG integration add NAME --repos PATTERN... [--scope trigger,feed]
+murosadm -f CONFIG gc [--dry-run]
 murosadm -f CONFIG db migrate
 murosadm -f CONFIG check-builders
 murosadm -f CONFIG import-state STATE_DIR [--dry-run]

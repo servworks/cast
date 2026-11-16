@@ -91,6 +91,10 @@ muros builder capabilities remote
 muros system set aarch64-linux remote
 muros system list
 muros builder remove remote
+muros builder policy remote --trusted --label kvm --slots 2
+muros exec test                 # run a job of this checkout locally
+muros repo run team/project --input seconds=60
+printf %s "$KEY" | muros secret set DEPLOY_KEY --repo team/project --ref main
 murosadm -f /etc/murosd.toml check-builders
 ```
 
