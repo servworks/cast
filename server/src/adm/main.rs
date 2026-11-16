@@ -55,6 +55,10 @@ enum Command {
         #[command(subcommand)]
         command: DbCommand,
     },
+    Gc {
+        #[arg(long, help = "Report what retention would delete without deleting it")]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -129,6 +133,12 @@ async fn execute(args: Args) -> Result<u8> {
         return Ok(0);
     }
     let mut config = Config::load(&args.config)?;
+    if let Command::Gc { dry_run } = args.command {
+        let state = muros_server::AppState::connect(config).await?;
+        let report = muros_server::retention::collect(&state, dry_run).await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(0);
+    }
     if matches!(args.command, Command::CheckBuilders) {
         let credentials = tempfile::tempdir()?;
         config.build.ssh_key_runtime_dir = credentials.path().join("ssh");
@@ -141,7 +151,10 @@ async fn execute(args: Args) -> Result<u8> {
     tokio::fs::create_dir_all(&config.state.path).await?;
     let db = database::connect(&config.database.url).await?;
     match args.command {
-        Command::CheckBuilders | Command::CheckRecipes { .. } | Command::ImportState { .. } => {
+        Command::CheckBuilders
+        | Command::CheckRecipes { .. }
+        | Command::ImportState { .. }
+        | Command::Gc { .. } => {
             unreachable!()
         }
         Command::Db {

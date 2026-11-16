@@ -26,6 +26,7 @@ pub struct Config {
     pub token: Token,
     pub forges: BTreeMap<String, crate::forge::Instance>,
     pub api: Api,
+    pub retention: Retention,
 }
 
 impl Default for Config {
@@ -45,6 +46,28 @@ impl Default for Config {
             token: Token::default(),
             forges: BTreeMap::new(),
             api: Api::default(),
+            retention: Retention::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Retention {
+    #[serde(with = "humantime_serde")]
+    pub run_age: Duration,
+    pub runs_per_repo: usize,
+    pub orphans: bool,
+    #[serde(with = "humantime_serde")]
+    pub interval: Duration,
+}
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            run_age: Duration::from_secs(90 * 86400),
+            runs_per_repo: 50,
+            orphans: true,
+            interval: Duration::from_secs(3600),
         }
     }
 }
@@ -260,6 +283,10 @@ impl Config {
         ensure!(
             (1..=64).contains(&self.publish.concurrency),
             "publish.concurrency must be between 1 and 64"
+        );
+        ensure!(
+            self.retention.interval >= Duration::from_secs(60),
+            "retention.interval must be at least one minute"
         );
         if self.publish.attic_endpoint.is_some() && self.publish.direct_endpoint.is_none() {
             tracing::warn!(

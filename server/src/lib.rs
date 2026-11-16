@@ -11,6 +11,7 @@ pub mod manifests;
 pub mod pipeline;
 pub mod publishing;
 pub mod recipes;
+pub mod retention;
 pub mod reuse;
 pub mod roots;
 pub mod rules;

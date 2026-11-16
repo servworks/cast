@@ -79,6 +79,24 @@ kills them; keep it below the unit's `TimeoutStopSec`. Eligible transport failur
 ordinary failed derivations do not. Publication and forge delivery retry from
 their durable queues independently.
 
+## Retention
+
+An hourly pass deletes history so the database and `state/logs` stay bounded.
+`[retention]` controls it:
+
+- `run-age` (default `90d`): finished runs older than this are deleted with
+  their jobs, attempts, observations, manifests and finished publications.
+  `0s` disables run deletion.
+- `runs-per-repo` (default 50): the newest runs of each repository are kept
+  whatever their age.
+- The newest run of each branch, active runs and runs whose outputs back
+  current latest-good roots are never deleted.
+- `orphans` (default `true`): logs that no run, job, attempt or reused failure
+  refers to are deleted, including the old logs left behind by a restart.
+  A log is only removed once it is sealed, so live logs are safe.
+
+`murosadm gc --dry-run` prints what a pass would delete; `murosadm gc` runs one.
+
 ## Diagnostics
 
 Inspect `journalctl -u murosd`, `/health`, the run/job API and web log pages.
