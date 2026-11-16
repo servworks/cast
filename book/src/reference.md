@@ -82,7 +82,6 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/runs/{id}/manifests` | GET immutable evaluation snapshots |
 | `/jobs/{id}/attempts` | GET execution-attempt history |
 | `/attempts/{id}/observations` | GET observations, optional `after` sequence and `limit` (1–1000) |
-| `/runs/{id}/forge-status` | GET current owned status-delivery rows |
 | `/runs/{id}/restart`, `/runs/{id}/cancel` | POST controls |
 | `/jobs/{id}/restart` | POST single-attribute restart |
 | `/publications/{id}/retry` | POST requeue a failed publication |
@@ -105,7 +104,6 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/builders/{name}/probe` | POST queue explicit execution probe (admin) |
 | `/builders/{name}/probe/{system}/cancel` | POST cancel the system's pending/running probe (admin) |
 | `/systems`, `/systems/{system}` | GET list, PUT assignment |
-| `/hooks/github`, `/hooks/gitea` | POST signed push delivery |
 
 With `ui.public-infrastructure = false`, anonymous requests to `/builders` and
 `/repos` (API and pages) omit builder addresses, SSH users, host keys and check

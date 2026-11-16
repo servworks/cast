@@ -10,12 +10,6 @@ CREATE UNIQUE INDEX "capability_builder_system_unique" ON "worker_capability" ("
 -- index feed_created_lookup
 CREATE INDEX "feed_created_lookup" ON "feed" ("created_at");
 
--- index forge_status_due
-CREATE INDEX "forge_status_due" ON "forge_status" ("status", "next_attempt_at");
-
--- index forge_status_run_lookup
-CREATE INDEX "forge_status_run_lookup" ON "forge_status" ("run_id");
-
 -- index hook_delivery_due
 CREATE INDEX "hook_delivery_due" ON "hook_delivery" ("status", "next_attempt_at");
 
@@ -90,12 +84,6 @@ CREATE TABLE "builder" ( "id" varchar NOT NULL PRIMARY KEY, "name" varchar NOT N
 
 -- table feed
 CREATE TABLE "feed" ( "seq" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "repo_id" varchar NOT NULL, "run_id" varchar, "kind" varchar NOT NULL, "data" json_text NOT NULL, "created_at" bigint NOT NULL, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE );
-
--- table forge_cooldown
-CREATE TABLE "forge_cooldown" ( "id" varchar NOT NULL PRIMARY KEY, "until" bigint NOT NULL );
-
--- table forge_status
-CREATE TABLE "forge_status" ( "id" varchar NOT NULL PRIMARY KEY, "provider" varchar NOT NULL, "binding" varchar NOT NULL, "throttle_key" varchar NOT NULL, "repo_id" varchar NOT NULL, "repo_url" varchar NOT NULL, "run_id" varchar NOT NULL, "owner" varchar NOT NULL, "name" varchar NOT NULL, "commit" varchar NOT NULL, "payload" json_text NOT NULL, "generation" bigint NOT NULL, "acknowledged" bigint NOT NULL, "status" varchar NOT NULL, "attempts" integer NOT NULL, "next_attempt_at" bigint NOT NULL, "updated_at" bigint NOT NULL, "last_error" varchar, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE, FOREIGN KEY ("run_id") REFERENCES "run" ("id") ON DELETE CASCADE );
 
 -- table hook_delivery
 CREATE TABLE "hook_delivery" ( "id" varchar NOT NULL PRIMARY KEY, "provider" varchar NOT NULL, "body_hash" varchar NOT NULL, "repo_id" varchar NOT NULL, "repo_url" varchar NOT NULL, "branch" varchar NOT NULL, "commit" varchar NOT NULL, "status" varchar NOT NULL, "attempts" integer NOT NULL, "next_attempt_at" bigint NOT NULL, "received_at" bigint NOT NULL, "last_error" varchar );

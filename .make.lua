@@ -68,17 +68,14 @@ make.recipe { name = "test-import-postgres", desc = "atomic state imports and co
 make.recipe { name = "test-import-vm", desc = "SQLite/PostgreSQL imports, SSH source preservation and actual remote builds",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.import-state", "--no-link") end }
 
-make.recipe { name = "test-forge", desc = "signed webhooks, durable delivery, real Git heads and SVG badges",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "forge", "--test", "forge_status", "--", "--nocapture") end }
+make.recipe { name = "test-forge", desc = "muros-forge: signed webhooks to triggers, feed to statuses, release emits, SVG badges",
+  run = function() sh.cargo("test", "--locked", "-p", "muros-forge", "-p", "muros-server", "--test", "end_to_end", "--test", "badge", "--", "--nocapture") end }
 
-make.recipe { name = "test-forge-postgres", desc = "forge protocol and concurrent delivery on disposable PostgreSQL",
+make.recipe { name = "test-forge-postgres", desc = "trigger admission and repository rules on disposable PostgreSQL",
   run = function() script("tests/forge-postgres.sh") end }
 
 make.recipe { name = "test-forge-browser", desc = "render SVG badge states in Chromium on light and dark backgrounds",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "forge", "browser_badges", "--", "--ignored", "--nocapture") end }
-
-make.recipe { name = "test-forge-status-browser", desc = "render pending, failed and delivered forge status information in Chromium",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "forge_status", "browser_status_delivery", "--", "--ignored", "--nocapture") end }
+  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "badge", "browser_badges", "--", "--ignored", "--nocapture") end }
 
 make.recipe { name = "test-forge-vm", desc = "real Gitea webhooks, remote builds, commit statuses and crash recovery",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.forge", "--no-link") end }

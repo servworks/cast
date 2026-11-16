@@ -5,7 +5,6 @@ use muros_server::config::Config;
 fn documented_toml_examples_match_typed_configuration() -> Result<()> {
     for page in [
         include_str!("../../book/src/authentication.md"),
-        include_str!("../../book/src/forges.md"),
         include_str!("../../book/src/publishing.md"),
     ] {
         for block in page.split("```toml\n").skip(1) {

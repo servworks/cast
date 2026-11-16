@@ -38,6 +38,7 @@ struct AddRepo {
     name: String,
     branch: String,
     interval: u64,
+    #[serde(default)]
     forge: muros::api::Forge,
 }
 

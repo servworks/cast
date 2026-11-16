@@ -1,12 +1,12 @@
 pub mod access;
 pub mod api;
 pub mod attempts;
+pub mod badge;
 pub mod builders;
 pub mod ci;
 pub mod config;
 pub mod database;
 pub mod feed;
-pub mod forge;
 pub mod import_state;
 pub mod locks;
 pub mod logs;
@@ -44,12 +44,9 @@ pub struct AppState {
     pub(crate) oidc_limit: Arc<tokio::sync::Semaphore>,
     pub(crate) oidc: Arc<access::oidc::OidcState>,
     pub(crate) hook_limit: Arc<tokio::sync::Semaphore>,
-    pub(crate) hook_bodies: Arc<tokio::sync::Semaphore>,
     pub(crate) log_streams: Arc<tokio::sync::Semaphore>,
     pub(crate) admin_log_streams: Arc<tokio::sync::Semaphore>,
     pub(crate) source_locks: Arc<pipeline::SourceLocks>,
-    pub(crate) status_dispatch: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) forge_client: reqwest::Client,
     pub(crate) feed: Arc<feed::Feed>,
 }
 
@@ -82,18 +79,10 @@ impl AppState {
             oidc_limit: Arc::new(tokio::sync::Semaphore::new(8)),
             oidc: Arc::default(),
             hook_limit: Arc::new(tokio::sync::Semaphore::new(8)),
-            hook_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
             log_streams: Arc::new(tokio::sync::Semaphore::new(streams.0)),
             admin_log_streams: Arc::new(tokio::sync::Semaphore::new(streams.1)),
             source_locks: Arc::default(),
-            status_dispatch: Arc::default(),
             feed: Arc::default(),
-            forge_client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(5))
-                .timeout(std::time::Duration::from_secs(20))
-                .user_agent(concat!("muros/", env!("CARGO_PKG_VERSION")))
-                .build()?,
         };
         Ok(state)
     }

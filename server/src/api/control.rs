@@ -87,7 +87,6 @@ pub(crate) async fn cancel(
         .filter(job::Column::Status.eq("queued"))
         .exec(&tx)
         .await?;
-    crate::forge::status::record(&state, &tx, &id, false).await?;
     crate::feed::record_run(&tx, &id).await?;
     tx.commit().await?;
     state.feed.notify();
@@ -278,7 +277,6 @@ async fn schedule_restart(
         .filter(run::Column::Id.eq(id))
         .exec(&tx)
         .await?;
-    crate::forge::status::record(state, &tx, id, true).await?;
     crate::feed::record_run(&tx, id).await?;
     tx.commit().await?;
     state.feed.notify();

@@ -88,19 +88,3 @@ admin-value = "admin"
 
 [token]
 hs256-secret-file = "/run/credentials/murosd.service/token-secret"
-
-# [forges.github]
-# kind = "github"
-# origin = "https://github.com/"
-# api-endpoint = "https://api.github.com/"
-# webhook-secret-file = "/run/credentials/murosd.service/github-hook"
-# token-file = "/run/credentials/murosd.service/github-token"
-# status-context = "muros"
-
-# [forges.gitea]
-# kind = "gitea"
-# origin = "https://git.example.org/"
-# api-endpoint = "https://git.example.org/api/v1/"
-# webhook-secret-file = "/run/credentials/murosd.service/gitea-hook"
-# token-file = "/run/credentials/murosd.service/gitea-token"
-# status-context = "muros"

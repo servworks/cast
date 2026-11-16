@@ -1,99 +1,132 @@
 # Forges
 
-Polling is always available. Webhooks add a signed change source; commit statuses
-report an aggregate run result. Neither requires the other.
+Muros itself knows nothing about Gitea or GitHub. `muros-forge` is a separate
+program, shipped in the same package, that connects them through the generic
+[integration API](integrations.md):
 
-Register with `muros repo add URL --forge github` or `--forge gitea`, then configure
-an instance matching the actual remote. Local owner/name aliases are allowed.
+- it receives signed push webhooks and turns them into
+  [triggers](integrations.md#triggers);
+- it follows the [event feed](reference.md#event-feed) and writes commit
+  statuses: an aggregate `muros` status per run and `muros/JOB` per CI job;
+- it acts on `release` [emits](integrations.md#emits): it creates a release
+  and can upload the job's artifact archive to it.
 
-With the instance credentials, repository registration and push hook configured,
-commit a root [`.muros.lua`](recipes.md) to select Nix recipes. Muros runs the
-recipes and reports an aggregate commit status with a link to its run page.
-This is an external CI integration, not a Gitea Actions runner: Gitea does not
-read the Lua file, and logs remain in Muros rather than the Actions tab. No
-Actions YAML is needed for this integration. Pull-request events, tags, generic
-command jobs and repository-defined deployment workflows are not supported.
+Polling keeps working without it. Your own service can replace it, using the
+same API.
+
+## Setup
+
+Issue an integration token for the repositories it serves:
+
+```sh
+murosadm integration add forge --repos 'team/*' --scope trigger,feed
+```
+
+Then configure and start it:
 
 ```toml
-[forges.github]
-kind = "github"
-origin = "https://github.com/"
-api-endpoint = "https://api.github.com/"
-webhook-secret-file = "/run/credentials/murosd.service/github-hook"
-token-file = "/run/credentials/murosd.service/github-token"
-status-context = "muros"
+listen = "127.0.0.1:8091"
+murosd = "http://127.0.0.1:8090/"
+public-url = "https://ci.example.org/"
+token-file = "/run/credentials/muros-forge.service/integration"
+state-directory = "/var/lib/muros-forge"
 
 [forges.gitea]
 kind = "gitea"
 origin = "https://git.example.org/"
 api-endpoint = "https://git.example.org/api/v1/"
-webhook-secret-file = "/run/credentials/murosd.service/gitea-hook"
-token-file = "/run/credentials/murosd.service/gitea-token"
+webhook-secret-file = "/run/credentials/muros-forge.service/gitea-hook"
+token-file = "/run/credentials/muros-forge.service/gitea-token"
 status-context = "muros"
+job-statuses = true
+
+[forges.github]
+kind = "github"
+origin = "https://github.com/"
+api-endpoint = "https://api.github.com/"
+webhook-secret-file = "/run/credentials/muros-forge.service/github-hook"
+token-file = "/run/credentials/muros-forge.service/github-token"
 ```
 
-Use absolute runtime credential paths outside `/nix/store`. Values must be at
-least 16 bytes; files are limited to 4096 bytes with trailing CR/LF removed.
-Status tokens must be printable ASCII without spaces. Each attempt rereads its
-file; systemd credential-source changes still need a service restart.
+On NixOS:
 
-## Push delivery
+```nix
+services.muros-forge = {
+  enable = true;
+  credentials = {
+    integration = "/run/keys/muros-integration";
+    gitea-hook = "/run/keys/gitea-hook";
+    gitea-token = "/run/keys/gitea-token";
+  };
+  settings = { /* the TOML above */ };
+};
+```
 
-Configure JSON push hooks at the public `/api/v1/hooks/github` or
-`/api/v1/hooks/gitea`. Any authentication proxy must pass those paths through.
-Muros verifies HMAC-SHA256 on raw bytes before decoding JSON, using each forge's
-header conventions. Use a different random secret for each configured instance.
+- `murosd` is where muros-forge reaches the API; `public-url` (default:
+  `murosd`) is the base of the links in commit statuses.
+- `state-directory` keeps the feed cursor and which run owns each commit's
+  status, so a restart resumes where it stopped.
+- Credentials are runtime files outside `/nix/store`, 16 to 4096 bytes, with
+  trailing CR/LF removed. They are reread on every use.
+- A Muros repository belongs to a forge instance when its registered URL is
+  under that instance's `origin`. The registration's `--forge` value is only a
+  label.
 
-Only a unique enabled registration is eligible. Payload URLs do not select
-credentials, clone sources or API endpoints. Tags/deletions are ignored. Default
-branches and repository branch globs are accepted. The worker reads the actual
-registered remote's current head; polling and webhook observations serialize
-per repository. Polling covers missed or obsolete deliveries.
+## Push webhooks
 
-HTTP 202 follows durable admission, not completion. Authenticated duplicate
-deliveries do not duplicate runs. Reusing a retained delivery ID with a different
-body is rejected. Pending work survives restart; fetch errors retry with backoff.
-Limits: 1 MiB/body, ten seconds/body read, eight receivers, 10,000 pending
-deliveries and 100,000 retained receipts. Completed receipt digests expire seven
-days after receipt; pending work is not discarded. Capacity exhaustion is 429.
+Point JSON push webhooks at `/hooks/gitea` or `/hooks/github` on muros-forge's
+`listen` address, through your reverse proxy. Use a different random secret for
+each instance. HMAC-SHA256 is checked on the raw body before it is parsed.
 
-## Status delivery
+The payload never selects a URL to fetch or credentials to use. The repository
+named in the payload must map to exactly one Muros registration under the
+instance's origin. Branch pushes become `push` triggers and tag pushes `tag`
+triggers; deletions and other events are ignored. Muros then checks the ref
+against the repository itself, so a forged or stale delivery can't start a build
+of anything that isn't really there.
 
-Omit `token-file` for hook-only use; omit `webhook-secret-file` for statuses with
-polling. Only one status-enabled instance may match a source. Use a GitHub token
-with Commit statuses write permission, or a Gitea repository-write token.
+Limits: 1 MiB per body read within three seconds, 64 bodies in flight and eight
+deliveries processed at a time; beyond that the answer is 429. Murosd's own
+trigger admission bounds still apply.
 
-Queued/evaluating/building phases share `pending`; success reports `success`;
-failure and cancellation report `failure`, with different descriptions. Fast
-runs may supersede pending before it is transmitted. Reports link to run pages.
-These are aggregate commit statuses, not per-attribute checks or Check Runs.
+## Commit statuses
 
-Lifecycle mutations and desired reports commit in one transaction. One outbox
-row per configured source/commit/context belongs to the most recently enqueued
-or manually restarted run. Older completion cannot reclaim ownership. Generation
-checks prevent stale acknowledgements/retry errors from changing newer local
-state. Startup preserves ownership and backfills absent reports.
+| Feed event | Status |
+|---|---|
+| `run.created` | `muros` pending, "Build is queued" |
+| `run.planned` | `muros` pending, "Build is running"; each CI job `muros/JOB` pending, "Waiting" |
+| `job.started` | `muros/JOB` pending, "Running on WORKER" |
+| `job.finished` | `muros/JOB` success (succeeded or not needed), failure, or error when skipped |
+| `run.finished` | `muros` success, or failure ("Build failed" or "Build cancelled") |
 
-The single dispatcher uses only the configured endpoint, verified TLS and no
-redirects. Credential reads have a five-second timeout; requests have a
-twenty-second timeout and successful bodies a 64 KiB cap. Errors omit remote
-bodies and tokens. Retry-After and exhausted GitHub rate limits impose durable
-provider-wide cooldowns, capped at one day.
+Set `job-statuses = false` to report only the aggregate status. Use a GitHub
+token with commit status write permission (plus contents write for releases),
+or a Gitea repository-write token.
 
-Delivery is at least once. Lost acknowledgements may duplicate external statuses;
-an old timed-out request accepted late by the forge cannot be fenced by local
-generations. Disabling polling does not suppress existing reports. Deleting a
-repository discards its status queue: cancel and wait for acknowledgement first
-if a terminal report must reach the forge.
+The newest run created for a commit owns its statuses; events from an older
+run of the same commit are ignored. Deliveries are sequential and at least
+once. Server errors, 429 and rate-limit headers (`Retry-After`,
+`x-ratelimit-reset`) are retried with backoff of up to ten minutes for as long
+as it takes, so an outage delays statuses but never drops the final one. Other
+4xx answers are logged and skipped. Requests never follow redirects, and
+errors never include response bodies or tokens.
 
-Run pages and `GET /api/v1/runs/{id}/forge-status` distinguish build result from
-delivery state. An empty list can mean unconfigured reporting or another run
-owns that commit/context. Changing endpoint/context/source invalidates old work.
+## Releases
+
+A job that calls
+
+```lua
+step.emit("release", { tag = "v1.2.0", body = "notes", assets = true })
+```
+
+and succeeds makes muros-forge create release `v1.2.0` at the run's commit.
+`name`, `draft` and `prerelease` are optional. With `assets = true`, the job's
+artifact archive is uploaded as `JOB.tar`. Emits from untrusted runs are
+refused, and other emit kinds are ignored.
 
 ## Badges
 
-`GET /badge/{owner}/{name}.svg` shows the latest default-branch state.
-`?branch=release%2Fstable` selects another branch. Use local registration names.
-Labels are fixed, the SVG contains no executable content, and caching is disabled.
-Disabled repositories and branches with no runs have explicit states.
-
+Badges belong to Muros, not to an integration:
+`GET /badge/{owner}/{name}.svg` shows the latest default-branch state, and
+`?branch=release%2Fstable` selects another branch. Labels are fixed, the SVG
+contains no executable content, and caching is disabled.

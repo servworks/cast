@@ -120,6 +120,6 @@ Without `muros.trigger`, the default branch is always eligible and
 included, and setting `muros.branches` as well is an error. Cache rules and `no_pin` match the final attribute name, not its full
 `checks.<system>.name` path. Rules use the first matching entry in array order;
 `pin_name` expands `{name}` and `{system}`. No repository setting can install server
-credentials or change configured forge API endpoints. Post-build commands are
+credentials or reach a forge API. Post-build commands are
 administrator settings, not untrusted repository scripts selected by Muros.
 

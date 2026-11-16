@@ -12,5 +12,5 @@ trap 'cat "$state/postgres.log" 2>/dev/null || true' ERR
 "$postgres/initdb" -D "$state/data" --username=muros_fixture --auth=trust --no-locale --encoding=UTF8 > "$state/init.log"
 "$postgres/pg_ctl" -D "$state/data" -l "$state/postgres.log" -o "-h '' -k $state -F" -w start
 export MUROS_TEST_FORGE_POSTGRES="postgresql:///postgres?host=$state&user=muros_fixture"
-cargo test --locked -p muros-server --test forge --test forge_status --test rules
+cargo test --locked -p muros-server --test rules --test api
 echo MUROS_FORGE_POSTGRES_OK

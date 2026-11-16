@@ -77,7 +77,6 @@ impl Pipeline {
         crate::scheduler::recover(&state).await?;
         crate::workers::recover(&state).await?;
         crate::roots::recover(&state).await?;
-        crate::forge::status::recover(&state).await?;
         let cgroups = match CgroupRoot::prepare() {
             Ok(root) => Some(root),
             Err(error) => {
@@ -95,10 +94,6 @@ impl Pipeline {
         tasks.spawn(crate::ci::run_loop(state.clone(), stopped.clone()));
         tasks.spawn(crate::schedules::run_loop(state.clone(), stopped.clone()));
         tasks.spawn(crate::triggers::run_loop(state.clone(), stopped.clone()));
-        tasks.spawn(crate::forge::status::run_loop(
-            state.clone(),
-            stopped.clone(),
-        ));
         tasks.spawn(eval_loop(state, Arc::new(cgroups), stopped));
         Ok(Self { stop, tasks })
     }
@@ -440,10 +435,8 @@ async fn enqueue_inner(
         old.update(&transaction).await?;
     }
     for old in cancelled {
-        crate::forge::status::record(state, &transaction, &old, false).await?;
         crate::feed::record_run(&transaction, &old).await?;
     }
-    crate::forge::status::record(state, &transaction, &id, true).await?;
     crate::feed::record_run(&transaction, &id).await?;
     transaction.commit().await?;
     state.feed.notify();
@@ -1033,7 +1026,6 @@ async fn fail_run(state: &AppState, id: &str, error: &str) -> Result<()> {
         .filter(job::Column::Status.eq("queued"))
         .exec(&transaction)
         .await?;
-    crate::forge::status::record(state, &transaction, id, false).await?;
     crate::feed::record_run(&transaction, id).await?;
     transaction.commit().await?;
     state.feed.notify();
@@ -1512,27 +1504,7 @@ mod tests {
 
     #[tokio::test]
     async fn persists_warnings_and_recovery_requeues_evaluations() -> Result<()> {
-        let (root, mut state, repo) = fixture().await?;
-        let repo = repo::ActiveModel {
-            id: Set(repo.id),
-            forge: Set("github".into()),
-            ..Default::default()
-        }
-        .update(&state.db)
-        .await?;
-        let token = root.path().join("forge-token");
-        std::fs::write(&token, "fixture-status-token")?;
-        Arc::make_mut(&mut state.config).forges.insert(
-            "forge".into(),
-            crate::forge::Instance {
-                kind: crate::forge::Kind::Github,
-                origin: "https://example.org/".parse()?,
-                api_endpoint: "https://api.example.org/".parse()?,
-                webhook_secret_file: None,
-                token_file: Some(token),
-                status_context: "muros".into(),
-            },
-        );
+        let (root, state, repo) = fixture().await?;
         let id = enqueue(&state, &repo.id, "main", &"a".repeat(40))
             .await?
             .unwrap();
@@ -1564,10 +1536,12 @@ mod tests {
         assert_eq!(requeued.status, "queued");
         assert!(requeued.error.is_none() && requeued.finished_at.is_none());
         assert!(job::Entity::find().all(&state.db).await?.is_empty());
-        let reports = crate::forge::status::for_run(&state, &id).await?;
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].payload["state"], "pending");
-        assert_eq!(reports[0].generation, 1);
+        let events = crate::database::entities::feed::Entity::find()
+            .all(&state.db)
+            .await?;
+        assert!(events.iter().any(
+            |event| event.kind == "run.created" && event.run_id.as_deref() == Some(id.as_str())
+        ));
         assert!(!checkout.exists() && !roots.exists());
         assert!(
             enqueue(&state, &repo.id, "main", &"a".repeat(40))

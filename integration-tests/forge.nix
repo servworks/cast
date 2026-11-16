@@ -48,7 +48,7 @@ in pkgs.testers.runNixOSTest {
       virtualisation.memorySize = 1536;
     };
     server = { ... }: {
-      imports = [ module ];
+      imports = [ module (import ../nixos/forge.nix { packages.${pkgs.stdenv.hostPlatform.system}.muros = package; }) ];
       virtualisation.memorySize = 3072;
       virtualisation.cores = 4;
       services.gitea = {
@@ -67,8 +67,6 @@ in pkgs.testers.runNixOSTest {
         credentials = {
           token-secret = "/run/muros-fixture-token";
           builder-key = "/run/muros-fixture-ssh";
-          gitea-hook = "/run/muros-fixture-hook";
-          gitea-token = "/run/muros-fixture-forge-token";
         };
         settings = {
           listen = "127.0.0.1:8090";
@@ -76,11 +74,23 @@ in pkgs.testers.runNixOSTest {
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
           build = { max-concurrent = 1; timeout = "60s"; max-silent-time = "45s"; cancel-running = true; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
           token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+        };
+      };
+      services.muros-forge = {
+        enable = true; inherit package;
+        credentials = {
+          integration = "/run/muros-fixture-integration";
+          gitea-hook = "/run/muros-fixture-hook";
+          gitea-token = "/run/muros-fixture-forge-token";
+        };
+        settings = {
+          listen = "127.0.0.1:8091";
+          murosd = "http://127.0.0.1:8090/";
+          token-file = "/run/credentials/muros-forge.service/integration";
           forges.local = {
             kind = "gitea"; origin = "http://127.0.0.1:3000/"; api-endpoint = "http://127.0.0.1:3000/api/v1/";
-            webhook-secret-file = "/run/credentials/murosd.service/gitea-hook";
-            token-file = "/run/credentials/murosd.service/gitea-token";
-            status-context = "muros";
+            webhook-secret-file = "/run/credentials/muros-forge.service/gitea-hook";
+            token-file = "/run/credentials/muros-forge.service/gitea-token";
           };
         };
       };
@@ -89,6 +99,7 @@ in pkgs.testers.runNixOSTest {
         "C /run/muros-fixture-ssh 0400 root root - ${keys.snakeOilPrivateKey}"
         "f /run/muros-fixture-hook 0400 root root - ${hookSecret}"
         "f /run/muros-fixture-forge-token 0400 root root - placeholder-until-provisioning"
+        "f /run/muros-fixture-integration 0400 root root - placeholder-until-provisioning"
       ];
       nix.settings.substituters = pkgs.lib.mkForce [ ];
       environment.systemPackages = [ package pkgs.gitea pkgs.git pkgs.jq pkgs.curl ];
@@ -117,13 +128,17 @@ in pkgs.testers.runNixOSTest {
     base = "http://127.0.0.1:3000/api/v1/"
     provision = request("http://fixture:FixturePassword123@127.0.0.1:3000/api/v1/", "POST", "users/fixture/tokens", {"name":"setup", "scopes":["all"]})["sha1"]
     reporter = request("http://fixture:FixturePassword123@127.0.0.1:3000/api/v1/", "POST", "users/fixture/tokens", {"name":"muros-status", "scopes":["write:repository"]})["sha1"]
-    server.succeed("printf %s " + shlex.quote(reporter) + " > /run/muros-fixture-forge-token; chmod 0400 /run/muros-fixture-forge-token; systemctl restart murosd")
+    server.succeed("printf %s " + shlex.quote(reporter) + " > /run/muros-fixture-forge-token; chmod 0400 /run/muros-fixture-forge-token")
     repo = request(base, "POST", "user/repos", {"name":"project", "private":False, "auto_init":False, "default_branch":"main"}, "token " + provision)
-    hook = request(base, "POST", "repos/fixture/project/hooks", {"type":"gitea", "active":True, "events":["push"], "config":{"url":"http://127.0.0.1:8090/api/v1/hooks/gitea", "content_type":"json", "secret":"${hookSecret}"}}, "token " + provision)
+    hook = request(base, "POST", "repos/fixture/project/hooks", {"type":"gitea", "active":True, "events":["push"], "config":{"url":"http://127.0.0.1:8091/hooks/gitea", "content_type":"json", "secret":"${hookSecret}"}}, "token " + provision)
     assert hook["active"]
     server.succeed("install -o murosd -g murosd -m 600 /run/muros-fixture-token /var/lib/murosd/test-key")
     server.succeed("""printf '[database]\\nurl = "postgresql:///murosd?host=/run/postgresql&user=murosd"\\n[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n' > /var/lib/murosd/adm.toml""")
     admin = server.succeed("sudo -u murosd murosadm -f /var/lib/murosd/adm.toml make-token --sub fixture --admin '*/*'").strip()
+    integration = server.succeed("sudo -u murosd murosadm -f /var/lib/murosd/adm.toml integration add forge --repos 'alias/*'").strip()
+    server.succeed("printf %s " + shlex.quote(integration) + " > /run/muros-fixture-integration; chmod 0400 /run/muros-fixture-integration; systemctl restart muros-forge")
+    server.wait_until_succeeds("curl -fsS http://127.0.0.1:8091/health", timeout=30)
+    server.fail("curl -fsS http://127.0.0.1:8090/api/v1/hooks/gitea -X POST")
     muros = "http://127.0.0.1:8090/api/v1/"
     def api(method, path, body=None):
         return request(muros, method, path, body, "Bearer " + admin)
@@ -150,11 +165,6 @@ in pkgs.testers.runNixOSTest {
         server.wait_until_succeeds("curl -fsS " + endpoint + " | jq -e " + shlex.quote(selector), timeout=120)
         return request(base, "GET", path)
 
-    def wait_delivery(run):
-        endpoint = muros + "runs/" + run["id"] + "/forge-status"
-        server.wait_until_succeeds("curl -fsS " + endpoint + " | jq -e '.[0].status == \"delivered\" and .[0].generation == .[0].acknowledged'", timeout=120)
-        return api("GET", "runs/" + run["id"] + "/forge-status")[0]
-
     with subtest("Real signed push, remote build, pending and success status"):
         commit = push("${good}", "test:successful forge build")
         wait_status(commit, "pending")
@@ -166,20 +176,18 @@ in pkgs.testers.runNixOSTest {
         assert len(jobs) == 1 and jobs[0]["status"] == "succeeded" and jobs[0]["builder"] == "remote", jobs
         assert jobs[0]["recipe"] == "ci" and jobs[0]["attr"] == "ci::" + jobs[0]["source_attr"], jobs
         server.succeed("nix config show --json | jq -e '.\"max-jobs\".value == 0'")
-        server.succeed("sudo -u postgres psql murosd -tAc \"SELECT count(*) FROM hook_delivery WHERE status = 'processed'\" | grep -E '^[1-9][0-9]*$'")
-        report = wait_delivery(run)
-        assert report["status"] == "delivered" and report["generation"] == report["acknowledged"], report
+        server.succeed("sudo -u postgres psql murosd -tAc \"SELECT count(*) FROM hook_delivery WHERE status = 'processed' AND provider = 'trigger:integration:forge'\" | grep -E '^[1-9][0-9]*$'")
+        feed = api("GET", "feed")["events"]
+        assert any(event["kind"] == "run.finished" and event["run"] == run["id"] for event in feed), feed
 
     with subtest("Real build failure and administrative retry"):
         commit = push("${bad}", "test:failed forge build")
         run = wait_run(commit, "failed")
         wait_status(commit, "failure")
-        previous = api("GET", "runs/" + run["id"] + "/forge-status")[0]["generation"]
         api("POST", "runs/" + run["id"] + "/restart")
+        wait_status(commit, "pending")
         wait_run(commit, "failed")
         wait_status(commit, "failure")
-        report = wait_delivery(run)
-        assert report["generation"] >= previous + 2, report
 
     with subtest("Evaluation failure closes a pending status without any build"):
         commit = push("${evalFailure}", "test:failed forge evaluation")
@@ -187,7 +195,6 @@ in pkgs.testers.runNixOSTest {
         wait_status(commit, "failure")
         assert api("GET", "runs/" + run["id"] + "/jobs") == []
         assert "deliberate forge evaluation failure" in run["error"], run
-        wait_delivery(run)
 
     with subtest("Cancellation closes the forge status"):
         commit = push("${slow}", "test:cancelled forge build")
@@ -197,24 +204,21 @@ in pkgs.testers.runNixOSTest {
         statuses = wait_status(commit, "failure")
         assert statuses[0]["description"] == "Build cancelled", statuses
         wait_run(commit, "cancelled")
-        wait_delivery(run)
         server.wait_until_succeeds("curl -fsS " + muros + "runs/" + run["id"] + "/jobs | jq -e 'all(.[]; .status != \"building\")'", timeout=60)
 
-    with subtest("Forge outage and daemon SIGKILL retain the latest desired result"):
+    with subtest("Forge outage and SIGKILL of both daemons keep the final result"):
         commit = push("${recovery}", "test:durable forge recovery")
         run = wait_run(commit, "building")
         server.succeed("systemctl stop gitea")
         wait_run(commit, "succeeded")
-        endpoint = muros + "runs/" + run["id"] + "/forge-status"
-        server.wait_until_succeeds("curl -fsS " + endpoint + " | jq -e '.[0].status == \"pending\" and .[0].payload.state == \"success\"'")
+        server.succeed("systemctl kill --kill-whom=main --signal=SIGKILL muros-forge")
         server.succeed("systemctl kill --kill-whom=main --signal=SIGKILL murosd")
         server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/health", timeout=30)
-        server.succeed("curl -fsS " + endpoint + " | jq -e '.[0].payload.state == \"success\"'")
+        server.wait_until_succeeds("curl -fsS http://127.0.0.1:8091/health", timeout=30)
         server.succeed("systemctl start gitea")
         statuses = wait_status(commit, "success")
         assert statuses[0]["target_url"].endswith("/runs/" + run["id"])
         assert len([item for item in api("GET", "runs") if item["commit"] == commit]) == 1
-        wait_delivery(run)
     print("MUROS_GITEA_FORGE_OK")
   '';
 }

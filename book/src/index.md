@@ -20,9 +20,10 @@ should read [migration](migration.md) before changing their running service.
 
 ## Scope
 
-The implementation includes polling, signed GitHub/Gitea pushes, exact-commit
+The implementation includes polling, generic triggers, exact-commit
 evaluation, resource limits, remote builds, failure reuse, durable publication,
-web/CLI controls, OIDC/proxy sign-in and aggregate commit statuses. It does not
+web/CLI controls, OIDC/proxy sign-in, CI jobs and an event feed for integrations
+such as `muros-forge`. It does not
 implement GitHub Check Runs, effects or a distributed multi-daemon scheduler.
 
 The [status page](status.md) lists what is implemented and what is not yet.

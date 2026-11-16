@@ -35,7 +35,7 @@ DOM assertions as complete visual acceptance.
 | `test-oidc-postgres`, `test-oidc` | Signed protocol and real Kanidm/TLS/browser flows |
 | `test-ui`, `test-ui-postgres` | Browser pages, controls and narrow layouts |
 | `test-forge`, `test-forge-postgres` | Hook/status protocol, faults and concurrency |
-| `test-forge-browser`, `test-forge-status-browser` | Badges and delivery UI captures |
+| `test-forge-browser` | Badge captures in Chromium |
 | `test-forge-vm` | Actual Gitea pushes, remote builds, statuses and crash recovery |
 | `test-import`, `test-import-postgres` | Snapshot validation, conflicts, executable imports |
 | `test-import-vm` | Imported SQLite/PostgreSQL state, exact SCP fetch and remote build |

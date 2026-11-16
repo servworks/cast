@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
@@ -24,7 +23,7 @@ pub struct Config {
     pub publish: Publish,
     pub auth: Auth,
     pub token: Token,
-    pub forges: BTreeMap<String, crate::forge::Instance>,
+    pub forges: Option<toml::Value>,
     pub api: Api,
     pub retention: Retention,
     pub ui: Ui,
@@ -46,7 +45,7 @@ impl Default for Config {
             publish: Publish::default(),
             auth: Auth::default(),
             token: Token::default(),
-            forges: BTreeMap::new(),
+            forges: None,
             api: Api::default(),
             retention: Retention::default(),
             ui: Ui::default(),
@@ -330,13 +329,9 @@ impl Config {
             );
         }
         ensure!(
-            self.forges.len() <= 16,
-            "at most 16 forge instances are supported"
+            self.forges.is_none(),
+            "[forges.*] moved to muros-forge; configure webhooks and statuses there"
         );
-        for (name, forge) in &self.forges {
-            muros::builder::validate_word(name)?;
-            forge.validate()?;
-        }
         ensure!(self.state.path.is_absolute(), "state.path must be absolute");
         ensure!(
             self.build

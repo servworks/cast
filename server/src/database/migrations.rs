@@ -42,6 +42,7 @@ impl MigratorTrait for Migrator {
             Box::new(RunLocks),
             Box::new(JobPolicy),
             Box::new(CiFeed),
+            Box::new(ForgeExtraction),
         ]
     }
 }
@@ -105,6 +106,22 @@ impl MigrationTrait for BuildAttempts {
         manager
             .drop_table(Table::drop().table(Alias::new("build_attempt")).to_owned())
             .await
+    }
+}
+
+struct ForgeExtraction;
+impl MigrationName for ForgeExtraction {
+    fn name(&self) -> &str {
+        "m0021_forge_extraction"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for ForgeExtraction {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        ForgeStatuses.down(manager).await
+    }
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        ForgeStatuses.up(manager).await
     }
 }
 

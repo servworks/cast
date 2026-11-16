@@ -162,15 +162,6 @@ struct JobRow {
     source: Option<job_reuse::Model>,
 }
 
-struct ForgeRow {
-    provider: String,
-    context: String,
-    desired: String,
-    status: String,
-    attempts: i32,
-    error: Option<String>,
-}
-
 #[derive(Template)]
 #[template(path = "run.html")]
 struct Run<'a> {
@@ -178,7 +169,6 @@ struct Run<'a> {
     repo: repo::Model,
     run: run::Model,
     rows: Vec<JobRow>,
-    forge: Vec<ForgeRow>,
     created: String,
     duration: String,
     terminal: bool,
@@ -247,18 +237,6 @@ pub async fn run(
     let created = time(Some(run.created_at));
     let duration = elapsed(run.started_at, run.finished_at);
     let terminal = matches!(run.status.as_str(), "succeeded" | "failed" | "cancelled");
-    let forge = crate::forge::status::for_run(&state, &id)
-        .await?
-        .into_iter()
-        .map(|row| ForgeRow {
-            provider: row.provider,
-            context: row.payload["context"].as_str().unwrap_or("unknown").into(),
-            desired: row.payload["state"].as_str().unwrap_or("unknown").into(),
-            status: row.status,
-            attempts: row.attempts,
-            error: row.last_error,
-        })
-        .collect();
     render(&state, identity, "Run", "repos", |identity| {
         Run {
             identity,
@@ -268,7 +246,6 @@ pub async fn run(
             created,
             duration,
             terminal,
-            forge,
         }
         .render()
     })

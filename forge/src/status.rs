@@ -312,10 +312,7 @@ impl Follower {
                 Ok(Outcome::Retry { error, delay }) => (error, delay),
                 Err(error) => (format!("{error:#}"), Duration::ZERO),
             };
-            attempt += 1;
-            if attempt >= ATTEMPTS {
-                bail!("giving up after {ATTEMPTS} attempts: {error}");
-            }
+            attempt = (attempt + 1).min(ATTEMPTS);
             let wait = wait
                 .max(Duration::from_secs(1 << attempt.min(8)))
                 .min(self.retry_cap);

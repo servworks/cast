@@ -98,7 +98,7 @@ impl IntoResponse for ApiError {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(crate::ui::routes())
-        .merge(crate::forge::routes())
+        .merge(crate::badge::routes())
         .merge(access::routes())
         .merge(builders::routes())
         .merge(control::routes())
@@ -122,7 +122,6 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/attempts/{id}/observations",
             get(attempt_observations),
         )
-        .route("/api/v1/runs/{id}/forge-status", get(forge_status))
         .route(
             "/api/v1/repos/{owner}/{name}",
             get(get_repo).delete(delete_repo).patch(update_repo),
@@ -247,16 +246,6 @@ async fn get_run(
             "source":event.source, "policy_commit":event.policy_commit});
     }
     Ok(Json(value))
-}
-
-async fn forge_status(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<Vec<database::entities::forge_status::Model>>, ApiError> {
-    if run::Entity::find_by_id(&id).one(&state.db).await?.is_none() {
-        return Err(ApiError::NotFound);
-    }
-    Ok(Json(crate::forge::status::for_run(&state, &id).await?))
 }
 
 async fn run_manifests(

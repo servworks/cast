@@ -61,13 +61,6 @@ entity!(hook_delivery, "hook_delivery", {
     provider: String, body_hash: String, repo_id: String, repo_url: String, branch: String, commit: String,
     status: String, attempts: i32, next_attempt_at: i64, received_at: i64, last_error: Option<String>,
 });
-entity!(forge_status, "forge_status", {
-    provider: String, binding: String, throttle_key: String,
-    repo_id: String, repo_url: String, run_id: String, owner: String, name: String, commit: String,
-    payload: Json, generation: i64, acknowledged: i64, status: String,
-    attempts: i32, next_attempt_at: i64, updated_at: i64, last_error: Option<String>,
-});
-entity!(forge_cooldown, "forge_cooldown", { until: i64 });
 entity!(job_eval, "job_eval", { warnings: Json, raw: Json });
 entity!(job_runtime, "job_runtime", { ordinal: i64, cancel_requested: bool });
 entity!(job_restart, "job_restart", {});

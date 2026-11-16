@@ -83,6 +83,7 @@
 
       nixosModules.murosd = import ./nixos/murosd.nix self;
       nixosModules.worker = import ./nixos/worker.nix;
+      nixosModules.muros-forge = import ./nixos/forge.nix self;
       lib.mkWorkerSetup = import ./nixos/worker-setup.nix;
       lib.mkWorkerEmulation = import ./nixos/worker-emulation.nix;
       nixosModules.default = self.nixosModules.murosd;
