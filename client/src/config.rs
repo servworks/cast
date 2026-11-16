@@ -179,8 +179,10 @@ mod transport_tests {
         let link = root.path().join("config/muros/config.toml");
         std::fs::create_dir_all(link.parent().unwrap())?;
         std::os::unix::fs::symlink(&target, &link)?;
-        let mut config = Config::default();
-        config.default_server = Some("x".into());
+        let config = Config {
+            default_server: Some("x".into()),
+            ..Default::default()
+        };
         config.save(&link)?;
         assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
         assert!(std::fs::read_to_string(&target)?.contains("default_server"));
