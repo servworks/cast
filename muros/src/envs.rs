@@ -132,6 +132,7 @@ mod tests {
             optional: false,
             artifacts: Vec::new(),
             secrets: Vec::new(),
+            function: false,
         }
     }
 

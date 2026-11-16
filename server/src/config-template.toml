@@ -45,6 +45,7 @@ post-build = [] # argv arrays, executed after publishing
 # runs-per-repo = 50   # the newest runs per repository are always kept
 # orphans = true       # delete logs no run, job or attempt refers to
 # interval = "1h"
+# feed-age = "14d"    # event feed entries older than this are deleted
 
 [secrets]
 # key-file = "/run/credentials/murosd.service/secrets-key" # 32 bytes, hex or base64; enables job secrets

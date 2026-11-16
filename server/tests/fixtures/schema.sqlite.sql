@@ -7,6 +7,9 @@ CREATE UNIQUE INDEX "builder_name_unique" ON "builder" ("name");
 -- index capability_builder_system_unique
 CREATE UNIQUE INDEX "capability_builder_system_unique" ON "worker_capability" ("builder_id", "system");
 
+-- index feed_created_lookup
+CREATE INDEX "feed_created_lookup" ON "feed" ("created_at");
+
 -- index forge_status_due
 CREATE INDEX "forge_status_due" ON "forge_status" ("status", "next_attempt_at");
 
@@ -85,6 +88,9 @@ CREATE TABLE "build_observation" ( "id" varchar NOT NULL PRIMARY KEY, "attempt_i
 -- table builder
 CREATE TABLE "builder" ( "id" varchar NOT NULL PRIMARY KEY, "name" varchar NOT NULL, "address" varchar NOT NULL, "user" varchar NOT NULL, "jobs" integer NOT NULL, "speed" integer NOT NULL, "features" json_text NOT NULL, "host_key" varchar NOT NULL, "enabled" boolean NOT NULL, "last_check" bigint, "last_error" varchar );
 
+-- table feed
+CREATE TABLE "feed" ( "seq" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "repo_id" varchar NOT NULL, "run_id" varchar, "kind" varchar NOT NULL, "data" json_text NOT NULL, "created_at" bigint NOT NULL, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE );
+
 -- table forge_cooldown
 CREATE TABLE "forge_cooldown" ( "id" varchar NOT NULL PRIMARY KEY, "until" bigint NOT NULL );
 
@@ -144,6 +150,9 @@ CREATE TABLE "root_snapshot" ( "id" varchar NOT NULL PRIMARY KEY, "generation" v
 
 -- table run
 CREATE TABLE "run" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar NOT NULL, "branch" varchar NOT NULL, "commit" varchar NOT NULL, "tree_hash" varchar, "status" varchar NOT NULL, "created_at" bigint NOT NULL, "started_at" bigint, "finished_at" bigint, "eval_log_id" varchar, "config" json_text NOT NULL, "error" varchar, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE, FOREIGN KEY ("eval_log_id") REFERENCES "log" ("id") ON DELETE SET NULL );
+
+-- table run_context
+CREATE TABLE "run_context" ( "id" varchar NOT NULL PRIMARY KEY, "context" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "run" ("id") ON DELETE CASCADE );
 
 -- table run_event
 CREATE TABLE "run_event" ( "id" varchar NOT NULL PRIMARY KEY, "key" varchar NOT NULL, "context" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "run" ("id") ON DELETE CASCADE );

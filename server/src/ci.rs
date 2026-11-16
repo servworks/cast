@@ -1,8 +1,14 @@
-use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use muros::{
-    job_protocol::{self, Frame},
+    job_protocol::{self, Frame, LuaJob, Need},
     jobs::JobSpec,
     repo_config::RepoConfig,
 };
@@ -36,6 +42,54 @@ pub fn artifact_path(state: &AppState, run: &str, job: &str) -> PathBuf {
 struct Active {
     run: String,
     cancel: watch::Sender<bool>,
+}
+
+pub fn outputs_path(state: &AppState, run: &str, job: &str) -> PathBuf {
+    artifacts_directory(state, run).join(format!("{job}.outputs.json"))
+}
+
+async fn read_outputs(state: &AppState, run: &str, job: &str) -> Result<BTreeMap<String, String>> {
+    match tokio::fs::read(outputs_path(state, run, job)).await {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn lua_context(state: &AppState, parent: &run::Model, spec: &JobSpec) -> Result<Vec<u8>> {
+    let context = crate::pipeline::recipe_plan::stored_context(state, &parent.id)
+        .await?
+        .context("the run has no recorded Lua context; restart the run")?;
+    let siblings = job::Entity::find()
+        .filter(job::Column::RunId.eq(&parent.id))
+        .all(&state.db)
+        .await?;
+    let mut needs = BTreeMap::new();
+    for need in &spec.needs {
+        let status = match outcome(&siblings, need) {
+            Some(true) => "succeeded",
+            Some(false) => "failed",
+            None => "pending",
+        };
+        needs.insert(
+            need.clone(),
+            Need {
+                status: status.into(),
+                outputs: read_outputs(state, &parent.id, need).await?,
+            },
+        );
+    }
+    job_protocol::json_payload(
+        &LuaJob {
+            source: muros::recipes::SOURCE_NAME.into(),
+            context,
+            digest: spec.digest()?,
+            system: muros::recipes::native_system(),
+            limits: state.config.lua.clone(),
+            needs,
+        },
+        "the Lua job context",
+    )
 }
 
 pub fn job_name(attr: &str) -> Option<&str> {
@@ -429,6 +483,7 @@ async fn session(
         "--extra-experimental-features",
         "nix-command",
         "copy",
+        "--no-check-sigs",
         "--to",
         store.as_str(),
     ])
@@ -481,12 +536,17 @@ async fn session(
     let spec_frame = Frame::Spec {
         version: job_protocol::VERSION,
         job: spec.name.clone(),
-        script: spec.run.clone(),
         environment: environment.clone(),
         timeout_seconds: spec.timeout_seconds,
         inputs: inputs.iter().map(|(name, _)| name.clone()).collect(),
         artifacts: spec.artifacts.clone(),
-        secrets,
+        lua: spec.function,
+    };
+    let granted = job_protocol::json_payload(&secrets, "the granted secrets")?;
+    let lua = if spec.function {
+        Some(lua_context(state, &parent, &spec).await?)
+    } else {
+        None
     };
     let mirror = state
         .config
@@ -495,7 +555,11 @@ async fn session(
         .join("sources")
         .join(&parent.repo_id);
     let send = async {
-        job_protocol::write(&mut input, &spec_frame, b"").await?;
+        job_protocol::write(&mut input, &spec_frame, spec.run.as_bytes()).await?;
+        job_protocol::write(&mut input, &Frame::Secrets, &granted).await?;
+        if let Some(lua) = &lua {
+            job_protocol::write(&mut input, &Frame::Context, lua).await?;
+        }
         let mut archive = Command::new("git");
         archive
             .arg("-C")
@@ -536,6 +600,9 @@ async fn session(
     let target = artifact_path(state, &parent.id, &spec.name);
     let _ = tokio::fs::remove_file(&target).await;
     let mut upload: Option<(tempfile::NamedTempFile, u64)> = None;
+    let mut outputs = BTreeMap::<String, String>::new();
+    let mut output_bytes = 0;
+    let mut emits = Vec::<(String, serde_json::Value)>::new();
     let mut input = tokio::select! {
         sent = send => sent?,
         _ = cancelled.changed() => bail!("job cancelled"),
@@ -550,6 +617,22 @@ async fn session(
                     if !masked.is_empty() {
                         capture.append(masked).await?;
                     }
+                }
+                Some((Frame::Output { key }, value)) => {
+                    job_protocol::validate_output(&key)?;
+                    output_bytes += key.len() + value.len();
+                    ensure!(output_bytes <= job_protocol::OUTPUT_BYTES, "job outputs exceed 64 KiB");
+                    outputs.insert(key, String::from_utf8(value).context("job output is not UTF-8")?);
+                }
+                Some((Frame::Emit { event }, data)) => {
+                    job_protocol::validate_event(&event)?;
+                    ensure!(emits.len() < job_protocol::EMIT_COUNT && data.len() <= job_protocol::EMIT_BYTES, "job emits exceed their bounds");
+                    ensure!(
+                        secrets.values().all(|value| value.len() < 4 || !data.windows(value.len()).any(|window| window == value.as_bytes())),
+                        "step.emit data contains a secret value"
+                    );
+                    let data: serde_json::Value = serde_json::from_slice(&data).context("emit data is not JSON")?;
+                    emits.push((event, data));
                 }
                 Some((Frame::Artifact, bytes)) if bytes.is_empty() => {
                     let (file, size) = upload.take().context("empty artifact")?;
@@ -595,6 +678,20 @@ async fn session(
     };
     drop(input);
     let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    if result.is_ok() && !outputs.is_empty() {
+        let path = outputs_path(state, &parent.id, &spec.name);
+        tokio::fs::create_dir_all(artifacts_directory(state, &parent.id)).await?;
+        tokio::fs::write(&path, serde_json::to_vec(&outputs)?).await?;
+    }
+    if matches!(result, Ok(Some(0))) {
+        for (event, data) in emits {
+            let mut fields = serde_json::Map::new();
+            fields.insert("job".into(), serde_json::json!(spec.name));
+            fields.insert("event".into(), serde_json::json!(event));
+            fields.insert("data".into(), data);
+            crate::feed::append(state, &parent, "emit", fields).await?;
+        }
+    }
     result
 }
 
@@ -634,6 +731,7 @@ mod tests {
             optional: false,
             artifacts: Vec::new(),
             secrets: Vec::new(),
+            function: false,
         }
     }
 

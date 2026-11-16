@@ -22,6 +22,7 @@ pub struct Report {
     pub runs: usize,
     pub logs: usize,
     pub directories: usize,
+    pub feed: u64,
 }
 
 pub struct Candidate {
@@ -210,6 +211,9 @@ pub async fn collect(state: &AppState, dry_run: bool) -> Result<Report> {
     );
     report.runs = runs.len();
     if !dry_run {
+        report.feed = crate::feed::expire(state, config.feed_age).await?;
+    }
+    if !dry_run {
         delete_runs(state, &runs).await?;
     }
     if !config.orphans {
@@ -278,8 +282,8 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
             _ = stopped.changed() => break,
             _ = tick.tick() => {
                 match collect(&state, false).await {
-                    Ok(report) if report.runs + report.logs + report.directories > 0 => {
-                        tracing::info!(runs = report.runs, logs = report.logs, directories = report.directories, "retention pass");
+                    Ok(report) if report.runs + report.logs + report.directories > 0 || report.feed > 0 => {
+                        tracing::info!(runs = report.runs, logs = report.logs, directories = report.directories, feed = report.feed, "retention pass");
                     }
                     Ok(_) => {}
                     Err(error) => tracing::error!(%error, "retention pass failed"),

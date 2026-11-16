@@ -1,4 +1,5 @@
 mod files;
+pub mod runtime;
 mod value;
 
 use std::{
@@ -33,7 +34,7 @@ const SETTINGS: [&str; 7] = [
 const RESERVED: [&str; 6] = ["recipe", "job", "schedule", "input", "files", "context"];
 const JOB_DEFAULTS: &str = "defaults";
 
-fn native_system() -> String {
+pub fn native_system() -> String {
     format!("{}-linux", std::env::consts::ARCH)
 }
 
@@ -139,7 +140,15 @@ pub fn source_name(worktree: &Path) -> Result<Option<&'static str>> {
 
 pub fn evaluate(worktree: &Path, source: &str, context: &RunContext, limits: &Limits) -> Report {
     let diagnostics = Rc::new(RefCell::new(Vec::new()));
-    let result = evaluate_inner(worktree, source, context, limits, diagnostics.clone());
+    let result = evaluate_inner(
+        worktree,
+        source,
+        context,
+        limits,
+        diagnostics.clone(),
+        &native_system(),
+    )
+    .map(|evaluated| evaluated.config);
     let diagnostics = diagnostics.borrow().clone();
     match result {
         Ok(config) => match config.snapshot() {
@@ -162,13 +171,20 @@ pub fn evaluate(worktree: &Path, source: &str, context: &RunContext, limits: &Li
     }
 }
 
+struct Evaluated {
+    config: RepoConfig,
+    lua: Lua,
+    functions: std::collections::HashMap<String, luna::StashedFunction>,
+}
+
 fn evaluate_inner(
     worktree: &Path,
     source: &str,
     context: &RunContext,
     limits: &Limits,
     diagnostics: Rc<RefCell<Vec<String>>>,
-) -> Result<RepoConfig> {
+    default_system: &str,
+) -> Result<Evaluated> {
     limits.validate()?;
     ensure!(source == SOURCE_NAME, "invalid Lua configuration filename");
     ensure!(
@@ -191,163 +207,314 @@ fn evaluate_inner(
     let jobs = Rc::new(RefCell::new(IndexMap::<String, Json>::new()));
     let schedules = Rc::new(RefCell::new(IndexMap::<String, Json>::new()));
     let inputs = Rc::new(RefCell::new(IndexMap::<String, Json>::new()));
+    let functions = Rc::new(RefCell::new(std::collections::HashMap::<
+        String,
+        luna::StashedFunction,
+    >::new()));
     let mut lua = Lua::core();
     let (module, reserved) = lua.try_enter(|ctx| {
-        let allowed = ["_G", "_VERSION", "assert", "error", "pcall", "xpcall", "pairs", "ipairs", "next",
-            "select", "tonumber", "tostring", "type", "rawequal", "rawget", "rawset", "rawlen",
-            "getmetatable", "setmetatable", "string", "table", "math", "utf8"];
-        let remove = ctx.globals().iter(ctx).map(|(key, _)| key).filter(|key| match key {
-            Value::String(key) => !allowed.iter().any(|name| name.as_bytes() == key.as_bytes()), _ => true,
-        }).collect::<Vec<_>>();
-        for key in remove { ctx.globals().set(ctx, key, Value::Nil)?; }
-        for (library, name) in [("string", "dump"), ("math", "random"), ("math", "randomseed")] {
-            ctx.get_global::<Table>(library)?.set(ctx, name, Value::Nil)?;
+        let allowed = [
+            "_G",
+            "_VERSION",
+            "assert",
+            "error",
+            "pcall",
+            "xpcall",
+            "pairs",
+            "ipairs",
+            "next",
+            "select",
+            "tonumber",
+            "tostring",
+            "type",
+            "rawequal",
+            "rawget",
+            "rawset",
+            "rawlen",
+            "getmetatable",
+            "setmetatable",
+            "string",
+            "table",
+            "math",
+            "utf8",
+        ];
+        let remove = ctx
+            .globals()
+            .iter(ctx)
+            .map(|(key, _)| key)
+            .filter(|key| match key {
+                Value::String(key) => !allowed.iter().any(|name| name.as_bytes() == key.as_bytes()),
+                _ => true,
+            })
+            .collect::<Vec<_>>();
+        for key in remove {
+            ctx.globals().set(ctx, key, Value::Nil)?;
+        }
+        for (library, name) in [
+            ("string", "dump"),
+            ("math", "random"),
+            ("math", "randomseed"),
+        ] {
+            ctx.get_global::<Table>(library)?
+                .set(ctx, name, Value::Nil)?;
         }
         let module = Table::new(&ctx);
         let registration = registered.clone();
-        module.set(ctx, "recipe", native_callback(ctx, move |ctx, _, mut stack| {
-            let values = stack.consume::<Table>(ctx)?;
-            let value = value::to_json(ctx, Value::Table(values)).map_err(RuntimeError::new)?;
-            let name = value.get("name").and_then(Json::as_str).ok_or_else(|| RuntimeError::new(anyhow::anyhow!("recipe requires a string name")))?.to_owned();
-            validate_recipe_name(&name).map_err(RuntimeError::new)?;
-            let mut fields = value.as_object().cloned().unwrap_or_default();
-            fields.remove("name");
-            validate_settings(Json::Object(fields), false).map_err(RuntimeError::new)?;
-            let mut recipes = registration.borrow_mut();
-            if !recipes.contains_key(&name) && recipes.len() >= 128 {
-                return Err(RuntimeError::new(anyhow::anyhow!("at most 128 recipes are allowed")).into());
-            }
-            recipes.insert(name, value);
-            stack.clear();
-            Ok(CallbackReturn::Return)
-        }))?;
-        for (registrar, map) in [("schedule", schedules.clone()), ("input", inputs.clone())] {
-            module.set(ctx, registrar, native_callback(ctx, move |ctx, _, mut stack| {
+        module.set(
+            ctx,
+            "recipe",
+            native_callback(ctx, move |ctx, _, mut stack| {
                 let values = stack.consume::<Table>(ctx)?;
                 let value = value::to_json(ctx, Value::Table(values)).map_err(RuntimeError::new)?;
-                let name = value.get("name").and_then(Json::as_str).ok_or_else(|| RuntimeError::new(anyhow::anyhow!("{registrar} requires a string name")))?.to_owned();
+                let name = value
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| {
+                        RuntimeError::new(anyhow::anyhow!("recipe requires a string name"))
+                    })?
+                    .to_owned();
                 validate_recipe_name(&name).map_err(RuntimeError::new)?;
-                let mut map = map.borrow_mut();
-                if !map.contains_key(&name) && map.len() >= 32 {
-                    return Err(RuntimeError::new(anyhow::anyhow!("at most 32 of muros.{registrar}")).into());
+                let mut fields = value.as_object().cloned().unwrap_or_default();
+                fields.remove("name");
+                validate_settings(Json::Object(fields), false).map_err(RuntimeError::new)?;
+                let mut recipes = registration.borrow_mut();
+                if !recipes.contains_key(&name) && recipes.len() >= 128 {
+                    return Err(RuntimeError::new(anyhow::anyhow!(
+                        "at most 128 recipes are allowed"
+                    ))
+                    .into());
                 }
-                map.insert(name, value);
+                recipes.insert(name, value);
                 stack.clear();
                 Ok(CallbackReturn::Return)
-            }))?;
+            }),
+        )?;
+        for (registrar, map) in [("schedule", schedules.clone()), ("input", inputs.clone())] {
+            module.set(
+                ctx,
+                registrar,
+                native_callback(ctx, move |ctx, _, mut stack| {
+                    let values = stack.consume::<Table>(ctx)?;
+                    let value =
+                        value::to_json(ctx, Value::Table(values)).map_err(RuntimeError::new)?;
+                    let name = value
+                        .get("name")
+                        .and_then(Json::as_str)
+                        .ok_or_else(|| {
+                            RuntimeError::new(anyhow::anyhow!("{registrar} requires a string name"))
+                        })?
+                        .to_owned();
+                    validate_recipe_name(&name).map_err(RuntimeError::new)?;
+                    let mut map = map.borrow_mut();
+                    if !map.contains_key(&name) && map.len() >= 32 {
+                        return Err(RuntimeError::new(anyhow::anyhow!(
+                            "at most 32 of muros.{registrar}"
+                        ))
+                        .into());
+                    }
+                    map.insert(name, value);
+                    stack.clear();
+                    Ok(CallbackReturn::Return)
+                }),
+            )?;
         }
         let job_registration = jobs.clone();
-        module.set(ctx, "job", native_callback(ctx, move |ctx, _, mut stack| {
-            let values = stack.consume::<Table>(ctx)?;
-            let value = value::to_json(ctx, Value::Table(values)).map_err(RuntimeError::new)?;
-            let name = value.get("name").and_then(Json::as_str).ok_or_else(|| RuntimeError::new(anyhow::anyhow!("job requires a string name")))?.to_owned();
-            validate_recipe_name(&name).map_err(RuntimeError::new)?;
-            let mut jobs = job_registration.borrow_mut();
-            if !jobs.contains_key(&name) && jobs.len() >= 256 {
-                return Err(RuntimeError::new(anyhow::anyhow!("at most 256 jobs are allowed")).into());
-            }
-            jobs.insert(name, value);
-            stack.clear();
-            Ok(CallbackReturn::Return)
-        }))?;
+        let function_registration = functions.clone();
+        module.set(
+            ctx,
+            "job",
+            native_callback(ctx, move |ctx, _, mut stack| {
+                let values = stack.consume::<Table>(ctx)?;
+                if !matches!(values.get_value(ctx, "function"), Value::Nil) {
+                    return Err(RuntimeError::new(anyhow::anyhow!(
+                        "function is not a job field; set run to a function"
+                    ))
+                    .into());
+                }
+                let function = match values.get_value(ctx, "run") {
+                    Value::Function(function) => {
+                        values.set(ctx, "run", Value::Nil)?;
+                        Some(function)
+                    }
+                    _ => None,
+                };
+                let converted = value::to_json(ctx, Value::Table(values));
+                if let Some(function) = function {
+                    values.set(ctx, "run", Value::Function(function))?;
+                }
+                let mut value = converted.map_err(RuntimeError::new)?;
+                let name = value
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| {
+                        RuntimeError::new(anyhow::anyhow!("job requires a string name"))
+                    })?
+                    .to_owned();
+                validate_recipe_name(&name).map_err(RuntimeError::new)?;
+                let mut jobs = job_registration.borrow_mut();
+                if !jobs.contains_key(&name) && jobs.len() >= 256 {
+                    return Err(
+                        RuntimeError::new(anyhow::anyhow!("at most 256 jobs are allowed")).into(),
+                    );
+                }
+                let mut functions = function_registration.borrow_mut();
+                match function {
+                    Some(function) => {
+                        value["function"] = Json::Bool(true);
+                        functions.insert(name.clone(), ctx.stash(function));
+                    }
+                    None => {
+                        functions.remove(&name);
+                    }
+                }
+                jobs.insert(name, value);
+                stack.clear();
+                Ok(CallbackReturn::Return)
+            }),
+        )?;
         let api = Table::new(&ctx);
         for operation in ["exists", "is_file", "is_dir", "read", "glob"] {
             let files = files.clone();
-            api.set(ctx, operation, native_callback(ctx, move |ctx, _, mut stack| {
-                let path = stack.consume::<String>(ctx)?;
-                match operation {
-                    "exists" => stack.replace(ctx, files.exists(&path).map_err(RuntimeError::new)?),
-                    "is_file" => stack.replace(ctx, files.is_file(&path).map_err(RuntimeError::new)?),
-                    "is_dir" => stack.replace(ctx, files.is_dir(&path).map_err(RuntimeError::new)?),
-                    "read" => stack.replace(ctx, files.read(&path).map_err(RuntimeError::new)?),
-                    "glob" => stack.replace(ctx, files.glob(&path).map_err(RuntimeError::new)?),
-                    _ => unreachable!(),
-                }
-                Ok(CallbackReturn::Return)
-            }))?;
+            api.set(
+                ctx,
+                operation,
+                native_callback(ctx, move |ctx, _, mut stack| {
+                    let path = stack.consume::<String>(ctx)?;
+                    match operation {
+                        "exists" => {
+                            stack.replace(ctx, files.exists(&path).map_err(RuntimeError::new)?)
+                        }
+                        "is_file" => {
+                            stack.replace(ctx, files.is_file(&path).map_err(RuntimeError::new)?)
+                        }
+                        "is_dir" => {
+                            stack.replace(ctx, files.is_dir(&path).map_err(RuntimeError::new)?)
+                        }
+                        "read" => stack.replace(ctx, files.read(&path).map_err(RuntimeError::new)?),
+                        "glob" => stack.replace(ctx, files.glob(&path).map_err(RuntimeError::new)?),
+                        _ => unreachable!(),
+                    }
+                    Ok(CallbackReturn::Return)
+                }),
+            )?;
         }
         let changed = context.changed_files.clone();
         let incomplete = context.changed_incomplete;
-        api.set(ctx, "changed", native_callback(ctx, move |ctx, _, mut stack| {
-            let pattern = stack.consume::<String>(ctx)?;
-            validate_path(&pattern).map_err(RuntimeError::new)?;
-            let pattern = glob::Pattern::new(&pattern).map_err(RuntimeError::new)?;
-            let changed = incomplete || changed.iter().any(|path| pattern.matches_with(path, glob::MatchOptions {
-                case_sensitive: true, require_literal_separator: true, require_literal_leading_dot: false,
-            }));
-            stack.replace(ctx, changed);
-            Ok(CallbackReturn::Return)
-        }))?;
+        api.set(
+            ctx,
+            "changed",
+            native_callback(ctx, move |ctx, _, mut stack| {
+                let pattern = stack.consume::<String>(ctx)?;
+                validate_path(&pattern).map_err(RuntimeError::new)?;
+                let pattern = glob::Pattern::new(&pattern).map_err(RuntimeError::new)?;
+                let changed = incomplete
+                    || changed.iter().any(|path| {
+                        pattern.matches_with(
+                            path,
+                            glob::MatchOptions {
+                                case_sensitive: true,
+                                require_literal_separator: true,
+                                require_literal_leading_dot: false,
+                            },
+                        )
+                    });
+                stack.replace(ctx, changed);
+                Ok(CallbackReturn::Return)
+            }),
+        )?;
         api.set_readonly(&ctx, true);
         module.set(ctx, "files", api)?;
-        let context = value::from_json(ctx, &json!({"branch":context.branch, "commit":context.commit,
-            "default_branch":context.default_branch, "is_default_branch":context.branch == context.default_branch,
-            "changed_files":context.changed_files, "changed_complete": !context.changed_incomplete,
-            "tag":context.tag, "event":context.event, "schedule":context.schedule,
-            "inputs":context.inputs}));
-        if let Value::Table(context) = context {
-            context.get::<_, Table>(ctx, "changed_files")?.set_readonly(&ctx, true);
-            context.set_readonly(&ctx, true);
-        }
-        module.set(ctx, "context", context)?;
+        module.set(ctx, "context", context_table(ctx, context)?)?;
         ctx.set_global("muros", module);
         let files = files.clone();
-        ctx.set_global("__muros_module", native_callback(ctx, move |ctx, _, mut stack| {
-            let name = stack.consume::<String>(ctx)?;
-            let path = module_path(&name).map_err(RuntimeError::new)?;
-            let path = if files.is_file(&format!("{path}.lua")).map_err(RuntimeError::new)? {
-                format!("{path}.lua")
-            } else { format!("{path}/init.lua") };
-            let source = files.read(&path).map_err(RuntimeError::new)?;
-            validate_source(&source).map_err(RuntimeError::new)?;
-            let closure = Closure::load(ctx, Some(&path), source.as_bytes())?;
-            stack.replace(ctx, closure);
-            Ok(CallbackReturn::Return)
-        }));
+        ctx.set_global(
+            "__muros_module",
+            native_callback(ctx, move |ctx, _, mut stack| {
+                let name = stack.consume::<String>(ctx)?;
+                let path = module_path(&name).map_err(RuntimeError::new)?;
+                let path = if files
+                    .is_file(&format!("{path}.lua"))
+                    .map_err(RuntimeError::new)?
+                {
+                    format!("{path}.lua")
+                } else {
+                    format!("{path}/init.lua")
+                };
+                let source = files.read(&path).map_err(RuntimeError::new)?;
+                validate_source(&source).map_err(RuntimeError::new)?;
+                let closure = Closure::load(ctx, Some(&path), source.as_bytes())?;
+                stack.replace(ctx, closure);
+                Ok(CallbackReturn::Return)
+            }),
+        );
         let messages = diagnostics.clone();
-        ctx.set_global("print", native_callback(ctx, move |ctx, _, mut stack| {
-            let mut message = String::new();
-            for value in stack.consume::<Variadic<Vec<Value>>>(ctx)?.0 {
-                if !message.is_empty() { message.push('\t'); }
-                let text = value.display().to_string();
-                if message.len().saturating_add(text.len()) > 4096 {
-                    return Err(RuntimeError::new(anyhow::anyhow!("Lua diagnostic exceeds 4096 bytes")).into());
+        ctx.set_global(
+            "print",
+            native_callback(ctx, move |ctx, _, mut stack| {
+                let mut message = String::new();
+                for value in stack.consume::<Variadic<Vec<Value>>>(ctx)?.0 {
+                    if !message.is_empty() {
+                        message.push('\t');
+                    }
+                    let text = value.display().to_string();
+                    if message.len().saturating_add(text.len()) > 4096 {
+                        return Err(RuntimeError::new(anyhow::anyhow!(
+                            "Lua diagnostic exceeds 4096 bytes"
+                        ))
+                        .into());
+                    }
+                    message.push_str(&text);
                 }
-                message.push_str(&text);
-            }
-            let mut messages = messages.borrow_mut();
-            if messages.len() >= 128 { return Err(RuntimeError::new(anyhow::anyhow!("Lua diagnostics exceed 128 lines")).into()); }
-            messages.push(message);
-            stack.clear();
-            Ok(CallbackReturn::Return)
-        }));
+                let mut messages = messages.borrow_mut();
+                if messages.len() >= 128 {
+                    return Err(RuntimeError::new(anyhow::anyhow!(
+                        "Lua diagnostics exceed 128 lines"
+                    ))
+                    .into());
+                }
+                messages.push(message);
+                stack.clear();
+                Ok(CallbackReturn::Return)
+            }),
+        );
         let reserved = Table::new(&ctx);
         for name in RESERVED {
             reserved.set(ctx, name, module.get_value(ctx, name))?;
         }
         let metatable = Table::new(&ctx);
         metatable.set(ctx, "__metatable", false)?;
-        metatable.set(ctx, "__newindex", native_callback(ctx, move |ctx, _, mut stack| {
-            let (target, key, value) = stack.consume::<(Table, String, Value)>(ctx)?;
-            if key == JOB_DEFAULTS {
-                if !matches!(value, Value::Nil | Value::Table(_)) {
-                    return Err(RuntimeError::new(anyhow::anyhow!("muros.defaults must be a table")).into());
+        metatable.set(
+            ctx,
+            "__newindex",
+            native_callback(ctx, move |ctx, _, mut stack| {
+                let (target, key, value) = stack.consume::<(Table, String, Value)>(ctx)?;
+                if key == JOB_DEFAULTS {
+                    if !matches!(value, Value::Nil | Value::Table(_)) {
+                        return Err(RuntimeError::new(anyhow::anyhow!(
+                            "muros.defaults must be a table"
+                        ))
+                        .into());
+                    }
+                    target.set(ctx, key, value)?;
+                    stack.clear();
+                    return Ok(CallbackReturn::Return);
+                }
+                if !SETTINGS.contains(&key.as_str()) {
+                    return Err(RuntimeError::new(anyhow::anyhow!(
+                        "unknown or reserved muros setting {key:?}"
+                    ))
+                    .into());
+                }
+                if !matches!(value, Value::Nil) {
+                    let data = value::to_json(ctx, value).map_err(RuntimeError::new)?;
+                    validate_settings(json!({key.clone(): data}), true)
+                        .map_err(RuntimeError::new)?;
                 }
                 target.set(ctx, key, value)?;
                 stack.clear();
-                return Ok(CallbackReturn::Return);
-            }
-            if !SETTINGS.contains(&key.as_str()) {
-                return Err(RuntimeError::new(anyhow::anyhow!("unknown or reserved muros setting {key:?}")).into());
-            }
-            if !matches!(value, Value::Nil) {
-                let data = value::to_json(ctx, value).map_err(RuntimeError::new)?;
-                validate_settings(json!({key.clone(): data}), true).map_err(RuntimeError::new)?;
-            }
-            target.set(ctx, key, value)?;
-            stack.clear();
-            Ok(CallbackReturn::Return)
-        }))?;
+                Ok(CallbackReturn::Return)
+            }),
+        )?;
         module.set_metatable(ctx, Some(metatable));
         module.set_intercept_all_writes(&ctx, true);
         Ok((ctx.stash(module), ctx.stash(reserved)))
@@ -465,7 +632,7 @@ fn evaluate_inner(
         );
     }
     if !jobs.borrow().is_empty() {
-        let system = native_system();
+        let system = default_system.to_owned();
         config.jobs = Some(
             jobs.borrow()
                 .values()
@@ -474,7 +641,34 @@ fn evaluate_inner(
         );
     }
     config.validate()?;
-    Ok(config)
+    let functions = std::mem::take(&mut *functions.borrow_mut());
+    Ok(Evaluated {
+        config,
+        lua,
+        functions,
+    })
+}
+
+fn context_table<'gc>(
+    ctx: luna::Context<'gc>,
+    context: &RunContext,
+) -> Result<Value<'gc>, luna::Error<'gc>> {
+    let value = value::from_json(
+        ctx,
+        &json!({"branch":context.branch, "commit":context.commit,
+            "default_branch":context.default_branch,
+            "is_default_branch":context.branch == context.default_branch,
+            "changed_files":context.changed_files, "changed_complete": !context.changed_incomplete,
+            "tag":context.tag, "event":context.event, "schedule":context.schedule,
+            "inputs":context.inputs}),
+    );
+    if let Value::Table(table) = value {
+        table
+            .get::<_, Table>(ctx, "changed_files")?
+            .set_readonly(&ctx, true);
+        table.set_readonly(&ctx, true);
+    }
+    Ok(value)
 }
 
 fn native_callback<'gc, F>(ctx: luna::Context<'gc>, call: F) -> Callback<'gc>

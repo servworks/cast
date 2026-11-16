@@ -29,6 +29,8 @@ pub struct JobSpec {
     pub artifacts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub function: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,13 +113,21 @@ fn package_name(name: &str) -> bool {
 impl JobSpec {
     pub fn from_lua(defaults: &Value, fields: &Value, default_system: &str) -> Result<Self> {
         let mut merged = serde_json::Map::new();
-        for source in [defaults, fields] {
+        for (source, inherited) in [(defaults, true), (fields, false)] {
             if let Some(object) = source.as_object() {
                 for (key, value) in object {
+                    ensure!(
+                        !(inherited && matches!(key.as_str(), "function" | "run" | "name")),
+                        "muros.defaults cannot set {key}"
+                    );
                     merged.insert(key.clone(), value.clone());
                 }
             }
         }
+        let function = merged
+            .get("function")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         for key in merged.keys() {
             ensure!(
                 [
@@ -130,7 +140,9 @@ impl JobSpec {
                     "needs",
                     "when",
                     "optional",
-                    "artifacts"
+                    "artifacts",
+                    "secrets",
+                    "function"
                 ]
                 .contains(&key.as_str()),
                 "unknown job field {key:?}"
@@ -166,7 +178,12 @@ impl JobSpec {
             when,
             optional,
             name: text("name").context("job requires a string name")?,
-            run: text("run").context("job requires run = \"shell script\"")?,
+            run: if function {
+                String::new()
+            } else {
+                text("run").context("job requires run = \"shell script\" or a function")?
+            },
+            function,
             shell: text("shell"),
             packages,
             system: text("system").unwrap_or_else(|| default_system.to_owned()),
@@ -184,8 +201,12 @@ impl JobSpec {
         crate::repo_config::validate_recipe_name(&self.name)
             .with_context(|| format!("invalid job name {:?}", self.name))?;
         ensure!(
-            !self.run.trim().is_empty() && self.run.len() <= MAX_SCRIPT,
-            "job {} needs a run script of at most 64 KiB",
+            if self.function {
+                self.run.is_empty()
+            } else {
+                !self.run.trim().is_empty() && self.run.len() <= MAX_SCRIPT
+            },
+            "job {} needs a run script of at most 64 KiB or a run function",
             self.name
         );
         if let Some(shell) = &self.shell {
@@ -240,6 +261,16 @@ impl JobSpec {
             self.name
         );
         Ok(())
+    }
+}
+
+impl JobSpec {
+    pub fn digest(&self) -> Result<String> {
+        use sha2::Digest;
+        Ok(format!(
+            "{:x}",
+            sha2::Sha256::digest(serde_json::to_vec(self)?)
+        ))
     }
 }
 

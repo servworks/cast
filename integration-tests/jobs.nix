@@ -28,6 +28,20 @@ let
     muros.job { name = "cleanup", needs = { "greet" }, when = "always", run = "echo cleanup-ran" }
     muros.job { name = "notify", needs = { "greet" }, when = "failure", run = "echo should-not-run" }
     muros.job { name = "flaky", optional = true, run = "exit 7" }
+    muros.job {
+      name = "scripted",
+      needs = { "greet" },
+      packages = { "hello" },
+      run = function(step)
+        step.group("hello", function() step.sh("hello") end)
+        local greeting = step.capture("cat .muros/needs/greet/out/greeting.txt")
+        assert(greeting == "artifact-content", greeting)
+        assert(step.needs.greet.status == "succeeded")
+        step.set("greeting", greeting)
+        step.artifact("bundle", { "marker" })
+        step.emit("release", { tag = "v1", commit = step.context.commit })
+      end,
+    }
     if muros.files.exists("fail") then
       muros.job { name = "broken", packages = { "hello" }, run = "echo before-failure; exit 3" }
       muros.job { name = "after", needs = { "broken" }, run = "echo should-not-run" }
@@ -82,7 +96,8 @@ in pkgs.testers.runNixOSTest {
           token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
         };
       };
-      system.extraDependencies = [ pkgs.path ];
+      system.extraDependencies = [ pkgs.path ] ++ shells;
+      systemd.services.murosd.environment.RUST_LOG = "muros_server=debug,murosd=info";
       systemd.tmpfiles.rules = [
         "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901"
         "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}"
@@ -113,7 +128,15 @@ in pkgs.testers.runNixOSTest {
 
     def finished(commit, status):
         expression = 'any(.[]; .commit == "' + commit + '" and .status == "' + status + '")'
-        server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/api/v1/runs | jq -e " + shlex.quote(expression), timeout=600)
+        try:
+            server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/api/v1/runs | jq -e " + shlex.quote(expression), timeout=600)
+        except Exception:
+            for current in api("GET", "runs"):
+                print("RUN", json.dumps({key: current[key] for key in ["id", "commit", "status", "error"]}))
+                print(server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{current['id']}/log || true")[-4000:])
+                for row in api("GET", f"runs/{current['id']}/jobs"):
+                    print("JOB", json.dumps({key: row.get(key) for key in ["attr", "status", "error", "builder"]}))
+            raise
         return next(run for run in api("GET", "runs") if run["commit"] == commit)
 
     ${import ./enroll-worker.nix { inherit pkgs; }}
@@ -144,6 +167,16 @@ in pkgs.testers.runNixOSTest {
     server.succeed("tar -xOf /tmp/greet.tar out/greeting.txt | grep artifact-content")
     report = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{by_name['@job::report']['id']}/log")
     assert "report-read-artifact" in report, report
+    scripted = by_name["@job::scripted"]
+    assert scripted["status"] == "succeeded", scripted
+    output = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{scripted['id']}/log")
+    assert "[muros: begin hello]" in output and "Hello, world!" in output, output
+    server.succeed(f"curl -fsS -o /tmp/scripted.tar http://127.0.0.1:8090/api/v1/jobs/{scripted['id']}/artifact")
+    server.succeed("tar -xOf /tmp/scripted.tar bundle/marker | grep from-repository")
+    feed = api("GET", "feed")["events"]
+    emitted = [event for event in feed if event["kind"] == "emit"]
+    assert len(emitted) == 1 and emitted[0]["job"] == "scripted", feed
+    assert emitted[0]["event"] == "release" and emitted[0]["data"] == {"tag": "v1", "commit": head}, emitted
 
     builder.succeed("cd /srv/git/project && touch fail && git add fail && git commit -m 'test:failing job'")
     failing = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()

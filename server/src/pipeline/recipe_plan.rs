@@ -65,6 +65,7 @@ pub(super) async fn load(
             return Ok(config);
         }
         let context = context(parent, repository, event.as_ref(), worktree).await?;
+        store_context(state, &parent.id, &context).await?;
         let report = crate::recipes::load(
             worktree,
             context,
@@ -91,6 +92,33 @@ pub(super) async fn load(
             }
         }
     }
+}
+
+async fn store_context(state: &AppState, run: &str, context: &RunContext) -> Result<()> {
+    use crate::database::entities::run_context;
+    use sea_orm::{Set, sea_query::OnConflict};
+    run_context::Entity::insert(run_context::ActiveModel {
+        id: Set(run.into()),
+        context: Set(serde_json::to_value(context)?),
+    })
+    .on_conflict(
+        OnConflict::column(run_context::Column::Id)
+            .update_column(run_context::Column::Context)
+            .to_owned(),
+    )
+    .exec(&state.db)
+    .await?;
+    Ok(())
+}
+
+pub async fn stored_context(state: &AppState, run: &str) -> Result<Option<RunContext>> {
+    use crate::database::entities::run_context;
+    run_context::Entity::find_by_id(run)
+        .one(&state.db)
+        .await?
+        .map(|row| serde_json::from_value(row.context))
+        .transpose()
+        .map_err(Into::into)
 }
 
 async fn context(

@@ -83,6 +83,8 @@ pub struct Retention {
     pub orphans: bool,
     #[serde(with = "humantime_serde")]
     pub interval: Duration,
+    #[serde(with = "humantime_serde")]
+    pub feed_age: Duration,
 }
 impl Default for Retention {
     fn default() -> Self {
@@ -91,6 +93,7 @@ impl Default for Retention {
             runs_per_repo: 50,
             orphans: true,
             interval: Duration::from_secs(3600),
+            feed_age: Duration::from_secs(14 * 86400),
         }
     }
 }

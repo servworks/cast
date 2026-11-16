@@ -137,4 +137,23 @@ frozen! {
         created_at: i64,
     }
     worker_policy { trusted: bool, labels: Json }
+    run_context { context: Json }
+}
+
+pub(super) fn feed() -> TableCreateStatement {
+    Table::create()
+        .table(Alias::new("feed"))
+        .col(
+            ColumnDef::new(Alias::new("seq"))
+                .big_integer()
+                .not_null()
+                .auto_increment()
+                .primary_key(),
+        )
+        .col(<String as Frozen>::define("repo_id"))
+        .col(<Option<String> as Frozen>::define("run_id"))
+        .col(<String as Frozen>::define("kind"))
+        .col(<Json as Frozen>::define("data"))
+        .col(<i64 as Frozen>::define("created_at"))
+        .to_owned()
 }

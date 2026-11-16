@@ -88,6 +88,23 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/publications/{id}/retry` | POST requeue a failed publication |
 | `/jobs/{id}/log`, `/runs/{id}/log` | GET raw build/evaluation logs, streamed frame by frame |
 | `/jobs/{id}/log/stream`, `/runs/{id}/log/stream` | GET SSE build/evaluation logs |
+| `/jobs/{id}/artifact` | GET a CI job's artifact archive |
+| `/repos/{owner}/{name}/dispatch` | POST start a default-branch run with `muros.input` values (control) |
+| `/repos/{owner}/{name}/caches` | GET, PUT the caches a repository may publish to (admin) |
+| `/pins`, `/pins/{key}`, `/pins/{key}/transfer` | GET pin owners, DELETE, POST transfer (admin) |
+| `/secrets`, `/secrets/{name}` | GET names, PUT `{value, refs}`, DELETE server-wide secrets (admin) |
+| `/repos/{owner}/{name}/secrets`, `.../secrets/{name}` | The same for one repository (repository admin) |
+| `/feed` | GET events after a cursor; see [the event feed](#event-feed) |
+| `/builders` | GET, POST create/replace |
+| `/builders/{name}` | DELETE |
+| `/builders/{name}/policy` | GET, PUT `{trusted, labels}`; only trusted workers receive secrets (admin) |
+| `/builders/{name}/check`, `/builders/{name}/hostkey` | POST check/candidate |
+| `/builders/{name}/inspect` | POST read-only worker profile and host resource inspection (admin) |
+| `/builders/{name}/capabilities` | GET declared/verified capabilities (admin) |
+| `/builders/{name}/probe` | POST queue explicit execution probe (admin) |
+| `/builders/{name}/probe/{system}/cancel` | POST cancel the system's pending/running probe (admin) |
+| `/systems`, `/systems/{system}` | GET list, PUT assignment |
+| `/hooks/github`, `/hooks/gitea` | POST signed push delivery |
 
 With `ui.public-infrastructure = false`, anonymous requests to `/builders` and
 `/repos` (API and pages) omit builder addresses, SSH users, host keys and check
@@ -97,16 +114,6 @@ see them. The default, `true`, keeps today's public view.
 Log reads, raw and SSE together, are limited to `api.max-log-streams` at once
 (default 32) and return 429 beyond that. Signed-in administrators fall back to a
 separate pool of `api.admin-log-streams` (default 4), so they are never locked out.
-| `/builders` | GET, POST create/replace |
-| `/builders/{name}` | DELETE |
-| `/builders/{name}/check`, `/builders/{name}/hostkey` | POST check/candidate |
-| `/builders/{name}/inspect` | POST read-only worker profile and host resource inspection (admin) |
-| `/builders/{name}/capabilities` | GET declared/verified capabilities (admin) |
-| `/builders/{name}/probe` | POST queue explicit execution probe (admin) |
-| `/builders/{name}/probe/{system}/cancel` | POST cancel the system's pending/running probe (admin) |
-| `/systems`, `/systems/{system}` | GET list, PUT assignment |
-| `/hooks/github`, `/hooks/gitea` | POST signed push delivery |
-
 `Build now` on enabled repository cards/pages invokes the trigger endpoint.
 It resolves the configured remote, not a caller-supplied URL or revision. New
 events are queued immediately; an active run is reused. If that event already
@@ -127,3 +134,27 @@ HTTP errors include 401 for missing/invalid identity, 403 for insufficient
 permission/invalid CSRF, 404 for absent resources, 409 for conflicts, and 429 for
 hook capacity. Do not interpret HTTP health as a successful remote build.
 
+
+## Event feed
+
+`GET /api/v1/feed?after=CURSOR&limit=N&wait=30s` returns events in order:
+
+```json
+{ "events": [ { "seq": 42, "kind": "emit", "repo": "team/project", "run": "…",
+                "ref": "main", "commit": "…", "created_at": 1794844800000,
+                "job": "release", "event": "release", "data": { "tag": "v1" } } ],
+  "cursor": 42 }
+```
+
+- A signed-in identity is required, and each caller only sees events of the
+  repositories its token can read.
+- Pass the returned `cursor` as `after` next time. Delivery is at least once:
+  store the cursor after handling events and deduplicate by `seq`.
+- `wait` (at most 60s) holds the request until an event arrives. `limit` is
+  1 to 1000 and defaults to 500.
+- Events are kept for `retention.feed-age` (default 14 days). A cursor older
+  than that gets `410 Gone`; resynchronise from `/api/v1/runs` and continue
+  from the newest cursor.
+- `emit` events come from [`step.emit`](recipes.md#run-functions), published
+  when the emitting job succeeds. Muros doesn't interpret them; an integration
+  acts on the kinds it knows.

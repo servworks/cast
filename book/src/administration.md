@@ -112,6 +112,8 @@ An hourly pass deletes history so the database and `state/logs` stay bounded.
 - `orphans` (default `true`): logs that no run, job, attempt or reused failure
   refers to are deleted, including the old logs left behind by a restart.
   A log is only removed once it is sealed, so live logs are safe.
+- `feed-age` (default `14d`): [event feed](reference.md#event-feed) entries
+  older than this are deleted, except the newest one, so cursors keep working.
 
 `murosadm gc --dry-run` prints what a pass would delete; `murosadm gc` runs one.
 

@@ -405,6 +405,7 @@ async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result
         optional: false,
         artifacts: Vec::new(),
         secrets: Vec::new(),
+        function: false,
     };
     let jobs = [
         job("shell", Some(".#ci"), &[]),

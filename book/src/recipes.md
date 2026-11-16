@@ -198,6 +198,52 @@ private `/tmp`, a read-only system, network access and the worker's memory and
 task limits. The workspace and the user disappear when the job ends. The job's
 output streams to its log like a build log.
 
+### Run functions
+
+`run` may also be a Lua function. It runs on the worker, inside the same
+sandbox, with a `step` table:
+
+```lua
+local muros = require("muros")
+muros.job { name = "test", shell = ".#ci", run = "cargo test --locked" }
+muros.job {
+    name = "release",
+    needs = { "test" },
+    shell = ".#ci",
+    secrets = { "SIGNING_KEY" },
+    run = function(step)
+        step.group("build", function()
+            step.sh("cargo build --release --locked")
+        end)
+        local version = step.capture("cargo pkgid | cut -d# -f2")
+        step.set("version", version)
+        step.artifact("dist", { "target/release/app" })
+        step.emit("release", { tag = muros.context.tag, version = version })
+    end,
+}
+```
+
+| `step.` | Meaning |
+|---|---|
+| `sh(script, opts)` | Runs bash in the job environment with `set -euo pipefail`. A non-zero exit raises; with `opts.check = false` it returns `{ code = n }` instead. `opts.cwd` is relative to the checkout and `opts.env` adds variables. |
+| `run(argv, opts)` | The same, without a shell: `step.run({ "cargo", "test" })`. |
+| `capture(script, opts)` | Like `sh`, returning stdout with surrounding whitespace removed, at most 1 MiB. |
+| `group(name, fn)` | Marks a section in the log, with its duration. |
+| `env` | A table of variables applied to every later command. |
+| `context` | A read-only copy of `muros.context`. |
+| `workspace` | The checkout's path. |
+| `needs.NAME` | `{ status, outputs, artifacts }` for each entry in `needs`. `artifacts` is the path of the job's unpacked artifacts, if any. |
+| `set(key, value)` | Stores a string output, at most 64 KiB in all, that dependents read through `step.needs.NAME.outputs`. |
+| `artifact(name, patterns)` | Adds the matching files under `NAME/` in the job's artifact archive. |
+| `secret(name)`, `secret_file(name)` | A granted secret's value, or the path of its 0600 file. |
+| `emit(event, data)` | Publishes a message to the [event feed](reference.md#event-feed) when the job succeeds. `event` matches `[a-z0-9.-]{1,64}`, `data` is a table of at most 64 KiB, and a job may emit 100 messages. Data containing a granted secret's value is rejected. |
+
+A raise anywhere fails the job, and the error carries the `.muros.lua` line.
+Lua running in the job can start commands only through `step`. The worker
+evaluates `.muros.lua` again with the run's recorded context and checks that it
+registers the same job as the plan did. A difference fails the job with
+"configuration is not deterministic".
+
 ## Schedules and inputs
 
 ```lua

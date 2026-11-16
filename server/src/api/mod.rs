@@ -9,6 +9,7 @@ use axum::{
 
 pub(crate) mod builders;
 pub(crate) mod control;
+pub(crate) mod feed;
 pub(crate) mod isolation;
 mod logs;
 pub(crate) mod repo_settings;
@@ -41,6 +42,7 @@ pub enum ApiError {
     NotFound,
     BadRequest(String),
     Conflict,
+    Gone(String),
     Internal(anyhow::Error),
 }
 
@@ -83,6 +85,7 @@ impl IntoResponse for ApiError {
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::Conflict => (StatusCode::CONFLICT, "already exists".into()),
+            Self::Gone(message) => (StatusCode::GONE, message),
             Self::Internal(error) => {
                 tracing::error!(%error, "request failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
@@ -104,6 +107,7 @@ pub fn router(state: AppState) -> Router {
         .merge(repo_settings::routes())
         .merge(isolation::routes())
         .merge(secrets::routes())
+        .merge(feed::routes())
         .route("/health", get(health))
         .route("/api/v1/health", get(health))
         .route("/api/v1/repos", get(repos).post(add_repo))

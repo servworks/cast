@@ -108,3 +108,25 @@ entity!(secret, "secret", {
     created_at: i64,
 });
 entity!(worker_policy, "worker_policy", { trusted: bool, labels: Json });
+entity!(run_context, "run_context", { context: Json });
+
+pub mod feed {
+    use sea_orm::entity::prelude::*;
+    use serde::Serialize;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
+    #[sea_orm(table_name = "feed")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub seq: i64,
+        pub repo_id: String,
+        pub run_id: Option<String>,
+        pub kind: String,
+        pub data: Json,
+        pub created_at: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}

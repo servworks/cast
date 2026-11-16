@@ -1,5 +1,5 @@
 pub mod jobs;
-mod recipe_plan;
+pub(crate) mod recipe_plan;
 
 const ERROR_BYTES: usize = 16 * 1024;
 

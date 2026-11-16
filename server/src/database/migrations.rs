@@ -41,6 +41,7 @@ impl MigratorTrait for Migrator {
             Box::new(QueryIndexes),
             Box::new(RunLocks),
             Box::new(JobPolicy),
+            Box::new(CiFeed),
         ]
     }
 }
@@ -104,6 +105,51 @@ impl MigrationTrait for BuildAttempts {
         manager
             .drop_table(Table::drop().table(Alias::new("build_attempt")).to_owned())
             .await
+    }
+}
+
+struct CiFeed;
+impl MigrationName for CiFeed {
+    fn name(&self) -> &str {
+        "m0020_ci_feed"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for CiFeed {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let mut context = frozen::run_context();
+        context.foreign_key(
+            ForeignKey::create()
+                .from(Alias::new("run_context"), Alias::new("id"))
+                .to(Alias::new("run"), Alias::new("id"))
+                .on_delete(ForeignKeyAction::Cascade),
+        );
+        manager.create_table(context).await?;
+        let mut feed = frozen::feed();
+        feed.foreign_key(
+            ForeignKey::create()
+                .from(Alias::new("feed"), Alias::new("repo_id"))
+                .to(Alias::new("repo"), Alias::new("id"))
+                .on_delete(ForeignKeyAction::Cascade),
+        );
+        manager.create_table(feed).await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("feed_created_lookup")
+                    .table(Alias::new("feed"))
+                    .col(Alias::new("created_at"))
+                    .to_owned(),
+            )
+            .await
+    }
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for table in ["feed", "run_context"] {
+            manager
+                .drop_table(Table::drop().table(Alias::new(table)).to_owned())
+                .await?;
+        }
+        Ok(())
     }
 }
 

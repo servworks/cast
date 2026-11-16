@@ -1314,3 +1314,86 @@ async fn dispatch_validates_inputs_and_starts_one_run_per_input_set() -> Result<
     assert_eq!(given, ["120", "60"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()> {
+    use muros_server::database::{self, entities::run};
+    let (_root, state) = app().await?;
+    let mut parents = Vec::new();
+    for owner in ["team", "other"] {
+        let repository = database::add_repo(
+            &state.db,
+            serde_json::from_value(json!({"url":format!("https://example.org/{owner}/project"), "owner":owner, "name":"project"}))?,
+            "fixture",
+        )
+        .await?;
+        let id = muros_server::pipeline::enqueue(&state, &repository.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        parents.push(run::Entity::find_by_id(&id).one(&state.db).await?.unwrap());
+    }
+    let read = Permissions {
+        read: true,
+        ..Default::default()
+    };
+    let (token, _) = issue(&state, "team/*", read).await?;
+    let app = router(state.clone());
+    let get = |path: String, token: Option<String>| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(request("GET", &path, token.as_deref(), json!({})))
+                .await?;
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await?)?;
+            Ok::<_, anyhow::Error>((status, body))
+        }
+    };
+    assert_eq!(
+        get("/api/v1/feed".into(), None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for parent in &parents {
+        let mut data = serde_json::Map::new();
+        data.insert("job".into(), json!("deploy"));
+        muros_server::feed::append(&state, parent, "emit", data).await?;
+    }
+    let (status, page) = get("/api/v1/feed".into(), Some(token.clone())).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    let event = &page["events"][0];
+    assert_eq!(event["repo"], "team/project");
+    assert_eq!(event["kind"], "emit");
+    assert_eq!(event["job"], "deploy");
+    assert_eq!(event["commit"], "a".repeat(40));
+    assert_eq!(page["cursor"], 2);
+    let waiting = tokio::spawn(get(
+        "/api/v1/feed?after=2&wait=10s".into(),
+        Some(token.clone()),
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    muros_server::feed::append(&state, &parents[0], "job.finished", Default::default()).await?;
+    let (_, page) = waiting.await??;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(page["events"][0]["kind"], "job.finished");
+    assert_eq!(page["cursor"], 3);
+    let (_, page) = get("/api/v1/feed?after=3".into(), Some(token.clone())).await?;
+    assert!(page["events"].as_array().unwrap().is_empty());
+    assert_eq!(page["cursor"], 3);
+    muros_server::feed::append(&state, &parents[0], "run.finished", Default::default()).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(muros_server::feed::expire(&state, Duration::ZERO).await?, 3);
+    assert_eq!(
+        get("/api/v1/feed?after=1".into(), Some(token.clone()))
+            .await?
+            .0,
+        StatusCode::GONE
+    );
+    assert_eq!(
+        get("/api/v1/feed?after=3".into(), Some(token)).await?.1["cursor"],
+        4
+    );
+    Ok(())
+}

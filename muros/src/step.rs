@@ -1,18 +1,30 @@
 use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    ffi::OsString,
+    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
+    rc::Rc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value as Json;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
+    sync::mpsc,
 };
 
-use crate::job_protocol::{self, Frame};
+use crate::{
+    job_protocol::{self, Frame, LuaJob},
+    recipes::runtime::{self, Program},
+};
 
 const CERTIFICATES: &str = "/etc/ssl/certs/ca-certificates.crt";
+const CAPTURE_BYTES: usize = 1024 * 1024;
 
 pub fn validate_environment(path: &str, store: &Path) -> Result<PathBuf> {
     let name = path
@@ -37,6 +49,20 @@ pub fn validate_environment(path: &str, store: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn variables(workspace: &Path) -> Vec<(&'static str, OsString)> {
+    let mut variables = vec![
+        ("HOME", workspace.join("home").into_os_string()),
+        ("TMPDIR", workspace.join("tmp").into_os_string()),
+        ("MUROS_WORKSPACE", workspace.join("source").into_os_string()),
+        ("MUROS_SECRETS", workspace.join("secrets").into_os_string()),
+    ];
+    if Path::new(CERTIFICATES).exists() {
+        variables.push(("SSL_CERT_FILE", CERTIFICATES.into()));
+        variables.push(("NIX_SSL_CERT_FILE", CERTIFICATES.into()));
+    }
+    variables
+}
+
 fn command(environment: &Path, workspace: &Path, script: &str, args: &[&Path]) -> Command {
     let mut command = Command::new(environment.join("shell"));
     command
@@ -46,29 +72,26 @@ fn command(environment: &Path, workspace: &Path, script: &str, args: &[&Path]) -
         .arg(environment)
         .args(args)
         .env_clear()
-        .env("HOME", workspace.join("home"))
-        .env("TMPDIR", workspace.join("tmp"))
-        .env("MUROS_WORKSPACE", workspace.join("source"))
+        .envs(variables(workspace))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    if Path::new(CERTIFICATES).exists() {
-        command
-            .env("SSL_CERT_FILE", CERTIFICATES)
-            .env("NIX_SSL_CERT_FILE", CERTIFICATES);
-    }
     command
 }
 
 fn kill(child: &tokio::process::Child) {
     if let Some(id) = child.id() {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(id as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+        kill_group(id as i32);
     }
+}
+
+fn kill_group(id: i32) {
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(id),
+        nix::sys::signal::Signal::SIGKILL,
+    );
 }
 
 pub async fn serve(
@@ -88,39 +111,15 @@ pub async fn serve(
     job_protocol::write(&mut output, &frame, b"").await
 }
 
-async fn run(
-    input: &mut (impl AsyncRead + Unpin),
-    output: &mut (impl AsyncWrite + Unpin),
-    workspace: &Path,
-    store: &Path,
-) -> Result<Option<i32>> {
-    let (frame, _) = job_protocol::read(input)
+async fn expect(input: &mut (impl AsyncRead + Unpin), kind: &str) -> Result<(Frame, Vec<u8>)> {
+    job_protocol::read(input)
         .await?
-        .context("the server sent no job specification")?;
-    let Frame::Spec {
-        version,
-        job,
-        script,
-        environment,
-        timeout_seconds,
-        inputs,
-        artifacts,
-        secrets,
-    } = frame
-    else {
-        bail!("the first job frame must be a specification");
-    };
-    ensure!(
-        version == job_protocol::VERSION,
-        "job protocol {version} is not supported; this worker speaks {}",
-        job_protocol::VERSION
-    );
-    let environment = validate_environment(&environment, store)?;
-    for directory in ["source", "home", "tmp", "secrets"] {
-        tokio::fs::create_dir_all(workspace.join(directory)).await?;
-    }
-    for (name, value) in &secrets {
-        use std::os::unix::fs::OpenOptionsExt;
+        .with_context(|| format!("the server closed the session before sending {kind}"))
+}
+
+fn write_secrets(workspace: &Path, secrets: &BTreeMap<String, String>) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    for (name, value) in secrets {
         ensure!(
             !name.is_empty()
                 && name
@@ -135,6 +134,53 @@ async fn run(
             .open(workspace.join("secrets").join(name))?;
         std::io::Write::write_all(&mut file, value.as_bytes())?;
     }
+    Ok(())
+}
+
+async fn run(
+    input: &mut (impl AsyncRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    workspace: &Path,
+    store: &Path,
+) -> Result<Option<i32>> {
+    let (frame, script) = expect(input, "a job specification").await?;
+    let Frame::Spec {
+        version,
+        job,
+        environment,
+        timeout_seconds,
+        inputs,
+        artifacts,
+        lua,
+    } = frame
+    else {
+        bail!("the first job frame must be a specification");
+    };
+    ensure!(
+        version == job_protocol::VERSION,
+        "job protocol {version} is not supported; this worker speaks {}",
+        job_protocol::VERSION
+    );
+    let script = String::from_utf8(script).context("job script is not UTF-8")?;
+    let secrets: BTreeMap<String, String> = match expect(input, "secrets").await? {
+        (Frame::Secrets, payload) => serde_json::from_slice(&payload).context("invalid secrets")?,
+        (other, _) => bail!("expected secrets, got {other:?}"),
+    };
+    let context: Option<LuaJob> = if lua {
+        match expect(input, "the Lua context").await? {
+            (Frame::Context, payload) => {
+                Some(serde_json::from_slice(&payload).context("invalid Lua context")?)
+            }
+            (other, _) => bail!("expected the Lua context, got {other:?}"),
+        }
+    } else {
+        None
+    };
+    let environment = validate_environment(&environment, store)?;
+    for directory in ["source", "home", "tmp", "secrets", "upload"] {
+        tokio::fs::create_dir_all(workspace.join(directory)).await?;
+    }
+    write_secrets(workspace, &secrets)?;
     let source = workspace.join("source");
     receive(input, &environment, workspace, &source, true).await?;
     for name in &inputs {
@@ -143,29 +189,80 @@ async fn run(
         tokio::fs::create_dir_all(&target).await?;
         receive(input, &environment, workspace, &target, false).await?;
     }
-    let path = workspace.join("script.sh");
-    tokio::fs::write(&path, &script).await?;
     job_protocol::write(
         output,
         &Frame::Log,
         format!("[muros: running job {job}]\n").as_bytes(),
     )
     .await?;
+    let timeout = Duration::from_secs(timeout_seconds);
+    let code = match context {
+        Some(context) => {
+            let session = Session {
+                job,
+                environment: environment.clone(),
+                workspace: workspace.to_owned(),
+                secrets,
+                timeout,
+            };
+            lua_job(input, output, session, context).await?;
+            Some(0)
+        }
+        None => {
+            shell_job(
+                input,
+                output,
+                &environment,
+                workspace,
+                &script,
+                &secrets,
+                timeout,
+            )
+            .await?
+        }
+    };
+    let staged = workspace.join("upload");
+    let has_staged = std::fs::read_dir(&staged)?.next().is_some();
+    if code == Some(0) && (!artifacts.is_empty() || has_staged) {
+        upload(
+            output,
+            &environment,
+            workspace,
+            &source,
+            &artifacts,
+            &staged,
+        )
+        .await?;
+    }
+    Ok(code)
+}
+
+async fn shell_job(
+    input: &mut (impl AsyncRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    environment: &Path,
+    workspace: &Path,
+    script: &str,
+    secrets: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<Option<i32>> {
+    let source = workspace.join("source");
+    let path = workspace.join("script.sh");
+    tokio::fs::write(&path, script).await?;
     let mut child = command(
-        &environment,
+        environment,
         workspace,
         "cd \"$2\"; set -euo pipefail; source \"$3\"",
         &[&source, &path],
     )
-    .envs(&secrets)
-    .env("MUROS_SECRETS", workspace.join("secrets"))
+    .envs(secrets)
     .spawn()?;
     drop(child.stdin.take());
     let mut stdout = child.stdout.take().context("job stdout")?;
     let mut stderr = child.stderr.take().context("job stderr")?;
     let (mut out, mut err) = ([0; 16 * 1024], [0; 16 * 1024]);
     let (mut out_open, mut err_open) = (true, true);
-    let deadline = tokio::time::sleep(Duration::from_secs(timeout_seconds));
+    let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     let mut status = None;
     while out_open || err_open || status.is_none() {
@@ -179,17 +276,337 @@ async fn run(
                     Some((other, _)) => bail!("unexpected frame while the job runs: {other:?}"),
                 }
             }
-            _ = &mut deadline => { kill(&child); bail!("job timed out after {timeout_seconds}s"); }
+            _ = &mut deadline => { kill(&child); bail!("job timed out after {}s", timeout.as_secs()); }
         };
         if !bytes.is_empty() {
             job_protocol::write(output, &Frame::Log, &bytes).await?;
         }
     }
-    let code = status.and_then(|status| status.code());
-    if code == Some(0) && !artifacts.is_empty() {
-        upload(output, &environment, workspace, &source, &artifacts).await?;
+    Ok(status.and_then(|status| status.code()))
+}
+
+enum Event {
+    Log(Vec<u8>),
+    Output(String, String),
+    Emit(String, Vec<u8>),
+}
+
+#[derive(Default)]
+struct Stop {
+    reason: Mutex<Option<String>>,
+    group: Mutex<Option<i32>>,
+}
+
+impl Stop {
+    fn stop(&self, reason: String) {
+        self.reason
+            .lock()
+            .expect("stop reason")
+            .get_or_insert(reason);
+        if let Some(group) = *self.group.lock().expect("stop group") {
+            kill_group(group);
+        }
     }
-    Ok(code)
+
+    fn reason(&self) -> Option<String> {
+        self.reason.lock().expect("stop reason").clone()
+    }
+}
+
+struct Session {
+    job: String,
+    environment: PathBuf,
+    workspace: PathBuf,
+    secrets: BTreeMap<String, String>,
+    timeout: Duration,
+}
+
+struct Worker {
+    environment: PathBuf,
+    workspace: PathBuf,
+    secrets: BTreeMap<String, String>,
+    events: mpsc::Sender<Event>,
+    stop: Arc<Stop>,
+    output_bytes: Cell<usize>,
+    emits: Cell<usize>,
+}
+
+fn pump(mut reader: impl Read, events: mpsc::Sender<Event>, capture: bool) -> (Vec<u8>, bool) {
+    let (mut captured, mut overflow) = (Vec::new(), false);
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        if capture {
+            if captured.len() + count > CAPTURE_BYTES {
+                overflow = true;
+            } else {
+                captured.extend_from_slice(&buffer[..count]);
+            }
+        } else if events
+            .blocking_send(Event::Log(buffer[..count].to_vec()))
+            .is_err()
+        {
+            break;
+        }
+    }
+    (captured, overflow)
+}
+
+impl Worker {
+    fn spawn(
+        &self,
+        script: &str,
+        cwd: &Path,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        capture: bool,
+    ) -> Result<(i32, Vec<u8>)> {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let names: Vec<&str> = env
+            .keys()
+            .chain(self.secrets.keys())
+            .map(String::as_str)
+            .collect();
+        let restore = if names.is_empty() {
+            String::new()
+        } else {
+            format!("__muros_saved=$(declare -px {}); ", names.join(" "))
+        };
+        let reapply = if names.is_empty() {
+            ""
+        } else {
+            "eval \"$__muros_saved\"; unset __muros_saved; "
+        };
+        let mut command = std::process::Command::new(self.environment.join("shell"));
+        command
+            .arg("-c")
+            .arg(format!(
+                "{restore}source \"$1/rc.sh\"; {reapply}cd \"$2\"; {script}"
+            ))
+            .arg("muros-step")
+            .arg(&self.environment)
+            .arg(cwd)
+            .args(args)
+            .env_clear()
+            .envs(variables(&self.workspace))
+            .envs(&self.secrets)
+            .envs(env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        let mut child = command.spawn()?;
+        *self.stop.group.lock().expect("stop group") = Some(child.id() as i32);
+        if self.stop.reason().is_some() {
+            kill_group(child.id() as i32);
+        }
+        let stdout = child.stdout.take().context("command stdout")?;
+        let stderr = child.stderr.take().context("command stderr")?;
+        let (events, errors) = (self.events.clone(), self.events.clone());
+        let out = std::thread::spawn(move || pump(stdout, events, capture));
+        let err = std::thread::spawn(move || pump(stderr, errors, false));
+        let status = child.wait();
+        *self.stop.group.lock().expect("stop group") = None;
+        let (captured, overflow) = out
+            .join()
+            .map_err(|_| anyhow::anyhow!("stdout reader panicked"))?;
+        let _ = err.join();
+        let status = status?;
+        ensure!(!overflow, "captured output exceeds 1 MiB");
+        let code = status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+        Ok((code, captured))
+    }
+}
+
+impl runtime::Host for Worker {
+    fn command(&self, command: runtime::Command) -> Result<(i32, Vec<u8>)> {
+        let source = self.workspace.join("source");
+        let cwd = match &command.cwd {
+            Some(cwd) => source.join(cwd),
+            None => source,
+        };
+        match command.program {
+            Program::Script(script) => self.spawn(
+                "set -euo pipefail; eval \"$3\"",
+                &cwd,
+                &[script],
+                &command.env,
+                command.capture,
+            ),
+            Program::Argv(argv) => self.spawn(
+                "exec \"${@:3}\"",
+                &cwd,
+                &argv,
+                &command.env,
+                command.capture,
+            ),
+        }
+    }
+
+    fn log(&self, text: &str) {
+        let _ = self
+            .events
+            .blocking_send(Event::Log(text.as_bytes().to_vec()));
+    }
+
+    fn output(&self, key: &str, value: &str) -> Result<()> {
+        job_protocol::validate_output(key)?;
+        let total = self.output_bytes.get() + key.len() + value.len();
+        ensure!(
+            total <= job_protocol::OUTPUT_BYTES,
+            "step.set outputs exceed 64 KiB in total"
+        );
+        self.output_bytes.set(total);
+        self.events
+            .blocking_send(Event::Output(key.into(), value.into()))
+            .map_err(|_| anyhow::anyhow!("the job session closed"))
+    }
+
+    fn emit(&self, event: &str, data: &Json) -> Result<()> {
+        job_protocol::validate_event(event)?;
+        ensure!(
+            self.emits.get() < job_protocol::EMIT_COUNT,
+            "a job may emit at most {} events",
+            job_protocol::EMIT_COUNT
+        );
+        let payload = serde_json::to_vec(data)?;
+        ensure!(
+            payload.len() <= job_protocol::EMIT_BYTES,
+            "step.emit data exceeds 64 KiB"
+        );
+        self.emits.set(self.emits.get() + 1);
+        self.events
+            .blocking_send(Event::Emit(event.into(), payload))
+            .map_err(|_| anyhow::anyhow!("the job session closed"))
+    }
+
+    fn artifact(&self, name: &str, patterns: &[String]) -> Result<()> {
+        let target = self.workspace.join("upload").join(name);
+        std::fs::create_dir_all(&target)?;
+        let mut args = vec![target.to_string_lossy().into_owned()];
+        args.extend(patterns.iter().cloned());
+        let (code, _) = self.spawn(
+            "shopt -s globstar nullglob; files=(); for pattern in \"${@:4}\"; do files+=($pattern); done; [ ${#files[@]} -gt 0 ] || { echo \"no files match the patterns of artifact ${3##*/}\" >&2; exit 1; }; cp -a --parents -- \"${files[@]}\" \"$3\"",
+            &self.workspace.join("source"),
+            &args,
+            &BTreeMap::new(),
+            false,
+        )?;
+        ensure!(code == 0, "step.artifact {name} failed with code {code}");
+        Ok(())
+    }
+
+    fn interrupted(&self) -> Option<String> {
+        self.stop.reason()
+    }
+}
+
+async fn lua_job(
+    input: &mut (impl AsyncRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    session: Session,
+    context: LuaJob,
+) -> Result<()> {
+    let (sender, mut events) = mpsc::channel(64);
+    let stop = Arc::new(Stop::default());
+    let timeout = session.timeout;
+    let shared = stop.clone();
+    let mut task = tokio::task::spawn_blocking(move || -> Result<()> {
+        let source = session.workspace.join("source");
+        let loaded = runtime::load(
+            &source,
+            &context.source,
+            &context.context,
+            &context.system,
+            &context.limits,
+            &session.job,
+        )?;
+        ensure!(
+            loaded.spec.digest()? == context.digest,
+            "the configuration is not deterministic: job {} re-evaluated differently on the worker",
+            session.job
+        );
+        let mut needs = serde_json::Map::new();
+        for (name, need) in &context.needs {
+            let artifacts = source.join(".muros/needs").join(name);
+            needs.insert(
+                name.clone(),
+                serde_json::json!({
+                    "status": need.status,
+                    "outputs": need.outputs,
+                    "artifacts": artifacts.is_dir().then(|| artifacts.to_string_lossy().into_owned()),
+                }),
+            );
+        }
+        let step = runtime::Step {
+            workspace: source.to_string_lossy().into_owned(),
+            needs: Json::Object(needs),
+            secrets: session.secrets.clone(),
+            secret_files: session
+                .workspace
+                .join("secrets")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let host = Rc::new(Worker {
+            environment: session.environment,
+            workspace: session.workspace,
+            secrets: session.secrets,
+            events: sender,
+            stop: shared,
+            output_bytes: Cell::new(0),
+            emits: Cell::new(0),
+        });
+        runtime::run(loaded, step, host)
+    });
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let (mut listening, mut timed_out, mut open) = (true, false, true);
+    loop {
+        tokio::select! {
+            event = events.recv(), if open => match event {
+                Some(event) => send(output, event).await?,
+                None => open = false,
+            },
+            joined = &mut task => {
+                while let Ok(event) = events.try_recv() {
+                    send(output, event).await?;
+                }
+                return joined.context("the Lua job thread failed")?;
+            }
+            frame = job_protocol::read(input), if listening => match frame? {
+                Some((Frame::Cancel, _)) | None => {
+                    listening = false;
+                    stop.stop("job cancelled".into());
+                }
+                Some((other, _)) => {
+                    stop.stop("unexpected frame".into());
+                    bail!("unexpected frame while the job runs: {other:?}");
+                }
+            },
+            _ = &mut deadline, if !timed_out => {
+                timed_out = true;
+                stop.stop(format!("job timed out after {}s", timeout.as_secs()));
+            }
+        }
+    }
+}
+
+async fn send(output: &mut (impl AsyncWrite + Unpin), event: Event) -> Result<()> {
+    match event {
+        Event::Log(bytes) => job_protocol::write(output, &Frame::Log, &bytes).await,
+        Event::Output(key, value) => {
+            job_protocol::write(output, &Frame::Output { key }, value.as_bytes()).await
+        }
+        Event::Emit(event, data) => {
+            job_protocol::write(output, &Frame::Emit { event }, &data).await
+        }
+    }
 }
 
 async fn receive(
@@ -238,25 +655,26 @@ pub fn validate_pattern(pattern: &str) -> Result<()> {
     Ok(())
 }
 
+const ARCHIVE: &str = "shopt -s globstar nullglob; cd \"$2\"; args=(-C \"$2\"); count=0; \
+for pattern in \"${@:4}\"; do for file in $pattern; do args+=(\"--add-file=$file\"); count=$((count + 1)); done; done; \
+if [ $# -ge 4 ] && [ $count -eq 0 ]; then echo 'no files match the artifact patterns' >&2; exit 1; fi; \
+cd \"$3\"; staged=(*); if [ ${#staged[@]} -gt 0 ]; then args+=(-C \"$3\"); for entry in \"${staged[@]}\"; do args+=(\"--add-file=$entry\"); done; fi; \
+exec tar -c \"${args[@]}\"";
+
 async fn upload(
     output: &mut (impl AsyncWrite + Unpin),
     environment: &Path,
     workspace: &Path,
     source: &Path,
     patterns: &[String],
+    staged: &Path,
 ) -> Result<()> {
     for pattern in patterns {
         validate_pattern(pattern)?;
     }
-    let mut args: Vec<&Path> = vec![source];
+    let mut args: Vec<&Path> = vec![source, staged];
     args.extend(patterns.iter().map(Path::new));
-    let mut archive = command(
-        environment,
-        workspace,
-        "cd \"$2\"; shopt -s globstar nullglob; files=(); for pattern in \"${@:3}\"; do files+=($pattern); done; [ ${#files[@]} -gt 0 ] || { echo 'no files match the artifact patterns' >&2; exit 1; }; exec tar -c -- \"${files[@]}\"",
-        &args,
-    )
-    .spawn()?;
+    let mut archive = command(environment, workspace, ARCHIVE, &args).spawn()?;
     drop(archive.stdin.take());
     let mut stdout = archive.stdout.take().context("artifact stdout")?;
     let mut chunk = vec![0; job_protocol::PAYLOAD_LIMIT];
@@ -287,7 +705,20 @@ mod tests {
             .expect("tool in PATH")
     }
 
-    async fn session(script: &str, timeout_seconds: u64) -> Result<(Vec<u8>, Frame, Vec<u8>)> {
+    struct Ran {
+        logs: Vec<u8>,
+        result: Frame,
+        artifact: Vec<u8>,
+        outputs: Vec<(String, String)>,
+        emits: Vec<(String, Json)>,
+    }
+
+    async fn session(
+        script: &str,
+        timeout_seconds: u64,
+        files: &[(&str, &str)],
+        lua: Option<LuaJob>,
+    ) -> Result<Ran> {
         let store = tempfile::tempdir()?;
         let environment = store
             .path()
@@ -303,6 +734,9 @@ mod tests {
         std::os::unix::fs::symlink(which("bash"), environment.join("shell"))?;
         let source = tempfile::tempdir()?;
         std::fs::write(source.path().join("input.txt"), "from-source")?;
+        for (name, content) in files {
+            std::fs::write(source.path().join(name), content)?;
+        }
         let tar = std::process::Command::new(which("tar"))
             .args(["-c", "-C"])
             .arg(source.path())
@@ -318,70 +752,215 @@ mod tests {
         let spec = Frame::Spec {
             version: job_protocol::VERSION,
             job: "test".into(),
-            script: script.into(),
             environment: environment.display().to_string(),
             timeout_seconds,
             inputs: Vec::new(),
             artifacts: vec!["input.txt".into()],
-            secrets: std::collections::BTreeMap::from([("TOKEN".into(), "value-of-token".into())]),
+            lua: lua.is_some(),
         };
-        job_protocol::write(&mut server, &spec, b"").await?;
+        job_protocol::write(&mut server, &spec, script.as_bytes()).await?;
+        let secrets = BTreeMap::from([("TOKEN".to_owned(), "value-of-token".to_owned())]);
+        job_protocol::write(&mut server, &Frame::Secrets, &serde_json::to_vec(&secrets)?).await?;
+        if let Some(lua) = &lua {
+            job_protocol::write(&mut server, &Frame::Context, &serde_json::to_vec(lua)?).await?;
+        }
         for chunk in tar.stdout.chunks(1000) {
             job_protocol::write(&mut server, &Frame::Source, chunk).await?;
         }
         job_protocol::write(&mut server, &Frame::Source, b"").await?;
-        let mut logs = Vec::new();
-        let mut artifact = Vec::new();
+        let mut ran = Ran {
+            logs: Vec::new(),
+            result: Frame::Cancel,
+            artifact: Vec::new(),
+            outputs: Vec::new(),
+            emits: Vec::new(),
+        };
         loop {
             let (frame, payload) = job_protocol::read(&mut server).await?.context("closed")?;
             match frame {
-                Frame::Log => logs.extend(payload),
-                Frame::Artifact => artifact.extend(payload),
+                Frame::Log => ran.logs.extend(payload),
+                Frame::Artifact => ran.artifact.extend(payload),
+                Frame::Output { key } => ran.outputs.push((key, String::from_utf8(payload)?)),
+                Frame::Emit { event } => ran.emits.push((event, serde_json::from_slice(&payload)?)),
                 result @ Frame::Result { .. } => {
                     runtime.await??;
-                    return Ok((logs, result, artifact));
+                    ran.result = result;
+                    return Ok(ran);
                 }
                 other => bail!("unexpected {other:?}"),
             }
         }
     }
 
+    fn listing(artifact: &[u8]) -> Result<Vec<String>> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("artifact.tar"), artifact)?;
+        let names = std::process::Command::new(which("tar"))
+            .arg("-tf")
+            .arg(directory.path().join("artifact.tar"))
+            .output()?;
+        let mut names: Vec<String> = String::from_utf8(names.stdout)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
     #[tokio::test]
     async fn jobs_run_in_their_environment_and_report_exit_codes() -> Result<()> {
-        let (logs, result, artifact) =
-            session("cat input.txt; echo \" $GREETING\"; echo oops >&2; test \"$TOKEN\" = value-of-token; test \"$(cat \"$MUROS_SECRETS/TOKEN\")\" = value-of-token; test \"$(stat -c %a \"$MUROS_SECRETS/TOKEN\")\" = 600", 30).await?;
-        let text = String::from_utf8(logs)?;
+        let ran = session("cat input.txt; echo \" $GREETING\"; echo oops >&2; test \"$TOKEN\" = value-of-token; test \"$(cat \"$MUROS_SECRETS/TOKEN\")\" = value-of-token; test \"$(stat -c %a \"$MUROS_SECRETS/TOKEN\")\" = 600", 30, &[], None).await?;
+        let text = String::from_utf8(ran.logs)?;
         assert!(
             text.contains("from-source from-env") && text.contains("oops"),
             "{text}"
         );
         assert_eq!(
-            result,
+            ran.result,
             Frame::Result {
                 code: Some(0),
                 error: None
             }
         );
-        let listing = tempfile::tempdir()?;
-        std::fs::write(listing.path().join("artifact.tar"), &artifact)?;
-        let names = std::process::Command::new(which("tar"))
-            .arg("-tf")
-            .arg(listing.path().join("artifact.tar"))
-            .output()?;
-        assert_eq!(String::from_utf8(names.stdout)?.trim(), "input.txt");
-        let (_, result, artifact) = session("false; echo unreachable", 30).await?;
-        assert!(artifact.is_empty());
+        assert_eq!(listing(&ran.artifact)?, ["input.txt"]);
+        let ran = session("false; echo unreachable", 30, &[], None).await?;
+        assert!(ran.artifact.is_empty());
         assert_eq!(
-            result,
+            ran.result,
             Frame::Result {
                 code: Some(1),
                 error: None
             }
         );
-        let (_, result, _) = session("sleep 30", 1).await?;
+        let ran = session("sleep 30", 1, &[], None).await?;
         assert!(
-            matches!(result, Frame::Result { code: None, error: Some(ref error) } if error.contains("timed out")),
-            "{result:?}"
+            matches!(ran.result, Frame::Result { code: None, error: Some(ref error) } if error.contains("timed out")),
+            "{:?}",
+            ran.result
+        );
+        Ok(())
+    }
+
+    const LUA: &str = r#"local muros = require("muros")
+muros.job {
+    name = "test",
+    secrets = { "TOKEN" },
+    artifacts = { "input.txt" },
+    run = function(step)
+        step.env.EXTRA = "from-step-env"
+        step.group("compile", function()
+            step.sh("echo \"$GREETING $EXTRA\"")
+        end)
+        assert(step.capture("cat input.txt") == "from-source")
+        step.run({ "bash", "-c", "echo argv-$0", "ok" })
+        assert(step.sh("exit 4", { check = false }).code == 4)
+        assert(step.secret("TOKEN") == "value-of-token")
+        assert(step.capture("cat " .. step.secret_file("TOKEN")) == "value-of-token")
+        assert(step.context.branch == "main" and step.context.event == "push")
+        step.set("version", "1.2.3")
+        step.artifact("dist", { "input.txt" })
+        step.emit("release", { tag = "v1" })
+        if muros.files.exists("fail") then
+            step.sh("false")
+        end
+        if muros.files.exists("spin") then
+            while true do end
+        end
+    end,
+}
+"#;
+
+    fn planned(files: &[(&str, &str)]) -> Result<LuaJob> {
+        let source = tempfile::tempdir()?;
+        std::fs::write(source.path().join(".muros.lua"), LUA)?;
+        for (name, content) in files {
+            std::fs::write(source.path().join(name), content)?;
+        }
+        let context = crate::recipes::RunContext {
+            branch: "main".into(),
+            default_branch: "main".into(),
+            commit: "a".repeat(40),
+            event: "push".into(),
+            ..Default::default()
+        };
+        let report = crate::recipes::evaluate(
+            source.path(),
+            ".muros.lua",
+            &context,
+            &crate::recipes::Limits::default(),
+        );
+        let plan = report.plan.with_context(|| format!("{:?}", report.error))?;
+        let spec = crate::repo_config::RepoConfig::from_snapshot(plan)?
+            .jobs
+            .unwrap_or_default()
+            .remove(0);
+        assert!(spec.function && spec.secrets == ["TOKEN"]);
+        Ok(LuaJob {
+            source: ".muros.lua".into(),
+            context,
+            digest: spec.digest()?,
+            system: crate::recipes::native_system(),
+            limits: crate::recipes::Limits::default(),
+            needs: BTreeMap::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn lua_jobs_run_their_function_with_the_step_api() -> Result<()> {
+        let files = [(".muros.lua", LUA)];
+        let ran = session("", 30, &files, Some(planned(&files)?)).await?;
+        let text = String::from_utf8(ran.logs)?;
+        assert_eq!(
+            ran.result,
+            Frame::Result {
+                code: Some(0),
+                error: None
+            },
+            "{text}"
+        );
+        assert!(text.contains("[muros: begin compile]"), "{text}");
+        assert!(text.contains("from-env from-step-env"), "{text}");
+        assert!(text.contains("argv-ok"), "{text}");
+        assert!(text.contains("[muros: end compile after"), "{text}");
+        assert_eq!(ran.outputs, [("version".to_owned(), "1.2.3".to_owned())]);
+        assert_eq!(
+            ran.emits,
+            [("release".to_owned(), serde_json::json!({"tag": "v1"}))]
+        );
+        assert_eq!(
+            listing(&ran.artifact)?,
+            ["dist/", "dist/input.txt", "input.txt"]
+        );
+
+        let files = [(".muros.lua", LUA), ("fail", "")];
+        let ran = session("", 30, &files, Some(planned(&files)?)).await?;
+        let Frame::Result {
+            error: Some(error), ..
+        } = &ran.result
+        else {
+            panic!("{:?}", ran.result);
+        };
+        assert!(
+            error.contains(".muros.lua:") && error.contains("step.sh exited with code 1"),
+            "{error}"
+        );
+        assert!(ran.artifact.is_empty());
+
+        let mut changed = planned(&files)?;
+        changed.digest = "0".repeat(64);
+        let ran = session("", 30, &files, Some(changed)).await?;
+        assert!(
+            matches!(&ran.result, Frame::Result { error: Some(error), .. } if error.contains("not deterministic")),
+            "{:?}",
+            ran.result
+        );
+
+        let files = [(".muros.lua", LUA), ("spin", "")];
+        let ran = session("", 1, &files, Some(planned(&files)?)).await?;
+        assert!(
+            matches!(&ran.result, Frame::Result { error: Some(error), .. } if error.contains("timed out")),
+            "{:?}",
+            ran.result
         );
         Ok(())
     }
