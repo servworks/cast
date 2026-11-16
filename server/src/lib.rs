@@ -36,6 +36,8 @@ pub struct AppState {
     pub(crate) oidc_limit: Arc<tokio::sync::Semaphore>,
     pub(crate) hook_limit: Arc<tokio::sync::Semaphore>,
     pub(crate) hook_bodies: Arc<tokio::sync::Semaphore>,
+    pub(crate) log_streams: Arc<tokio::sync::Semaphore>,
+    pub(crate) admin_log_streams: Arc<tokio::sync::Semaphore>,
     pub(crate) source_locks: Arc<pipeline::SourceLocks>,
     pub(crate) status_dispatch: Arc<tokio::sync::Mutex<()>>,
     pub(crate) forge_client: reqwest::Client,
@@ -56,6 +58,7 @@ impl AppState {
         }
         let token_key = config.token_key()?;
         let db = database::connect(&config.database.url).await?;
+        let streams = (config.api.max_log_streams, config.api.admin_log_streams);
         let state = Self {
             config: Arc::new(config),
             db,
@@ -68,6 +71,8 @@ impl AppState {
             oidc_limit: Arc::new(tokio::sync::Semaphore::new(8)),
             hook_limit: Arc::new(tokio::sync::Semaphore::new(8)),
             hook_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
+            log_streams: Arc::new(tokio::sync::Semaphore::new(streams.0)),
+            admin_log_streams: Arc::new(tokio::sync::Semaphore::new(streams.1)),
             source_locks: Arc::default(),
             status_dispatch: Arc::default(),
             forge_client: reqwest::Client::builder()

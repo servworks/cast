@@ -496,6 +496,31 @@ async fn scoped_run_control_and_framed_log_endpoints() -> Result<()> {
             && events.contains("event: done"),
         "{events}"
     );
+    let mut held = Vec::new();
+    for _ in 0..state.config.api.max_log_streams {
+        let response = router
+            .clone()
+            .oneshot(request("GET", "/api/v1/jobs/job/log", None, Value::Null))
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        held.push(response);
+    }
+    let refused = router
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/jobs/job/log/stream",
+            None,
+            Value::Null,
+        ))
+        .await?;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(held);
+    let response = router
+        .clone()
+        .oneshot(request("GET", "/api/v1/jobs/job/log", None, Value::Null))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
     for (token, status) in [
         (None, StatusCode::UNAUTHORIZED),
         (Some(other.as_str()), StatusCode::FORBIDDEN),

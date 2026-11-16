@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use muros::logstore::{Metadata, Writer};
+use muros::logstore::{Metadata, Plan, Writer};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
 use tokio::sync::broadcast;
 
@@ -98,19 +98,17 @@ impl LiveLog {
         self.with(|writer, _| writer.flush()).await
     }
 
-    pub async fn subscribe(self: &Arc<Self>) -> Result<(Snapshot, broadcast::Receiver<Event>)> {
+    pub async fn plan(self: &Arc<Self>) -> Result<(Plan, broadcast::Receiver<Event>)> {
         self.with(|writer, events| {
             let receiver = events.subscribe();
-            let bytes = writer.snapshot()?;
-            Ok((
-                Snapshot {
-                    bytes,
-                    metadata: writer.metadata(),
-                },
-                receiver,
-            ))
+            Ok((writer.plan()?, receiver))
         })
         .await
+    }
+
+    pub async fn subscribe(self: &Arc<Self>) -> Result<(Snapshot, broadcast::Receiver<Event>)> {
+        let (plan, receiver) = self.plan().await?;
+        Ok((materialize(plan).await?, receiver))
     }
 
     pub async fn close(self: &Arc<Self>) -> Result<Metadata> {
@@ -154,17 +152,44 @@ impl Hub {
             .and_then(Weak::upgrade))
     }
 
-    pub async fn snapshot(&self, id: &str, path: &Path) -> Result<Snapshot> {
+    pub async fn plan(
+        &self,
+        id: &str,
+        path: &Path,
+    ) -> Result<(Plan, Option<broadcast::Receiver<Event>>)> {
         if let Some(log) = self.live(id)? {
-            return Ok(log.subscribe().await?.0);
+            let (plan, receiver) = log.plan().await?;
+            return Ok((plan, Some(receiver)));
         }
         let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let (metadata, bytes) = muros::logstore::read(&path).context("reading stored log")?;
-            Ok(Snapshot { metadata, bytes })
+        let plan = tokio::task::spawn_blocking(move || {
+            muros::logstore::plan(&path).context("reading stored log")
         })
-        .await?
+        .await??;
+        Ok((plan, None))
     }
+
+    pub async fn snapshot(&self, id: &str, path: &Path) -> Result<Snapshot> {
+        materialize(self.plan(id, path).await?.0).await
+    }
+}
+
+async fn materialize(plan: Plan) -> Result<Snapshot> {
+    let metadata = plan.metadata.clone();
+    let bytes = tokio::task::spawn_blocking(move || plan.read_all()).await??;
+    Ok(Snapshot { bytes, metadata })
+}
+
+pub fn chunks(plan: Plan) -> tokio::sync::mpsc::Receiver<Result<Vec<u8>>> {
+    let (sender, receiver) = tokio::sync::mpsc::channel(2);
+    tokio::task::spawn_blocking(move || {
+        for chunk in plan.reader() {
+            if sender.blocking_send(chunk).is_err() {
+                break;
+            }
+        }
+    });
+    receiver
 }
 
 #[cfg(test)]

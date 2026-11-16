@@ -85,8 +85,13 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/runs/{id}/forge-status` | GET current owned status-delivery rows |
 | `/runs/{id}/restart`, `/runs/{id}/cancel` | POST controls |
 | `/jobs/{id}/restart` | POST single-attribute restart |
-| `/jobs/{id}/log`, `/runs/{id}/log` | GET raw build/evaluation logs |
+| `/publications/{id}/retry` | POST requeue a failed publication |
+| `/jobs/{id}/log`, `/runs/{id}/log` | GET raw build/evaluation logs, streamed frame by frame |
 | `/jobs/{id}/log/stream`, `/runs/{id}/log/stream` | GET SSE build/evaluation logs |
+
+Log reads, raw and SSE together, are limited to `api.max-log-streams` at once
+(default 32) and return 429 beyond that. Signed-in administrators fall back to a
+separate pool of `api.admin-log-streams` (default 4), so they are never locked out.
 | `/builders` | GET, POST create/replace |
 | `/builders/{name}` | DELETE |
 | `/builders/{name}/check`, `/builders/{name}/hostkey` | POST check/candidate |

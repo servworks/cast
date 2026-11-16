@@ -25,6 +25,7 @@ pub struct Config {
     pub auth: Auth,
     pub token: Token,
     pub forges: BTreeMap<String, crate::forge::Instance>,
+    pub api: Api,
 }
 
 impl Default for Config {
@@ -43,6 +44,22 @@ impl Default for Config {
             auth: Auth::default(),
             token: Token::default(),
             forges: BTreeMap::new(),
+            api: Api::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Api {
+    pub max_log_streams: usize,
+    pub admin_log_streams: usize,
+}
+impl Default for Api {
+    fn default() -> Self {
+        Self {
+            max_log_streams: 32,
+            admin_log_streams: 4,
         }
     }
 }

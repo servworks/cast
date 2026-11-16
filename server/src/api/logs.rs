@@ -2,6 +2,7 @@ use std::{convert::Infallible, path::Path};
 
 use axum::{
     Router,
+    body::Body,
     extract::{Path as ApiPath, State},
     http::header,
     response::{
@@ -14,9 +15,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use sea_orm::EntityTrait;
 use serde_json::json;
 
+use tokio::sync::OwnedSemaphorePermit;
+
 use super::ApiError;
 use crate::{
     AppState,
+    access::Identity,
     database::entities::{job, log, run},
     logs,
 };
@@ -49,83 +53,126 @@ async fn record(state: &AppState, id: String, eval: bool) -> Result<log::Model, 
         .ok_or(ApiError::NotFound)
 }
 
+fn permit(state: &AppState, identity: &Identity) -> Result<OwnedSemaphorePermit, ApiError> {
+    state
+        .log_streams
+        .clone()
+        .try_acquire_owned()
+        .or_else(|_| {
+            if identity.admin {
+                state.admin_log_streams.clone().try_acquire_owned()
+            } else {
+                Err(tokio::sync::TryAcquireError::NoPermits)
+            }
+        })
+        .map_err(|_| ApiError::TooManyRequests)
+}
+
 async fn whole(
     State(state): State<AppState>,
+    identity: Identity,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
-    whole_record(&state, record(&state, id, false).await?).await
+    let permit = permit(&state, &identity)?;
+    whole_record(&state, record(&state, id, false).await?, permit).await
 }
 
 async fn eval_whole(
     State(state): State<AppState>,
+    identity: Identity,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
-    whole_record(&state, record(&state, id, true).await?).await
+    let permit = permit(&state, &identity)?;
+    whole_record(&state, record(&state, id, true).await?, permit).await
 }
 
-async fn whole_record(state: &AppState, log: log::Model) -> Result<Response, ApiError> {
-    let snapshot = state.logs.snapshot(&log.id, Path::new(&log.path)).await?;
+async fn whole_record(
+    state: &AppState,
+    log: log::Model,
+    permit: OwnedSemaphorePermit,
+) -> Result<Response, ApiError> {
+    let (plan, _) = state.logs.plan(&log.id, Path::new(&log.path)).await?;
+    let mut chunks = logs::chunks(plan);
+    let body = async_stream::stream! {
+        let _permit = permit;
+        while let Some(chunk) = chunks.recv().await {
+            yield chunk.map_err(std::io::Error::other);
+        }
+    };
     Ok((
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        snapshot.bytes,
+        Body::from_stream(body),
     )
         .into_response())
 }
 
 async fn stream(
     State(state): State<AppState>,
+    identity: Identity,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
-    stream_record(&state, record(&state, id, false).await?).await
+    let permit = permit(&state, &identity)?;
+    stream_record(&state, record(&state, id, false).await?, permit).await
 }
 
 async fn eval_stream(
     State(state): State<AppState>,
+    identity: Identity,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
-    stream_record(&state, record(&state, id, true).await?).await
+    let permit = permit(&state, &identity)?;
+    stream_record(&state, record(&state, id, true).await?, permit).await
 }
 
-async fn stream_record(state: &AppState, record: log::Model) -> Result<Response, ApiError> {
+async fn stream_record(
+    state: &AppState,
+    record: log::Model,
+    permit: OwnedSemaphorePermit,
+) -> Result<Response, ApiError> {
     let live = state.logs.live(&record.id)?;
-    let (mut snapshot, mut receiver) = if let Some(log) = &live {
-        let (snapshot, receiver) = log.subscribe().await?;
-        (snapshot, Some(receiver))
-    } else {
-        (
-            state
-                .logs
-                .snapshot(&record.id, Path::new(&record.path))
-                .await?,
-            None,
-        )
+    let (mut plan, mut receiver) = match &live {
+        Some(log) => {
+            let (plan, receiver) = log.plan().await?;
+            (plan, Some(receiver))
+        }
+        None => state.logs.plan(&record.id, Path::new(&record.path)).await?,
     };
     let events = async_stream::stream! {
+        let _permit = permit;
         let mut failure = None;
         loop {
-            yield Ok::<_, Infallible>(Event::default().event("reset").data(json!({"offset": snapshot.metadata.size, "truncated": snapshot.metadata.truncated}).to_string()));
-            for chunk in snapshot.bytes.chunks(64 * 1024) {
-                yield Ok(Event::default().event("data").data(STANDARD.encode(chunk)));
+            let metadata = plan.metadata.clone();
+            yield Ok::<_, Infallible>(Event::default().event("reset").data(json!({"offset": metadata.size, "truncated": metadata.truncated}).to_string()));
+            let mut chunks = logs::chunks(plan);
+            while let Some(chunk) = chunks.recv().await {
+                match chunk {
+                    Ok(bytes) => yield Ok(Event::default().event("data").data(STANDARD.encode(bytes))),
+                    Err(error) => { failure = Some(format!("{error:#}")); break; }
+                }
             }
-            if snapshot.metadata.closed || receiver.is_none() { break; }
+            if failure.is_some() || metadata.closed || receiver.is_none() { break; }
             let incoming = receiver.as_mut().unwrap();
+            let mut next = None;
             loop {
                 match incoming.recv().await {
                     Ok(logs::Event::Bytes { offset, bytes }) => { yield Ok(Event::default().event("data").id(offset.to_string()).data(STANDARD.encode(bytes.as_slice()))); }
                     Ok(logs::Event::Closed) | Err(tokio::sync::broadcast::error::RecvError::Closed) => { receiver = None; break; }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        match live.as_ref().unwrap().subscribe().await {
-                            Ok((next, next_receiver)) => { snapshot = next; receiver = Some(next_receiver); }
+                        match live.as_ref().unwrap().plan().await {
+                            Ok((fresh, fresh_receiver)) => { next = Some(fresh); receiver = Some(fresh_receiver); }
                             Err(error) => { tracing::warn!(%error, "resetting log subscriber failed"); failure = Some(format!("{error:#}")); receiver = None; }
                         }
                         break;
                     }
                 }
             }
-            if receiver.is_none() { break; }
+            match next {
+                Some(fresh) => plan = fresh,
+                None => break,
+            }
         }
         yield Ok(match failure {
             Some(error) => Event::default().event("error").data(json!({"error": error}).to_string()),
