@@ -255,7 +255,15 @@ impl RepoConfig {
         Ok(())
     }
 
-    pub fn validate_pin_templates(&self) -> Result<()> {
+    pub fn validate_source(&self) -> Result<()> {
+        ensure!(
+            self.trigger.is_none() || self.branches.is_empty(),
+            "branches has no effect when trigger is set; list branch patterns in trigger.branches"
+        );
+        self.validate_pin_templates()
+    }
+
+    fn validate_pin_templates(&self) -> Result<()> {
         let render = |config: &RepoConfig, recipe: Option<&str>| -> Result<()> {
             if !config.cache.pin {
                 return Ok(());
@@ -424,6 +432,14 @@ mod tests {
         cache.pin_name = "{recipe}/{name}".into();
         config.recipes = Some(vec![recipe("static", cache)]);
         assert!(config.validate_pin_templates().is_err());
+        let mut both = RepoConfig {
+            branches: vec!["release/*".into()],
+            trigger: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(both.validate_source().is_err());
+        both.branches.clear();
+        both.validate_source().unwrap();
     }
 
     #[test]

@@ -80,7 +80,7 @@ pub(crate) async fn write(
     let config = RepoConfig::from_snapshot(input)
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
     config
-        .validate_pin_templates()
+        .validate_source()
         .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?;
     let repo = database::find_repo(&state.db, &owner, &name)
         .await?

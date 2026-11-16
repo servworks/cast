@@ -291,16 +291,18 @@ fn path_escape_symlinks_and_file_bounds() -> Result<()> {
     std::os::unix::fs::symlink(outside.path(), root.path().join("escape"))?;
     std::os::unix::fs::symlink(outside.path().join("secret"), root.path().join("secret"))?;
     let files = files::Files::new(root.path())?;
-    for path in [
-        "/etc/passwd",
-        "../secret",
-        ".git/config",
-        "x/../../secret",
-        "escape/secret",
-        "secret",
-    ] {
+    for path in ["/etc/passwd", "../secret", ".git/config", "x/../../secret"] {
         assert!(files.read(path).is_err(), "read {path}");
         assert!(files.exists(path).is_err(), "found {path}");
+    }
+    std::fs::write(root.path().join("plain"), "plain")?;
+    for path in ["escape/secret", "secret", "plain/child"] {
+        assert!(files.read(path).is_err(), "read {path}");
+        assert!(!files.exists(path)?, "found {path}");
+        assert!(
+            !files.is_file(path)? && !files.is_dir(path)?,
+            "typed {path}"
+        );
     }
     assert!(files.glob("**")?.is_empty());
     std::fs::write(root.path().join("huge"), vec![b'x'; files::FILE_LIMIT + 1])?;

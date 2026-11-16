@@ -102,7 +102,8 @@ Globs use `/` as a literal directory separator; `**` traverses directories.
 Absolute paths, `..`, `.git`, special files and symlinks are not readable.
 Globs omit symlinks and special files. Reads are capped at 8 MiB total, file
 operations at 10,000, and each glob at 20,000 visited entries and 64 directory
-levels. Missing reads are errors; existence checks return false for missing paths.
+levels. Missing reads are errors. `exists`, `is_file` and `is_dir` return false for missing
+paths, symlinks, special files and paths below a file.
 
 `muros.context` is read-only and contains `branch`, `commit`, `default_branch`,
 `is_default_branch` and `changed_files`. Changed paths are compared against the

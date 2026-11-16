@@ -95,8 +95,10 @@ muros.cache = {
 muros.recipe { name = "checks", attribute = "checks" }
 ```
 
-The default branch is always eligible; extra branch patterns select additional
-heads. Cache rules and `no_pin` match the final attribute name, not its full
+Without `muros.trigger`, the default branch is always eligible and
+`muros.branches` patterns select additional heads. With `muros.trigger`, only
+`trigger.branches` decides which heads are eligible, the default branch
+included, and setting `muros.branches` as well is an error. Cache rules and `no_pin` match the final attribute name, not its full
 `checks.<system>.name` path. Rules use the first matching entry in array order;
 `pin_name` expands `{name}` and `{system}`. No repository setting can install server
 credentials or change configured forge API endpoints. Post-build commands are

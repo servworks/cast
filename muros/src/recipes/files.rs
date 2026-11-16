@@ -49,6 +49,14 @@ impl Files {
     }
 
     fn open(&self, path: &str) -> Result<Option<File>> {
+        self.open_as(path, false)
+    }
+
+    fn probe(&self, path: &str) -> Result<Option<File>> {
+        self.open_as(path, true)
+    }
+
+    fn open_as(&self, path: &str, probe: bool) -> Result<Option<File>> {
         self.charge()?;
         validate_path(path)?;
         let mut directory = self.root.try_clone()?;
@@ -70,6 +78,7 @@ impl Files {
             ) {
                 Ok(fd) => fd,
                 Err(Errno::ENOENT) => return Ok(None),
+                Err(Errno::ELOOP | Errno::ENOTDIR) if probe => return Ok(None),
                 Err(error) => {
                     return Err(error).with_context(|| {
                         format!("opening repository path {path:?}; symlinks are not allowed")
@@ -79,6 +88,9 @@ impl Files {
             // Takes ownership of the descriptor returned by openat.
             directory = unsafe { File::from_raw_fd(fd) };
             let metadata = directory.metadata()?;
+            if probe && !metadata.is_file() && !metadata.is_dir() {
+                return Ok(None);
+            }
             ensure!(
                 metadata.is_file() || metadata.is_dir(),
                 "repository path is not a regular file or directory"
@@ -88,12 +100,12 @@ impl Files {
     }
 
     pub fn exists(&self, path: &str) -> Result<bool> {
-        Ok(self.open(path)?.is_some())
+        Ok(self.probe(path)?.is_some())
     }
 
     pub fn is_file(&self, path: &str) -> Result<bool> {
         Ok(self
-            .open(path)?
+            .probe(path)?
             .map(|file| file.metadata())
             .transpose()?
             .is_some_and(|meta| meta.is_file()))
@@ -101,7 +113,7 @@ impl Files {
 
     pub fn is_dir(&self, path: &str) -> Result<bool> {
         Ok(self
-            .open(path)?
+            .probe(path)?
             .map(|file| file.metadata())
             .transpose()?
             .is_some_and(|meta| meta.is_dir()))

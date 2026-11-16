@@ -159,7 +159,7 @@ pub async fn load(
     if report.error.is_none() {
         let config = report.config()?;
         config.validate()?;
-        config.validate_pin_templates()?;
+        config.validate_source()?;
     }
     Ok(report)
 }
