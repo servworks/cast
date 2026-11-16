@@ -35,6 +35,7 @@ pub trait Host {
 pub struct Step {
     pub workspace: String,
     pub needs: Json,
+    pub inputs: Json,
     pub secrets: BTreeMap<String, String>,
     pub secret_files: String,
 }
@@ -249,6 +250,7 @@ pub fn run(job: Job, step: Step, host: Rc<dyn Host>) -> Result<()> {
     let Step {
         workspace,
         needs,
+        inputs,
         secrets,
         secret_files,
     } = step;
@@ -260,6 +262,7 @@ pub fn run(job: Job, step: Step, host: Rc<dyn Host>) -> Result<()> {
         table.set(ctx, "context", context_table(ctx, &context)?)?;
         table.set(ctx, "workspace", workspace.as_str())?;
         table.set(ctx, "needs", value::from_json(ctx, &needs))?;
+        table.set(ctx, "inputs", value::from_json(ctx, &inputs))?;
         let reference = ctx.stash(table);
         for kind in ["sh", "run", "capture"] {
             let host = host.clone();

@@ -64,7 +64,58 @@ async fn read_outputs(state: &AppState, run: &str, job: &str) -> Result<BTreeMap
     }
 }
 
-async fn lua_context(state: &AppState, parent: &run::Model, spec: &JobSpec) -> Result<Vec<u8>> {
+async fn recipe_outputs(
+    state: &AppState,
+    parent: &run::Model,
+    spec: &JobSpec,
+) -> Result<(BTreeMap<String, serde_json::Value>, Vec<String>)> {
+    let siblings = job::Entity::find()
+        .filter(job::Column::RunId.eq(&parent.id))
+        .all(&state.db)
+        .await?;
+    let mut recipes = BTreeMap::new();
+    let mut paths = Vec::new();
+    for need in &spec.needs {
+        let prefix = format!("{need}::");
+        let rows: Vec<&job::Model> = siblings
+            .iter()
+            .filter(|row| row.attr.starts_with(&prefix))
+            .filter(|row| matches!(row.status.as_str(), "succeeded" | "cached"))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        for row in &rows {
+            if let Some(outputs) = row.outputs.as_object() {
+                paths.extend(
+                    outputs
+                        .values()
+                        .filter_map(|path| path.as_str())
+                        .filter(|path| path.starts_with("/nix/store/"))
+                        .map(str::to_owned),
+                );
+            }
+        }
+        let value = if let [row] = rows.as_slice() {
+            row.outputs.clone()
+        } else {
+            serde_json::Value::Object(
+                rows.iter()
+                    .map(|row| (row.attr[prefix.len()..].to_owned(), row.outputs.clone()))
+                    .collect(),
+            )
+        };
+        recipes.insert(need.clone(), value);
+    }
+    Ok((recipes, paths))
+}
+
+async fn lua_context(
+    state: &AppState,
+    parent: &run::Model,
+    spec: &JobSpec,
+    recipes: BTreeMap<String, serde_json::Value>,
+) -> Result<Vec<u8>> {
     let context = crate::pipeline::recipe_plan::stored_context(state, &parent.id)
         .await?
         .context("the run has no recorded Lua context; restart the run")?;
@@ -95,6 +146,7 @@ async fn lua_context(state: &AppState, parent: &run::Model, spec: &JobSpec) -> R
             system: muros::recipes::native_system(),
             limits: state.config.lua.clone(),
             needs,
+            recipes,
         },
         "the Lua job context",
     )
@@ -629,6 +681,7 @@ async fn session(
     store
         .query_pairs_mut()
         .append_pair("remote-program", &binding.profile.program(false)?);
+    let (recipes, recipe_paths) = recipe_outputs(state, &parent, &spec).await?;
     let mut copy = Command::new("nix");
     copy.args([
         "--extra-experimental-features",
@@ -640,6 +693,7 @@ async fn session(
     ])
     .arg(&environment)
     .arg(store_directory(&step)?)
+    .args(&recipe_paths)
     .env(
         "NIX_SSHOPTS",
         "-F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oIdentitiesOnly=yes",
@@ -699,7 +753,7 @@ async fn session(
     };
     let granted = job_protocol::json_payload(&secrets, "the granted secrets")?;
     let lua = if spec.function {
-        Some(lua_context(state, &parent, &spec).await?)
+        Some(lua_context(state, &parent, &spec, recipes).await?)
     } else {
         None
     };

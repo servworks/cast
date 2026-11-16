@@ -154,7 +154,11 @@ async fn environments(root: &Path, jobs: &[JobSpec]) -> Result<BTreeMap<String, 
     Ok(built)
 }
 
-async fn recipe(root: &Path, config: &muros::repo_config::RepoConfig, name: &str) -> Result<bool> {
+async fn recipe(
+    root: &Path,
+    config: &muros::repo_config::RepoConfig,
+    name: &str,
+) -> Result<Option<Value>> {
     let Some(recipe) = config
         .recipes
         .iter()
@@ -167,21 +171,30 @@ async fn recipe(root: &Path, config: &muros::repo_config::RepoConfig, name: &str
         eprintln!(
             "[muros: recipe {name} discovers its attributes on the server; not built locally]"
         );
-        return Ok(true);
+        return Ok(Some(Value::Null));
     };
     eprintln!("[muros: building recipe {name} ({attribute})]");
     let flake = root.join(&recipe.flake_dir);
-    let status = Command::new("nix")
+    let output = Command::new("nix")
         .args([
             "--extra-experimental-features",
             "nix-command flakes",
             "build",
             "--no-link",
+            "--json",
         ])
         .arg(format!("{}#{attribute}", flake.display()))
-        .status()
+        .stderr(Stdio::inherit())
+        .output()
         .await?;
-    Ok(status.success())
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let built: Vec<Value> = serde_json::from_slice(&output.stdout)?;
+    Ok(Some(match built.as_slice() {
+        [single] => single["outputs"].clone(),
+        many => Value::Array(many.iter().map(|item| item["outputs"].clone()).collect()),
+    }))
 }
 
 fn step_command(workspace: &Path, sandbox: bool) -> Result<Command> {
@@ -273,6 +286,7 @@ async fn run_job(
     context: &RunContext,
     tree: &[u8],
     needs: &BTreeMap<String, (Need, Option<PathBuf>)>,
+    recipes: &BTreeMap<String, Value>,
     secrets: &BTreeMap<String, String>,
     scratch: &Path,
     sandbox: bool,
@@ -316,6 +330,11 @@ async fn run_job(
             digest: job.digest()?,
             system: recipes::native_system(),
             limits: Limits::default(),
+            recipes: job
+                .needs
+                .iter()
+                .filter_map(|name| Some((name.clone(), recipes.get(name)?.clone())))
+                .collect(),
             needs: job
                 .needs
                 .iter()
@@ -409,9 +428,17 @@ pub async fn exec(options: Options) -> Result<u8> {
     let jobs = config.jobs.clone().unwrap_or_default();
     let (ordered, recipe_needs) = order(&jobs, &options.job, options.only)?;
     let mut finished: BTreeMap<String, (Need, Option<PathBuf>)> = BTreeMap::new();
+    let mut recipes = BTreeMap::<String, Value>::new();
     for name in recipe_needs {
-        let succeeded = recipe(&root, &config, &name).await?;
-        let status = if succeeded { "succeeded" } else { "failed" };
+        let built = recipe(&root, &config, &name).await?;
+        let status = if built.is_some() {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        if let Some(outputs) = built.filter(|outputs| !outputs.is_null()) {
+            recipes.insert(name.clone(), outputs);
+        }
         finished.insert(
             name,
             (
@@ -472,6 +499,7 @@ pub async fn exec(options: Options) -> Result<u8> {
             &context,
             &tree,
             &finished,
+            &recipes,
             &secrets,
             scratch.path(),
             options.sandbox,

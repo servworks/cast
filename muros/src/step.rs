@@ -742,6 +742,7 @@ async fn lua_job(
         let step = runtime::Step {
             workspace: source.to_string_lossy().into_owned(),
             needs: Json::Object(needs),
+            inputs: serde_json::to_value(&context.recipes)?,
             secrets: session.secrets.clone(),
             secret_files: session
                 .workspace
@@ -1072,6 +1073,7 @@ muros.job {
         assert(step.secret("TOKEN") == "value-of-token")
         assert(step.capture("cat " .. step.secret_file("TOKEN")) == "value-of-token")
         assert(step.context.branch == "main" and step.context.event == "push")
+        assert(step.inputs.static.out == "/nix/store/" .. string.rep("a", 32) .. "-static")
         step.set("version", "1.2.3")
         step.artifact("dist", { "input.txt" })
         step.emit("release", { tag = "v1" })
@@ -1117,6 +1119,10 @@ muros.job {
             system: crate::recipes::native_system(),
             limits: crate::recipes::Limits::default(),
             needs: BTreeMap::new(),
+            recipes: BTreeMap::from([(
+                "static".to_owned(),
+                serde_json::json!({"out": format!("/nix/store/{}-static", "a".repeat(32))}),
+            )]),
         })
     }
 

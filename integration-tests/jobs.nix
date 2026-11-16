@@ -7,12 +7,14 @@ let
       inputs.nixpkgs.url = "path:${pkgs.path}";
       outputs = { nixpkgs, ... }: let pkgs = nixpkgs.legacyPackages.${system}; in {
         devShells.${system}.ci = pkgs.mkShell { packages = [ pkgs.hello ]; };
+        packages.${system}.greeting = pkgs.writeText "greeting" "hi-from-recipe";
       };
     }
   '';
   config = pkgs.writeText "muros.lua" ''
     local muros = require("muros")
     muros.defaults = { timeout = "5m" }
+    muros.recipe { name = "greeting", attribute = "packages.${system}.greeting" }
     muros.job {
       name = "greet",
       shell = ".#ci",
@@ -46,6 +48,7 @@ let
       packages = { "hello" },
       run = function(step)
         step.group("hello", function() step.sh("hello") end)
+        assert(step.capture("cat " .. step.inputs.greeting.out) == "hi-from-recipe")
         local greeting = step.capture("cat .muros/needs/greet/out/greeting.txt")
         assert(greeting == "artifact-content", greeting)
         assert(step.needs.greet.status == "succeeded")

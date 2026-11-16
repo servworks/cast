@@ -262,6 +262,7 @@ muros.job {
 | `context` | A read-only copy of `muros.context`. |
 | `workspace` | The checkout's path. |
 | `needs.NAME` | `{ status, outputs, artifacts }` for each entry in `needs`. `artifacts` is the path of the job's unpacked artifacts, if any. |
+| `inputs.RECIPE` | Output paths of a needed recipe, such as `step.inputs.static.out`, copied to the worker. A recipe with several derivations maps each attribute to its outputs. |
 | `set(key, value)` | Stores a string output, at most 64 KiB in all, that dependents read through `step.needs.NAME.outputs`. |
 | `artifact(name, patterns)` | Adds the matching files under `NAME/` in the job's artifact archive. |
 | `secret(name)`, `secret_file(name)` | A granted secret's value, or the path of its 0600 file. |

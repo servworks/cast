@@ -69,6 +69,8 @@ pub struct LuaJob {
     pub limits: crate::recipes::Limits,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub needs: BTreeMap<String, Need>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recipes: BTreeMap<String, serde_json::Value>,
 }
 
 pub fn validate_event(event: &str) -> Result<()> {
