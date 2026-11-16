@@ -244,6 +244,31 @@ evaluates `.muros.lua` again with the run's recorded context and checks that it
 registers the same job as the plan did. A difference fails the job with
 "configuration is not deterministic".
 
+### Running a job locally
+
+```sh
+muros exec test
+muros exec release --event tag --tag v1.2.0 --secret SIGNING_KEY=@key.txt
+muros exec lint --only --input level=strict
+```
+
+`muros exec JOB` runs a job of the current checkout the way a worker would. It
+needs no server:
+
+1. it evaluates `.muros.lua` with the local context: current branch and commit,
+   `--event` (default `push`), `--tag` and `--input`;
+2. builds the job environments with local Nix;
+3. builds needed recipes that name an `attribute` with `nix build`;
+4. runs needed jobs first, unless `--only` is given, passing their artifacts
+   and outputs on;
+5. runs each job with `muros-step` in a bubblewrap sandbox, as the current user.
+   `--no-sandbox` runs it directly.
+
+The checkout includes uncommitted and untracked files that git doesn't
+ignore. `--secret NAME=VALUE` or `NAME=@FILE` supplies a secret. `step.emit`
+messages are printed instead of being published. If the job has artifacts,
+they are saved to `.muros-exec/JOB.tar`.
+
 ## Schedules and inputs
 
 ```lua

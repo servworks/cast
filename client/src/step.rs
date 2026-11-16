@@ -37,6 +37,7 @@ fn main() -> ExitCode {
         )
         .await
     });
+    runtime.shutdown_background();
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

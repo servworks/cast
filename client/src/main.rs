@@ -1,5 +1,6 @@
 mod cli;
 mod config;
+mod exec;
 mod http;
 mod logs;
 mod runs;
@@ -32,6 +33,27 @@ async fn main() -> ExitCode {
 }
 
 async fn execute(args: Args) -> Result<u8> {
+    if let Command::Exec {
+        job,
+        event,
+        tag,
+        inputs,
+        secrets,
+        only,
+        no_sandbox,
+    } = args.command
+    {
+        return exec::exec(exec::Options {
+            job,
+            event,
+            tag,
+            inputs,
+            secrets,
+            only,
+            sandbox: !no_sandbox,
+        })
+        .await;
+    }
     let path = args.config.map(Ok).unwrap_or_else(config::default_path)?;
     let mut config = Config::load(&path)?;
     let command = match args.command {
@@ -123,7 +145,7 @@ async fn execute(args: Args) -> Result<u8> {
             )
             .await?
         }
-        Command::Login { .. } | Command::Use { .. } => unreachable!(),
+        Command::Login { .. } | Command::Use { .. } | Command::Exec { .. } => unreachable!(),
     };
     print_json(&value)?;
     Ok(0)

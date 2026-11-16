@@ -27,7 +27,9 @@ Implemented and covered by unit, integration and NixOS VM tests:
   branch configuration for untrusted changes, and pull request triggers and
   comments in `muros-forge`.
 
-Not implemented yet: job caches, `muros exec`, concurrency groups,
+`muros exec` runs a job locally with the same runtime.
+
+Not implemented yet: job caches, concurrency groups,
 `cancel = false`, and worker labels and resources for jobs.
 
 Passing local tests does not establish a live deployment. Verify a real

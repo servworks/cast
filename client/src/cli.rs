@@ -51,6 +51,22 @@ pub enum Command {
         #[command(subcommand)]
         command: BuilderCommand,
     },
+    #[command(about = "Run a job of this checkout locally, as a worker would")]
+    Exec {
+        job: String,
+        #[arg(long, default_value = "push")]
+        event: String,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long = "input", value_parser = input_pair, help = "NAME=VALUE for muros.input; repeatable")]
+        inputs: Vec<(String, String)>,
+        #[arg(long = "secret", value_parser = input_pair, help = "NAME=VALUE or NAME=@FILE; repeatable")]
+        secrets: Vec<(String, String)>,
+        #[arg(long, help = "Run only this job, not the jobs it needs")]
+        only: bool,
+        #[arg(long, help = "Run without the bubblewrap sandbox")]
+        no_sandbox: bool,
+    },
     #[command(about = "Manage job secrets; values are read from stdin and never shown again")]
     Secret {
         #[command(subcommand)]
