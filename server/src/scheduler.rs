@@ -116,17 +116,29 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
     let mut tasks = JoinSet::<(String, Result<()>)>::new();
     let mut active = HashMap::<String, Active>::new();
     let mut rotation = Rotation::default();
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
     let (interrupt, interrupted) = watch::channel(false);
     loop {
-        tokio::select! {
+        let sweep = tokio::select! {
             _ = stopped.changed() => break,
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 complete(&state, &mut active, result, false).await;
+                false
             }
-            _ = tick.tick() => {
-                if let Err(error) = dispatch(&state, &mut rotation, &mut active, &mut tasks, &interrupted).await { tracing::error!(%error, "scheduling jobs"); }
-            }
+            _ = state.dispatch.notified() => false,
+            _ = tick.tick() => true,
+        };
+        if let Err(error) = dispatch(
+            &state,
+            &mut rotation,
+            &mut active,
+            &mut tasks,
+            &interrupted,
+            sweep,
+        )
+        .await
+        {
+            tracing::error!(%error, "scheduling jobs");
         }
     }
     let grace = tokio::time::sleep(state.config.build.shutdown_grace);
@@ -223,6 +235,7 @@ async fn dispatch(
     active: &mut HashMap<String, Active>,
     tasks: &mut JoinSet<(String, Result<()>)>,
     interrupted: &watch::Receiver<bool>,
+    sweep: bool,
 ) -> Result<()> {
     for (id, entry) in active.iter() {
         let parent = run::Entity::find_by_id(&entry.run).one(&state.db).await?;
@@ -239,8 +252,10 @@ async fn dispatch(
         .order_by_asc(run::Column::Id)
         .all(&state.db)
         .await?;
-    for run in &runs {
-        finish_run(state, &run.id).await?;
+    if sweep {
+        for run in &runs {
+            finish_run(state, &run.id).await?;
+        }
     }
     if active.len() >= state.config.build.max_concurrent {
         return Ok(());

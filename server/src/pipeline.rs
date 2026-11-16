@@ -779,6 +779,7 @@ async fn evaluate_inner(
         let updated = run::Entity::update_many().col_expr(run::Column::Status, Expr::value("building"))
             .filter(run::Column::Id.eq(&run.id)).filter(run::Column::Status.eq("evaluating")).exec(&state.db).await?;
         ensure!(updated.rows_affected == 1, "evaluation cancelled before job handoff");
+        state.dispatch.notify_one();
         Ok(())
     }.await;
     if let Err(error) = &result {

@@ -90,6 +90,7 @@ pub(crate) async fn cancel(
     crate::forge::status::record(&state, &tx, &id, false).await?;
     tx.commit().await?;
     scheduler::finish_run(&state, &id).await?;
+    state.dispatch.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
