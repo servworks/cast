@@ -193,7 +193,8 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
 
 - `labels = { "arm-board" }` runs the job only on workers whose policy has all
   these labels (`muros builder policy NAME --label arm-board`).
-- `features = { "kvm" }` or `{ "userns" }` relaxes the job sandbox: `kvm` opens
+- `features = { "kvm" }` or `{ "userns" }` relaxes the job sandbox, which
+  otherwise blocks new namespaces and devices: `kvm` opens
   `/dev/kvm`, `userns` asks for unprivileged user namespaces. A feature counts
   as a label too, and the worker must also allow it with
   `services.muros-worker.jobs.features`.

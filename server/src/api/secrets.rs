@@ -26,6 +26,10 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/builders/{name}/policy",
             get(get_policy).put(set_policy),
         )
+        .route(
+            "/api/v1/builders/{name}/job-probe",
+            axum::routing::post(probe_jobs),
+        )
 }
 
 #[derive(Deserialize)]
@@ -146,6 +150,8 @@ struct Policy {
     trusted: bool,
     #[serde(default)]
     labels: Vec<String>,
+    #[serde(default)]
+    slots: Option<i32>,
 }
 
 async fn get_policy(
@@ -155,10 +161,27 @@ async fn get_policy(
 ) -> Result<Json<Value>, ApiError> {
     global(&state, &identity).await?;
     let policy = crate::secrets::policy(&state, &name).await?;
-    Ok(Json(match policy {
+    let mut value = match policy {
         Some(policy) => json!({"trusted": policy.trusted, "labels": policy.labels}),
         None => json!({"trusted": false, "labels": []}),
-    }))
+    };
+    if let Some((slots, probe)) = crate::ci::job_settings(&state, &name).await? {
+        value["slots"] = json!(slots);
+        value["job_probe"] = json!(probe);
+    }
+    Ok(Json(value))
+}
+
+async fn probe_jobs(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    global(&state, &identity).await?;
+    crate::ci::probe_by_name(&state, &name)
+        .await?
+        .map(Json)
+        .ok_or(ApiError::NotFound)
 }
 
 async fn set_policy(
@@ -168,12 +191,16 @@ async fn set_policy(
     Json(input): Json<Policy>,
 ) -> Result<StatusCode, ApiError> {
     global(&state, &identity).await?;
-    if crate::secrets::set_policy(&state, &name, input.trusted, input.labels)
+    if !crate::secrets::set_policy(&state, &name, input.trusted, input.labels)
         .await
         .map_err(bad)?
     {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::NotFound)
+        return Err(ApiError::NotFound);
     }
+    if let Some(slots) = input.slots {
+        crate::ci::set_slots(&state, &name, slots)
+            .await
+            .map_err(bad)?;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

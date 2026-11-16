@@ -57,13 +57,15 @@ in pkgs.writeShellApplication {
           esac
         }
         limits=()
+        mode=(--stdio --workspace /var/tmp/muros-workspace)
         if [[ "$flags" != - ]]; then
           IFS=, read -ra items <<< "$flags"
           for item in "''${items[@]}"; do
             case "$item" in
               nonet) limits+=(--property=PrivateNetwork=yes) ;;
+              probe) mode=(--probe) ;;
               kvm) ${if builtins.elem "kvm" jobFeatures then ''limits+=(--property=PrivateDevices=no "--property=DeviceAllow=/dev/kvm rw")'' else "reject"} ;;
-              userns) ${if builtins.elem "userns" jobFeatures then ":" else "reject"} ;;
+              userns) ${if builtins.elem "userns" jobFeatures then ''limits+=(--property=RestrictNamespaces=no)'' else "reject"} ;;
               memory=*)
                 value=''${item#memory=}
                 if [[ ! "$value" =~ ^[0-9]{1,6}[KMG]$ ]] || (( $(bytes "$value") > $(bytes ${jobMemoryMax}) )); then
@@ -92,10 +94,10 @@ in pkgs.writeShellApplication {
         exec ${pkgs.systemd}/bin/systemd-run --quiet --pipe --wait --collect --service-type=exec \
           --unit "muros-job-$(cat /proc/sys/kernel/random/uuid)" \
           --property=DynamicUser=yes --property=PrivateTmp=yes --property=ProtectSystem=strict \
-          --property=ProtectHome=yes --property=NoNewPrivileges=yes --property=PrivateDevices=yes \
+          --property=ProtectHome=yes --property=NoNewPrivileges=yes --property=PrivateDevices=yes --property=RestrictNamespaces=yes \
           --property=RuntimeMaxSec="$timeout" --property=MemoryMax=${jobMemoryMax} \
           --property=TasksMax=${toString jobTasksMax} --property=WorkingDirectory=/var/tmp "''${cache[@]}" "''${limits[@]}" \
-          -- "$step" --stdio --workspace /var/tmp/muros-workspace
+          -- "$step" "''${mode[@]}"
         '' else ''
         printf '%s\n' 'This Muros worker does not run jobs; enable services.muros-worker.jobs.enable.' >&2
         exit 126

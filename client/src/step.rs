@@ -7,6 +7,7 @@ fn main() -> ExitCode {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--stdio" => stdio = true,
+            "--probe" => return probe(),
             "--workspace" => match args.next() {
                 Some(path) => workspace = path.into(),
                 None => return usage(),
@@ -48,6 +49,25 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: muros-step --stdio [--workspace DIR]");
+    eprintln!("usage: muros-step --stdio [--workspace DIR] | --probe");
     ExitCode::from(2)
+}
+
+fn probe() -> ExitCode {
+    let uid = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|ids| ids.split_whitespace().next())
+                .and_then(|uid| uid.parse::<u32>().ok())
+        });
+    let report = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uid": uid,
+        "cache": std::env::var_os("CACHE_DIRECTORY").is_some(),
+    });
+    println!("{report}");
+    ExitCode::SUCCESS
 }

@@ -165,6 +165,9 @@ in pkgs.testers.runNixOSTest {
     greet = next(job for job in jobs if job["attr"] == "@job::greet")
     environment = next(job for job in jobs if job["attr"] == "@env::greet")
     assert greet["status"] == "succeeded" and greet["builder"] == "remote", greet
+    policy = api("GET", "builders/remote/policy")
+    assert policy["job_probe"]["ok"] is True and policy["slots"] == 2, policy
+    assert 61184 <= policy["job_probe"]["report"]["uid"] <= 65519, policy
     assert environment["status"] in ("succeeded", "cached"), environment
     output = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{greet['id']}/log")
     assert "Hello, world!" in output and "job-finished" in output, output

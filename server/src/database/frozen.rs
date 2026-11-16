@@ -138,6 +138,7 @@ frozen! {
     }
     worker_policy { trusted: bool, labels: Json }
     run_context { context: Json }
+    worker_jobs { slots: i32, probe: Option<Json> }
 }
 
 pub(super) fn feed() -> TableCreateStatement {

@@ -262,14 +262,19 @@ async fn builder(api: &Api, command: BuilderCommand) -> Result<u8> {
             name,
             trusted,
             labels,
+            slots,
         } => {
             let path = format!("builders/{}/policy", component(&name)?);
             api.request(
                 Method::PUT,
                 &path,
-                Some(json!({"trusted": trusted, "labels": labels})),
+                Some(json!({"trusted": trusted, "labels": labels, "slots": slots})),
             )
             .await?
+        }
+        BuilderCommand::ProbeJobs { name } => {
+            let path = format!("builders/{}/job-probe", component(&name)?);
+            api.request(Method::POST, &path, None).await?
         }
         BuilderCommand::List => api.request(Method::GET, "builders", None).await?,
         BuilderCommand::Add {

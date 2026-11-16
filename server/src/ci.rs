@@ -50,6 +50,7 @@ struct Active {
     cancel: watch::Sender<bool>,
     cancellable: bool,
     group: Option<(String, String)>,
+    worker: String,
 }
 
 pub fn outputs_path(state: &AppState, run: &str, job: &str) -> PathBuf {
@@ -199,6 +200,7 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
     let mut tasks = JoinSet::<(String, String)>::new();
     let mut active = HashMap::<String, Active>::new();
     let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probing = Probing::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
@@ -212,7 +214,7 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
                 }
             }
             _ = tick.tick() => {
-                if let Err(error) = dispatch(&state, &mut active, &mut tasks, &stopping).await {
+                if let Err(error) = dispatch(&state, &mut active, &mut tasks, &stopping, &probing).await {
                     tracing::error!(%error, "dispatching jobs");
                 }
             }
@@ -242,6 +244,7 @@ async fn dispatch(
     active: &mut HashMap<String, Active>,
     tasks: &mut JoinSet<(String, String)>,
     stopping: &Arc<std::sync::atomic::AtomicBool>,
+    probing: &Probing,
 ) -> Result<()> {
     for (id, entry) in active.iter() {
         let parent = run::Entity::find_by_id(&entry.run).one(&state.db).await?;
@@ -355,6 +358,16 @@ async fn dispatch(
         if group.is_some() && active.values().any(|entry| entry.group == group) {
             continue;
         }
+        let trusted_run = crate::rules::trusted(state, &target.run_id).await?;
+        let binding = match select_worker(state, spec, trusted_run, active, probing).await? {
+            Selection::Found(binding) => *binding,
+            Selection::Busy => continue,
+            Selection::Missing(reason) => {
+                terminal(state, &target.id, "failed", Some(reason)).await?;
+                crate::scheduler::finish_run(state, &target.run_id).await?;
+                continue;
+            }
+        };
         let claimed = job::Entity::update_many()
             .col_expr(job::Column::Status, Expr::value("building"))
             .col_expr(job::Column::StartedAt, Expr::value(database::now()))
@@ -372,6 +385,7 @@ async fn dispatch(
                 run: target.run_id.clone(),
                 cancel,
                 cancellable: spec.cancel,
+                worker: binding.machine.name.clone(),
                 group,
             },
         );
@@ -386,7 +400,7 @@ async fn dispatch(
                 stopping,
                 cancellable,
             };
-            if let Err(error) = execute(&state, &target, &environment, stop).await {
+            if let Err(error) = execute(&state, &target, &environment, binding, stop).await {
                 tracing::warn!(job = %id, %error, "job failed");
             }
             (id, run)
@@ -459,6 +473,7 @@ async fn execute(
     state: &AppState,
     target: &job::Model,
     environment: &job::Model,
+    binding: crate::workers::VerifiedBuilder,
     stop: Stop,
 ) -> Result<()> {
     let id = uuid::Uuid::new_v4().to_string();
@@ -481,7 +496,15 @@ async fn execute(
         .exec(&state.db)
         .await?;
     let cancelled = stop.cancelled.clone();
-    let result = session(state, target, environment, &capture, cancelled.clone()).await;
+    let result = session(
+        state,
+        target,
+        environment,
+        binding,
+        &capture,
+        cancelled.clone(),
+    )
+    .await;
     let shutdown = *cancelled.borrow() && stop.stopping.load(std::sync::atomic::Ordering::SeqCst);
     let (status, error) = match &result {
         Ok(Some(0)) => ("succeeded", None),
@@ -544,6 +567,285 @@ async fn cache_scopes(
     ))
 }
 
+type Probing = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
+enum Selection {
+    Found(Box<crate::workers::VerifiedBuilder>),
+    Busy,
+    Missing(String),
+}
+
+const PROBE_RETRY_MS: i64 = 10 * 60 * 1000;
+
+fn job_program(binding: &crate::workers::VerifiedBuilder) -> Result<String> {
+    Ok(binding
+        .profile
+        .program(false)?
+        .replacen("-v2-build-", "-v3-job-", 1))
+}
+
+async fn copy_to(
+    binding: &crate::workers::VerifiedBuilder,
+    key: &std::path::Path,
+    paths: &[PathBuf],
+) -> Result<()> {
+    let mut store = binding.machine.store_url(key)?;
+    store
+        .query_pairs_mut()
+        .append_pair("remote-program", &binding.profile.program(false)?);
+    let mut copy = Command::new("nix");
+    copy.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "copy",
+        "--no-check-sigs",
+        "--to",
+        store.as_str(),
+    ])
+    .args(paths)
+    .env(
+        "NIX_SSHOPTS",
+        "-F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oIdentitiesOnly=yes",
+    );
+    let copied = muros::process::output(&mut copy, Duration::from_secs(3600), 1024 * 1024).await?;
+    ensure!(
+        copied.status.success(),
+        "nix copy failed: {}",
+        String::from_utf8_lossy(&copied.stderr)
+    );
+    Ok(())
+}
+
+async fn worker_jobs(
+    state: &AppState,
+    name: &str,
+) -> Result<Option<(String, crate::database::entities::worker_jobs::Model)>> {
+    use crate::database::entities::{builder, worker_jobs};
+    let Some(row) = builder::Entity::find()
+        .filter(builder::Column::Name.eq(name))
+        .one(&state.db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let jobs = worker_jobs::Entity::find_by_id(&row.id)
+        .one(&state.db)
+        .await?;
+    Ok(Some((
+        row.id.clone(),
+        jobs.unwrap_or(worker_jobs::Model {
+            id: row.id,
+            slots: row.jobs.max(1),
+            probe: None,
+        }),
+    )))
+}
+
+pub async fn probe(
+    state: &AppState,
+    binding: &crate::workers::VerifiedBuilder,
+) -> Result<serde_json::Value> {
+    use crate::database::entities::worker_jobs;
+    use sea_orm::sea_query::OnConflict;
+    let result = async {
+        let key = crate::builders::prepare_key(state)
+            .await?
+            .context("builder SSH key is not configured")?;
+        let step = step_path()?;
+        copy_to(binding, &key, &[store_directory(&step)?]).await?;
+        let directory = tempfile::tempdir_in(&state.config.state.path)?;
+        let operation = format!(
+            "{} {} 60 - - probe --stdio",
+            job_program(binding)?,
+            step.display()
+        );
+        let mut ssh =
+            crate::builders::ssh_command(&binding.machine, &key, directory.path(), &operation)
+                .await?;
+        ssh.stdin(Stdio::null());
+        let output = muros::process::output(&mut ssh, Duration::from_secs(120), 64 * 1024).await?;
+        ensure!(
+            output.status.success(),
+            "the job probe failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).context("the job probe answered nonsense")?;
+        let uid = report["uid"]
+            .as_u64()
+            .context("the job probe reported no uid")?;
+        ensure!(
+            (61184..=65519).contains(&uid),
+            "the job probe ran as uid {uid}, not as a systemd DynamicUser"
+        );
+        Ok::<_, anyhow::Error>(report)
+    }
+    .await;
+    let record = match &result {
+        Ok(report) => serde_json::json!({"ok": true, "at": database::now(), "report": report}),
+        Err(error) => {
+            serde_json::json!({"ok": false, "at": database::now(), "error": format!("{error:#}")})
+        }
+    };
+    if let Some((id, current)) = worker_jobs(state, &binding.machine.name).await? {
+        worker_jobs::Entity::insert(worker_jobs::ActiveModel {
+            id: Set(id),
+            slots: Set(current.slots),
+            probe: Set(Some(record)),
+        })
+        .on_conflict(
+            OnConflict::column(worker_jobs::Column::Id)
+                .update_column(worker_jobs::Column::Probe)
+                .to_owned(),
+        )
+        .exec(&state.db)
+        .await?;
+    }
+    result
+}
+
+pub async fn job_settings(
+    state: &AppState,
+    name: &str,
+) -> Result<Option<(i32, Option<serde_json::Value>)>> {
+    Ok(worker_jobs(state, name)
+        .await?
+        .map(|(_, jobs)| (jobs.slots, jobs.probe)))
+}
+
+pub async fn set_slots(state: &AppState, name: &str, slots: i32) -> Result<bool> {
+    use crate::database::entities::worker_jobs;
+    use sea_orm::sea_query::OnConflict;
+    ensure!((1..=256).contains(&slots), "job slots are 1 to 256");
+    let Some((id, current)) = worker_jobs(state, name).await? else {
+        return Ok(false);
+    };
+    worker_jobs::Entity::insert(worker_jobs::ActiveModel {
+        id: Set(id),
+        slots: Set(slots),
+        probe: Set(current.probe),
+    })
+    .on_conflict(
+        OnConflict::column(worker_jobs::Column::Id)
+            .update_column(worker_jobs::Column::Slots)
+            .to_owned(),
+    )
+    .exec(&state.db)
+    .await?;
+    Ok(true)
+}
+
+pub async fn probe_by_name(state: &AppState, name: &str) -> Result<Option<serde_json::Value>> {
+    let Some(binding) = crate::workers::bindings(state)
+        .await?
+        .into_iter()
+        .find(|binding| binding.machine.name == name)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(match probe(state, &binding).await {
+        Ok(report) => serde_json::json!({"ok": true, "report": report}),
+        Err(error) => serde_json::json!({"ok": false, "error": format!("{error:#}")}),
+    }))
+}
+
+async fn select_worker(
+    state: &AppState,
+    spec: &JobSpec,
+    trusted_run: bool,
+    active: &HashMap<String, Active>,
+    probing: &Probing,
+) -> Result<Selection> {
+    if !trusted_run && !spec.secrets.is_empty() {
+        return Ok(Selection::Missing(
+            "secrets are never granted to untrusted changes".into(),
+        ));
+    }
+    let mut busy = false;
+    let mut failures = Vec::new();
+    for candidate in crate::workers::bindings(state).await? {
+        let name = candidate.machine.name.clone();
+        if !candidate.machine.enabled || !candidate.machine.systems.contains(&spec.system) {
+            continue;
+        }
+        let policy = crate::secrets::policy(state, &name).await?;
+        let trusted_worker = policy.as_ref().is_some_and(|policy| policy.trusted);
+        let labels: Vec<String> = policy
+            .as_ref()
+            .and_then(|policy| serde_json::from_value(policy.labels.clone()).ok())
+            .unwrap_or_default();
+        if (!spec.secrets.is_empty() && !trusted_worker)
+            || (!trusted_run && trusted_worker)
+            || !spec
+                .worker_labels()
+                .iter()
+                .all(|label| labels.contains(label))
+        {
+            continue;
+        }
+        let Some((_, jobs)) = worker_jobs(state, &name).await? else {
+            continue;
+        };
+        let probed = jobs.probe.unwrap_or_default();
+        let probed_at = probed["at"].as_i64().unwrap_or(0);
+        if probed["ok"] != serde_json::json!(true) {
+            if probed.is_null() || database::now() - probed_at > PROBE_RETRY_MS {
+                let started = probing.lock().expect("probe set").insert(name.clone());
+                if started {
+                    let (state, probing) = (state.clone(), probing.clone());
+                    tokio::spawn(async move {
+                        if let Err(error) = probe(&state, &candidate).await {
+                            tracing::warn!(worker = %candidate.machine.name, %error, "job probe failed");
+                        }
+                        probing
+                            .lock()
+                            .expect("probe set")
+                            .remove(&candidate.machine.name);
+                    });
+                }
+                busy = true;
+            } else if probing.lock().expect("probe set").contains(&name) {
+                busy = true;
+            } else {
+                failures.push(format!(
+                    "{name}: {}",
+                    probed["error"].as_str().unwrap_or("job probe failed")
+                ));
+            }
+            continue;
+        }
+        let running = active.values().filter(|entry| entry.worker == name).count();
+        if running >= usize::try_from(jobs.slots.max(1)).unwrap_or(1) {
+            busy = true;
+            continue;
+        }
+        return Ok(Selection::Found(Box::new(candidate)));
+    }
+    if busy {
+        return Ok(Selection::Busy);
+    }
+    let reason = if !failures.is_empty() {
+        format!("no worker passed the job probe: {}", failures.join("; "))
+    } else if !trusted_run {
+        format!(
+            "job {} belongs to an untrusted change, and no untrusted worker for {} is available",
+            spec.name, spec.system
+        )
+    } else if spec.secrets.is_empty() {
+        format!(
+            "no enabled, execution-verified worker for {} with labels {:?}",
+            spec.system,
+            spec.worker_labels()
+        )
+    } else {
+        format!(
+            "job {} uses secrets, and no trusted worker for {} is available",
+            spec.name, spec.system
+        )
+    };
+    Ok(Selection::Missing(reason))
+}
+
 async fn archive(
     input: &mut tokio::process::ChildStdin,
     mirror: &std::path::Path,
@@ -579,6 +881,7 @@ async fn session(
     state: &AppState,
     target: &job::Model,
     environment: &job::Model,
+    binding: crate::workers::VerifiedBuilder,
     capture: &Arc<LiveLog>,
     mut cancelled: watch::Receiver<bool>,
 ) -> Result<Option<i32>> {
@@ -602,48 +905,6 @@ async fn session(
         trusted_run || spec.secrets.is_empty(),
         "secrets are never granted to untrusted changes"
     );
-    let mut binding = None;
-    for candidate in crate::workers::bindings(state).await? {
-        if !candidate.machine.enabled || !candidate.machine.systems.contains(&spec.system) {
-            continue;
-        }
-        let policy = crate::secrets::policy(state, &candidate.machine.name).await?;
-        let trusted_worker = policy.as_ref().is_some_and(|policy| policy.trusted);
-        let labels: Vec<String> = policy
-            .as_ref()
-            .and_then(|policy| serde_json::from_value(policy.labels.clone()).ok())
-            .unwrap_or_default();
-        if (!spec.secrets.is_empty() && !trusted_worker)
-            || (!trusted_run && trusted_worker)
-            || !spec
-                .worker_labels()
-                .iter()
-                .all(|label| labels.contains(label))
-        {
-            continue;
-        }
-        binding = Some(candidate);
-        break;
-    }
-    let binding = binding.with_context(|| {
-        if !trusted_run {
-            format!(
-                "job {} belongs to an untrusted change, and no untrusted worker for {} is available",
-                spec.name, spec.system
-            )
-        } else if spec.secrets.is_empty() {
-            format!(
-                "no enabled, execution-verified worker for {} with labels {:?}",
-                spec.system,
-                spec.worker_labels()
-            )
-        } else {
-            format!(
-                "job {} uses secrets, and no trusted worker for {} is available",
-                spec.name, spec.system
-            )
-        }
-    })?;
     let base = if trusted_run || !spec.function {
         None
     } else {
@@ -677,41 +938,17 @@ async fn session(
             .into_bytes(),
         )
         .await?;
-    let mut store = binding.machine.store_url(&key)?;
-    store
-        .query_pairs_mut()
-        .append_pair("remote-program", &binding.profile.program(false)?);
     let (recipes, recipe_paths) = recipe_outputs(state, &parent, &spec).await?;
-    let mut copy = Command::new("nix");
-    copy.args([
-        "--extra-experimental-features",
-        "nix-command",
-        "copy",
-        "--no-check-sigs",
-        "--to",
-        store.as_str(),
-    ])
-    .arg(&environment)
-    .arg(store_directory(&step)?)
-    .args(&recipe_paths)
-    .env(
-        "NIX_SSHOPTS",
-        "-F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oIdentitiesOnly=yes",
-    );
-    let copied = muros::process::output(&mut copy, Duration::from_secs(3600), 1024 * 1024).await?;
-    ensure!(
-        copied.status.success(),
-        "copying the job environment failed: {}",
-        String::from_utf8_lossy(&copied.stderr)
-    );
+    let mut paths = vec![PathBuf::from(&environment), store_directory(&step)?];
+    paths.extend(recipe_paths.iter().map(PathBuf::from));
+    copy_to(&binding, &key, &paths)
+        .await
+        .context("copying the job environment")?;
     let directory = tempfile::tempdir_in(&state.config.state.path)?;
     let (own, fallback) = cache_scopes(state, &parent, &spec, trusted_run).await?;
     let operation = format!(
         "{} {} {} {own} {fallback} {} --stdio",
-        binding
-            .profile
-            .program(false)?
-            .replacen("-v2-build-", "-v3-job-", 1),
+        job_program(&binding)?,
         step.display(),
         spec.timeout_seconds,
         spec.worker_flags()

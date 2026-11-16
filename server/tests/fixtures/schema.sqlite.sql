@@ -172,6 +172,9 @@ CREATE TABLE "web_session" ( "id" varchar NOT NULL PRIMARY KEY, "subject" varcha
 -- table worker_capability
 CREATE TABLE "worker_capability" ( "id" varchar NOT NULL PRIMARY KEY, "builder_id" varchar NOT NULL, "system" varchar NOT NULL, "generation" varchar NOT NULL, "fingerprint" varchar NOT NULL, "request" json_text NOT NULL, "status" varchar NOT NULL, "requested_at" bigint NOT NULL, "verified_at" bigint, "proof" json_text NOT NULL, "error" varchar, FOREIGN KEY ("builder_id") REFERENCES "builder" ("id") ON DELETE CASCADE );
 
+-- table worker_jobs
+CREATE TABLE "worker_jobs" ( "id" varchar NOT NULL PRIMARY KEY, "slots" integer NOT NULL, "probe" json_text, FOREIGN KEY ("id") REFERENCES "builder" ("id") ON DELETE CASCADE );
+
 -- table worker_policy
 CREATE TABLE "worker_policy" ( "id" varchar NOT NULL PRIMARY KEY, "trusted" boolean NOT NULL, "labels" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "builder" ("id") ON DELETE CASCADE );
 

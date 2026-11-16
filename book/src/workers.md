@@ -36,6 +36,21 @@ store path the server copied, as a `DynamicUser` with `PrivateTmp`,
 account itself still never runs repository code. Without `jobs.enable` the
 operation is refused, and the worker only builds.
 
+Before a worker gets its first job, the server probes it: it starts a job unit
+that only reports the UID it runs as, and the worker is used for jobs only if
+that UID is a `DynamicUser`. A failed probe is retried after ten minutes.
+`muros builder probe-jobs NAME` probes at once, and
+`GET /api/v1/builders/{name}/policy` shows the result. A worker runs as many
+jobs at once as its Nix `jobs` count, or `muros builder policy NAME --slots N`.
+Jobs wait while every suitable worker is busy.
+
+Jobs also respect the worker's policy: `--trusted` workers receive secrets and
+never run untrusted changes, `--label` values must cover a job's `labels` and
+`features`, and `jobs.features` lists the sandbox relaxations (`kvm`, `userns`)
+the operator allows. `jobs.cacheAge` (default `14d`) expires
+[job caches](recipes.md#jobs). Jobs run only for the worker's own system;
+emulated job systems are not supported.
+
 Activation is a separate administrator operation. The dedicated account defaults
 to `muros-worker`; register that username in Muros. No emulator is installed by
 default. The explicit emulation option affects the host kernel's binfmt setup.

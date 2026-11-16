@@ -200,6 +200,12 @@ pub enum BuilderCommand {
         trusted: bool,
         #[arg(long = "label")]
         labels: Vec<String>,
+        #[arg(long, help = "CI jobs this worker runs at once")]
+        slots: Option<i32>,
+    },
+    #[command(about = "Run a trivial job on a worker to verify the job sandbox")]
+    ProbeJobs {
+        name: String,
     },
     List,
     #[command(about = "Create or replace a builder; disabled unless --enabled is supplied")]

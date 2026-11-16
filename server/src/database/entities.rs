@@ -102,6 +102,7 @@ entity!(secret, "secret", {
 });
 entity!(worker_policy, "worker_policy", { trusted: bool, labels: Json });
 entity!(run_context, "run_context", { context: Json });
+entity!(worker_jobs, "worker_jobs", { slots: i32, probe: Option<Json> });
 
 pub mod feed {
     use sea_orm::entity::prelude::*;

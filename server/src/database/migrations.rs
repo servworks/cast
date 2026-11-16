@@ -43,6 +43,7 @@ impl MigratorTrait for Migrator {
             Box::new(JobPolicy),
             Box::new(CiFeed),
             Box::new(ForgeExtraction),
+            Box::new(WorkerJobs),
         ]
     }
 }
@@ -105,6 +106,31 @@ impl MigrationTrait for BuildAttempts {
             .await?;
         manager
             .drop_table(Table::drop().table(Alias::new("build_attempt")).to_owned())
+            .await
+    }
+}
+
+struct WorkerJobs;
+impl MigrationName for WorkerJobs {
+    fn name(&self) -> &str {
+        "m0022_worker_jobs"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for WorkerJobs {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let mut table = frozen::worker_jobs();
+        table.foreign_key(
+            ForeignKey::create()
+                .from(Alias::new("worker_jobs"), Alias::new("id"))
+                .to(Alias::new("builder"), Alias::new("id"))
+                .on_delete(ForeignKeyAction::Cascade),
+        );
+        manager.create_table(table).await
+    }
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(Alias::new("worker_jobs")).to_owned())
             .await
     }
 }
