@@ -9,6 +9,7 @@
   - [Publishing and retention](publishing.md)
   - [Integrations](integrations.md)
   - [Forges](forges.md)
+  - [Moving from Gitea Actions](cutover.md)
   - [Importing state](migration.md)
 - [Reference](reference.md)
   - [Server configuration](configuration.md)

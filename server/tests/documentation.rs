@@ -38,6 +38,7 @@ fn documented_lua_examples_and_selfhost_plan_execute() -> Result<()> {
         include_str!("../../book/src/recipes.md"),
         include_str!("../../book/src/configuration.md"),
         include_str!("../../book/src/discovery.md"),
+        include_str!("../../book/src/cutover.md"),
         include_str!("../../README.md"),
     ] {
         for block in page.split("```lua\n").skip(1) {
