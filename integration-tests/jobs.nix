@@ -28,6 +28,9 @@ let
     muros.job { name = "cleanup", needs = { "greet" }, when = "always", run = "echo cleanup-ran" }
     muros.job { name = "notify", needs = { "greet" }, when = "failure", run = "echo should-not-run" }
     muros.job { name = "flaky", optional = true, run = "exit 7" }
+    muros.job { name = "isolated", network = false, resources = { memory = "256M", cpus = 1 },
+      run = "! curl -sS --max-time 3 http://server:8090/health; echo memory=$(cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max); echo cpu=$(cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/cpu.max)" }
+    muros.job { name = "needs-gpu", labels = { "gpu" }, optional = true, run = "true" }
     for _, name in ipairs({ "serial-a", "serial-b" }) do
       muros.job { name = name, concurrency = "serial", cancel = false,
         run = "echo start=$(date +%s%N); sleep 3; echo end=$(date +%s%N)" }
@@ -183,6 +186,9 @@ in pkgs.testers.runNixOSTest {
         return int(values["start"]), int(values["end"])
     first, second = sorted([window(by_name["@job::serial-a"]), window(by_name["@job::serial-b"])])
     assert first[1] <= second[0], (first, second)
+    isolated = job_log(by_name["@job::isolated"])
+    assert by_name["@job::isolated"]["status"] == "succeeded" and "memory=268435456" in isolated and "cpu=100000 100000" in isolated, isolated
+    assert by_name["@job::needs-gpu"]["status"] == "failed" and "gpu" in by_name["@job::needs-gpu"]["error"], by_name["@job::needs-gpu"]
     first_cache = job_log(by_name["@job::cached"])
     assert "cache-miss" in first_cache and "saved cache deps-" in first_cache, first_cache
     assert "report-read-artifact" in report, report

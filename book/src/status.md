@@ -33,8 +33,8 @@ Job caches follow the poisoning rule: a ref writes only its own caches.
 
 Concurrency groups, `cancel = false` and the `interrupted` state are implemented.
 
-Not implemented yet:
-worker labels, resources and features for jobs.
+Worker labels, sandbox features, `network = false` and per-job resources are
+implemented.
 
 Passing local tests does not establish a live deployment. Verify a real
 deployment with an actual build before relying on it.

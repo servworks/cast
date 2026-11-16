@@ -555,8 +555,19 @@ async fn session(
         if !candidate.machine.enabled || !candidate.machine.systems.contains(&spec.system) {
             continue;
         }
-        let trusted_worker = crate::secrets::trusted(state, &candidate.machine.name).await?;
-        if (!spec.secrets.is_empty() && !trusted_worker) || (!trusted_run && trusted_worker) {
+        let policy = crate::secrets::policy(state, &candidate.machine.name).await?;
+        let trusted_worker = policy.as_ref().is_some_and(|policy| policy.trusted);
+        let labels: Vec<String> = policy
+            .as_ref()
+            .and_then(|policy| serde_json::from_value(policy.labels.clone()).ok())
+            .unwrap_or_default();
+        if (!spec.secrets.is_empty() && !trusted_worker)
+            || (!trusted_run && trusted_worker)
+            || !spec
+                .worker_labels()
+                .iter()
+                .all(|label| labels.contains(label))
+        {
             continue;
         }
         binding = Some(candidate);
@@ -569,7 +580,11 @@ async fn session(
                 spec.name, spec.system
             )
         } else if spec.secrets.is_empty() {
-            format!("no enabled, execution-verified worker for {}", spec.system)
+            format!(
+                "no enabled, execution-verified worker for {} with labels {:?}",
+                spec.system,
+                spec.worker_labels()
+            )
         } else {
             format!(
                 "job {} uses secrets, and no trusted worker for {} is available",
@@ -638,13 +653,14 @@ async fn session(
     let directory = tempfile::tempdir_in(&state.config.state.path)?;
     let (own, fallback) = cache_scopes(state, &parent, &spec, trusted_run).await?;
     let operation = format!(
-        "{} {} {} {own} {fallback} --stdio",
+        "{} {} {} {own} {fallback} {} --stdio",
         binding
             .profile
             .program(false)?
             .replacen("-v2-build-", "-v3-job-", 1),
         step.display(),
-        spec.timeout_seconds
+        spec.timeout_seconds,
+        spec.worker_flags()
     );
     let mut ssh =
         crate::builders::ssh_command(&binding.machine, &key, directory.path(), &operation).await?;
@@ -856,6 +872,10 @@ mod tests {
             cache: None,
             cancel: true,
             concurrency: None,
+            labels: Vec::new(),
+            features: Vec::new(),
+            network: true,
+            resources: None,
         }
     }
 

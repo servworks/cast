@@ -409,6 +409,10 @@ async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result
         cache: None,
         cancel: true,
         concurrency: None,
+        labels: Vec::new(),
+        features: Vec::new(),
+        network: true,
+        resources: None,
     };
     let jobs = [
         job("shell", Some(".#ci"), &[]),

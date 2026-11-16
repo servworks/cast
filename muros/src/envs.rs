@@ -136,6 +136,10 @@ mod tests {
             cache: None,
             cancel: true,
             concurrency: None,
+            labels: Vec::new(),
+            features: Vec::new(),
+            network: true,
+            resources: None,
         }
     }
 

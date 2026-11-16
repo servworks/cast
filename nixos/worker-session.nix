@@ -1,4 +1,4 @@
-{ pkgs, cores ? 1, maxJobs ? 1, jobs ? false, jobMemoryMax ? "8G", jobTasksMax ? 4096 }:
+{ pkgs, cores ? 1, maxJobs ? 1, jobs ? false, jobMemoryMax ? "8G", jobTasksMax ? 4096, jobFeatures ? [ ] }:
 assert cores >= 1 && cores <= 1024;
 assert maxJobs >= 1 && maxJobs <= 1024;
 let
@@ -38,11 +38,49 @@ in pkgs.writeShellApplication {
         ;;
       'muros-worker-v3-job-${report.profile_id} '*' --stdio')
         ${if jobs then ''
-        read -r _ step timeout own fallback _ <<< "$SSH_ORIGINAL_COMMAND"
-        if [[ ! "$step" =~ ^/nix/store/[0-9a-z]{32}-[^/]+/bin/muros-step$ ]] || [[ ! -x "$step" ]] || [[ ! "$timeout" =~ ^[0-9]{1,6}$ ]] \
-          || [[ ! "$own" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$fallback" =~ ^(-|[0-9a-f]{32})$ ]]; then
+        read -r _ step timeout own fallback flags _ <<< "$SSH_ORIGINAL_COMMAND"
+        reject() {
           printf '%s\n' 'Invalid Muros job request.' >&2
           exit 126
+        }
+        if [[ ! "$step" =~ ^/nix/store/[0-9a-z]{32}-[^/]+/bin/muros-step$ ]] || [[ ! -x "$step" ]] || [[ ! "$timeout" =~ ^[0-9]{1,6}$ ]] \
+          || [[ ! "$own" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$fallback" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$flags" =~ ^(-|[a-zA-Z0-9=,]{1,128})$ ]]; then
+          reject
+        fi
+        bytes() {
+          local value=''${1%[KMG]}
+          case "$1" in
+            *K) echo $((value * 1024)) ;;
+            *M) echo $((value * 1048576)) ;;
+            *G) echo $((value * 1073741824)) ;;
+            *) echo "$value" ;;
+          esac
+        }
+        limits=()
+        if [[ "$flags" != - ]]; then
+          IFS=, read -ra items <<< "$flags"
+          for item in "''${items[@]}"; do
+            case "$item" in
+              nonet) limits+=(--property=PrivateNetwork=yes) ;;
+              kvm) ${if builtins.elem "kvm" jobFeatures then ''limits+=(--property=PrivateDevices=no "--property=DeviceAllow=/dev/kvm rw")'' else "reject"} ;;
+              userns) ${if builtins.elem "userns" jobFeatures then ":" else "reject"} ;;
+              memory=*)
+                value=''${item#memory=}
+                if [[ ! "$value" =~ ^[0-9]{1,6}[KMG]$ ]] || (( $(bytes "$value") > $(bytes ${jobMemoryMax}) )); then
+                  reject
+                fi
+                limits+=("--property=MemoryMax=$value")
+                ;;
+              cpus=*)
+                value=''${item#cpus=}
+                if [[ ! "$value" =~ ^[0-9]{1,3}$ ]] || (( value < 1 || value > 256 )); then
+                  reject
+                fi
+                limits+=("--property=CPUQuota=$((value * 100))%")
+                ;;
+              *) reject ;;
+            esac
+          done
         fi
         cache=()
         if [[ "$own" != - ]]; then
@@ -56,7 +94,7 @@ in pkgs.writeShellApplication {
           --property=DynamicUser=yes --property=PrivateTmp=yes --property=ProtectSystem=strict \
           --property=ProtectHome=yes --property=NoNewPrivileges=yes --property=PrivateDevices=yes \
           --property=RuntimeMaxSec="$timeout" --property=MemoryMax=${jobMemoryMax} \
-          --property=TasksMax=${toString jobTasksMax} --property=WorkingDirectory=/var/tmp "''${cache[@]}" \
+          --property=TasksMax=${toString jobTasksMax} --property=WorkingDirectory=/var/tmp "''${cache[@]}" "''${limits[@]}" \
           -- "$step" --stdio --workspace /var/tmp/muros-workspace
         '' else ''
         printf '%s\n' 'This Muros worker does not run jobs; enable services.muros-worker.jobs.enable.' >&2

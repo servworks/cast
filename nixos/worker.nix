@@ -7,6 +7,7 @@ let
     jobs = cfg.jobs.enable;
     jobMemoryMax = cfg.jobs.memoryMax;
     jobTasksMax = cfg.jobs.tasksMax;
+    jobFeatures = cfg.jobs.features;
   };
 in {
   options.services.muros-worker = {
@@ -21,6 +22,7 @@ in {
       enable = lib.mkEnableOption "running repository CI jobs as throwaway systemd DynamicUser units";
       memoryMax = lib.mkOption { type = lib.types.str; default = "8G"; description = "MemoryMax for each job unit."; };
       tasksMax = lib.mkOption { type = lib.types.ints.positive; default = 4096; description = "TasksMax for each job unit."; };
+      features = lib.mkOption { type = lib.types.listOf (lib.types.enum [ "kvm" "userns" ]); default = [ ]; description = "Sandbox relaxations jobs may request with features; also add them as worker labels."; };
       cacheAge = lib.mkOption { type = lib.types.str; default = "14d"; description = "Job caches unused for this long are deleted by systemd-tmpfiles."; };
     };
   };

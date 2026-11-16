@@ -41,6 +41,14 @@ pub struct JobSpec {
     pub cancel: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default = "enabled", skip_serializing_if = "Clone::clone")]
+    pub network: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,7 +205,11 @@ impl JobSpec {
                     "function",
                     "cache",
                     "cancel",
-                    "concurrency"
+                    "concurrency",
+                    "labels",
+                    "features",
+                    "network",
+                    "resources"
                 ]
                 .contains(&key.as_str()),
                 "unknown job field {key:?}"
@@ -249,6 +261,17 @@ impl JobSpec {
                 Some(value) => value.as_bool().context("cancel must be a boolean")?,
             },
             concurrency: text("concurrency"),
+            labels: strings(merged.get("labels"), "labels")?,
+            features: strings(merged.get("features"), "features")?,
+            network: match merged.get("network") {
+                None => true,
+                Some(value) => value.as_bool().context("network must be a boolean")?,
+            },
+            resources: merged
+                .get("resources")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .context("resources must be { memory = \"8G\", cpus = 4 }")?,
             shell: text("shell"),
             packages,
             system: text("system").unwrap_or_else(|| default_system.to_owned()),
@@ -317,6 +340,27 @@ impl JobSpec {
             "job {}: secrets are at most 32 uppercase names",
             self.name
         );
+        ensure!(
+            self.labels.len() <= 16
+                && self
+                    .labels
+                    .iter()
+                    .all(|label| crate::builder::validate_word(label).is_ok()),
+            "job {}: labels are at most 16 worker labels",
+            self.name
+        );
+        ensure!(
+            self.features
+                .iter()
+                .all(|feature| FEATURES.contains(&feature.as_str())),
+            "job {}: features are {FEATURES:?}",
+            self.name
+        );
+        if let Some(resources) = &self.resources {
+            resources
+                .validate()
+                .with_context(|| format!("job {}: invalid resources", self.name))?;
+        }
         if let Some(group) = &self.concurrency {
             crate::repo_config::validate_recipe_name(group)
                 .with_context(|| format!("job {}: invalid concurrency group", self.name))?;
@@ -345,6 +389,67 @@ impl JobSpec {
             "{:x}",
             sha2::Sha256::digest(serde_json::to_vec(self)?)
         ))
+    }
+}
+
+pub const FEATURES: [&str; 2] = ["kvm", "userns"];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resources {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+}
+
+impl Resources {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(memory) = &self.memory {
+            let (number, unit) = memory.split_at(memory.len().saturating_sub(1));
+            ensure!(
+                !number.is_empty()
+                    && number.len() <= 6
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+                    && matches!(unit, "K" | "M" | "G"),
+                "resources.memory is a size like \"512M\" or \"8G\""
+            );
+        }
+        if let Some(cpus) = self.cpus {
+            ensure!((1..=256).contains(&cpus), "resources.cpus is 1 to 256");
+        }
+        Ok(())
+    }
+}
+
+impl JobSpec {
+    pub fn worker_flags(&self) -> String {
+        let mut flags: Vec<String> = Vec::new();
+        if !self.network {
+            flags.push("nonet".into());
+        }
+        flags.extend(self.features.iter().cloned());
+        if let Some(resources) = &self.resources {
+            if let Some(memory) = &resources.memory {
+                flags.push(format!("memory={memory}"));
+            }
+            if let Some(cpus) = resources.cpus {
+                flags.push(format!("cpus={cpus}"));
+            }
+        }
+        if flags.is_empty() {
+            "-".into()
+        } else {
+            flags.join(",")
+        }
+    }
+
+    pub fn worker_labels(&self) -> Vec<String> {
+        let mut labels = self.labels.clone();
+        labels.extend(self.features.iter().cloned());
+        labels.sort();
+        labels.dedup();
+        labels
     }
 }
 

@@ -191,6 +191,15 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   in the job log, including their base64 and URL-encoded forms. That is defence
   in depth, not a guarantee.
 
+- `labels = { "arm-board" }` runs the job only on workers whose policy has all
+  these labels (`muros builder policy NAME --label arm-board`).
+- `features = { "kvm" }` or `{ "userns" }` relaxes the job sandbox: `kvm` opens
+  `/dev/kvm`, `userns` asks for unprivileged user namespaces. A feature counts
+  as a label too, and the worker must also allow it with
+  `services.muros-worker.jobs.features`.
+- `network = false` gives the job no network at all.
+- `resources = { memory = "4G", cpus = 2 }` sets the job's memory limit
+  (at most the worker's `jobs.memoryMax`) and a CPU quota.
 - `concurrency = "deploy-prod"` runs at most one job of that group per
   repository at a time; the others wait in the queue.
 - `cancel = false` lets a started job finish when a newer push supersedes its
