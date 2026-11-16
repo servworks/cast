@@ -275,3 +275,29 @@ async fn push_and_release_events_keep_distinct_history_for_the_same_commit() -> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_policy_loads_never_queue_builds_and_keep_the_last_good_rules() -> Result<()> {
+    let (_root, source, state, repository) = fixture().await?;
+    commit(&source, ".muros.lua", "this is not a usable policy").await?;
+    for _ in 0..2 {
+        assert!(rules::poll(&state, &repository).await.is_err());
+        assert!(runs(&state).await?.is_empty());
+        let record = rules::settings(&state, &repository).await?;
+        assert!(record.error.is_some() && record.resolved.is_none());
+    }
+    git(&source, &["rm", "-q", ".muros.lua"]).await?;
+    git(&source, &["commit", "-qm", "test:remove policy"]).await?;
+    rules::poll(&state, &repository).await?;
+    assert_eq!(runs(&state).await?.len(), 1);
+    let good = rules::settings(&state, &repository).await?;
+    assert!(good.error.is_none() && good.resolved.is_some());
+    commit(&source, ".muros.lua", "this is not a usable policy").await?;
+    rules::poll(&state, &repository).await?;
+    let record = rules::settings(&state, &repository).await?;
+    assert_eq!(record.resolved, good.resolved);
+    assert_eq!(record.source_head, good.source_head);
+    assert!(record.error.unwrap().contains("last good rules"));
+    assert_eq!(record.decision, "Queued 1 matching build(s)");
+    Ok(())
+}

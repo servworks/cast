@@ -129,31 +129,55 @@ async fn resolve_inner(state: &AppState, repository: &repo::Model) -> Result<Res
         muros::git::Git::default()
             .checkout(local.as_str(), head, &tree)
             .await?;
+        let mut transient = false;
         let loaded = async {
             let has_file = configuration_file(&tree)?;
             let config = if has_file {
-                let context = RunContext {
-                    branch: repository.default_branch.clone(),
-                    default_branch: repository.default_branch.clone(),
-                    commit: head.clone(),
-                    changed_files: git.changed_files(&tree).await?,
-                    event: "policy".into(),
-                    ..Default::default()
-                };
-                crate::recipes::load(
-                    &tree,
-                    context,
-                    state.config.lua.clone(),
-                    &std::env::current_exe()?,
-                )
-                .await?
-                .config()?
+                let report = async {
+                    let context = RunContext {
+                        branch: repository.default_branch.clone(),
+                        default_branch: repository.default_branch.clone(),
+                        commit: head.clone(),
+                        changed_files: git.changed_files(&tree).await?,
+                        event: "policy".into(),
+                        ..Default::default()
+                    };
+                    crate::recipes::load(
+                        &tree,
+                        context,
+                        state.config.lua.clone(),
+                        &std::env::current_exe()?,
+                    )
+                    .await
+                }
+                .await
+                .inspect_err(|_| transient = true)?;
+                report.config()?
             } else {
                 RepoConfig::from_snapshot(record.config.clone())?
             };
             Ok::<_, anyhow::Error>((config, has_file))
         }
         .await;
+        if let Err(error) = &loaded
+            && transient
+            && let Some(previous) = record.resolved.clone()
+        {
+            record.error = Some(
+                format!("Rule refresh failed; the last good rules still apply: {error:#}")
+                    .chars()
+                    .take(2000)
+                    .collect(),
+            );
+            record.decision = "Rule refresh failed; using the last good rules".into();
+            save(state, record.clone()).await?;
+            return Ok(Resolved {
+                record,
+                config: RepoConfig::from_snapshot(previous)?,
+                refs,
+                mirror,
+            });
+        }
         record.source_head = Some(head.clone());
         record.source_url = repository.url.clone();
         match loaded {
@@ -343,21 +367,7 @@ pub async fn manual(state: &AppState, repository: &repo::Model) -> Result<Candid
 }
 
 pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
-    let mut policy = match resolve(state, repository).await {
-        Ok(policy) => policy,
-        Err(error) => {
-            if let Some(record) = repo_settings::Entity::find_by_id(&repository.id)
-                .one(&state.db)
-                .await?
-                && record.error.is_some()
-                && record.resolved.is_none()
-                && let Some(head) = record.source_head
-            {
-                pipeline::enqueue(state, &repository.id, &repository.default_branch, &head).await?;
-            }
-            return Err(error);
-        }
-    };
+    let mut policy = resolve(state, repository).await?;
     let rules = policy.config.trigger_rules(&repository.default_branch);
     let git = pipeline::fetcher(repository)?;
     let branches = policy

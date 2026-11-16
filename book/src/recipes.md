@@ -158,8 +158,11 @@ replaces only the selected job. New commits produce new configuration evaluation
 Use **Repository → Rules** for projects without a configuration file, or assign
 the same settings in `.muros.lua`. The file on the **registered default branch**
 controls scheduling and overrides UI defaults; invalid Lua fails closed rather
-than falling back to UI settings. The selected build commit supplies its own
-recipes. UI defaults apply to that build only when it has no `.muros.lua`.
+than falling back to UI settings, and queues no build. When the policy cannot be
+loaded for an infrastructure reason, such as a Lua worker timeout, polling keeps
+the last good rules and retries the load on the next poll. The selected build
+commit supplies its own recipes. UI defaults apply to that build only when it
+has no `.muros.lua`.
 
 ```lua
 muros.trigger = {
