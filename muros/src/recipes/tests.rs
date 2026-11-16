@@ -561,3 +561,34 @@ fn a_separate_config_root_supplies_lua_while_files_come_from_the_worktree() -> R
     assert_eq!(names, ["from-base"]);
     Ok(())
 }
+
+#[test]
+fn file_hashes_are_stable_and_follow_content() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("Cargo.lock"), "first")?;
+    std::fs::write(root.path().join("other.lock"), "other")?;
+    let script = r#"local muros = require("muros")
+    local one = muros.files.hash("Cargo.lock")
+    assert(one == muros.files.hash("Cargo.lock"))
+    assert(#one == 64)
+    assert(one ~= muros.files.hash("Cargo.lock", "*.lock"))
+    muros.recipe { name = "r" .. string.sub(one, 1, 8) }"#;
+    std::fs::write(root.path().join(".muros.lua"), script)?;
+    let first = evaluate(root.path(), ".muros.lua", &context(), &Limits::default()).config()?;
+    std::fs::write(root.path().join("Cargo.lock"), "second")?;
+    let second = evaluate(root.path(), ".muros.lua", &context(), &Limits::default()).config()?;
+    assert_ne!(
+        first.recipes.unwrap()[0].name,
+        second.recipes.unwrap()[0].name
+    );
+    std::fs::write(
+        root.path().join(".muros.lua"),
+        "local muros = require('muros'); muros.files.hash()",
+    )?;
+    assert!(
+        evaluate(root.path(), ".muros.lua", &context(), &Limits::default())
+            .config()
+            .is_err()
+    );
+    Ok(())
+}

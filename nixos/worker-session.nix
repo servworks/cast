@@ -38,17 +38,25 @@ in pkgs.writeShellApplication {
         ;;
       'muros-worker-v3-job-${report.profile_id} '*' --stdio')
         ${if jobs then ''
-        read -r _ step timeout _ <<< "$SSH_ORIGINAL_COMMAND"
-        if [[ ! "$step" =~ ^/nix/store/[0-9a-z]{32}-[^/]+/bin/muros-step$ ]] || [[ ! -x "$step" ]] || [[ ! "$timeout" =~ ^[0-9]{1,6}$ ]]; then
+        read -r _ step timeout own fallback _ <<< "$SSH_ORIGINAL_COMMAND"
+        if [[ ! "$step" =~ ^/nix/store/[0-9a-z]{32}-[^/]+/bin/muros-step$ ]] || [[ ! -x "$step" ]] || [[ ! "$timeout" =~ ^[0-9]{1,6}$ ]] \
+          || [[ ! "$own" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$fallback" =~ ^(-|[0-9a-f]{32})$ ]]; then
           printf '%s\n' 'Invalid Muros job request.' >&2
           exit 126
+        fi
+        cache=()
+        if [[ "$own" != - ]]; then
+          cache+=("--property=CacheDirectory=muros/$own")
+        fi
+        if [[ "$fallback" != - && "$fallback" != "$own" ]]; then
+          cache+=("--property=BindReadOnlyPaths=-/var/cache/private/muros/$fallback:/var/cache/muros-default")
         fi
         exec ${pkgs.systemd}/bin/systemd-run --quiet --pipe --wait --collect --service-type=exec \
           --unit "muros-job-$(cat /proc/sys/kernel/random/uuid)" \
           --property=DynamicUser=yes --property=PrivateTmp=yes --property=ProtectSystem=strict \
           --property=ProtectHome=yes --property=NoNewPrivileges=yes --property=PrivateDevices=yes \
           --property=RuntimeMaxSec="$timeout" --property=MemoryMax=${jobMemoryMax} \
-          --property=TasksMax=${toString jobTasksMax} --property=WorkingDirectory=/var/tmp \
+          --property=TasksMax=${toString jobTasksMax} --property=WorkingDirectory=/var/tmp "''${cache[@]}" \
           -- "$step" --stdio --workspace /var/tmp/muros-workspace
         '' else ''
         printf '%s\n' 'This Muros worker does not run jobs; enable services.muros-worker.jobs.enable.' >&2

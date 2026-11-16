@@ -25,6 +25,9 @@ use crate::{
 
 const CERTIFICATES: &str = "/etc/ssl/certs/ca-certificates.crt";
 const CAPTURE_BYTES: usize = 1024 * 1024;
+const DEFAULT_CACHE: &str = "/var/cache/muros-default";
+const CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const CACHE_KEYS: usize = 8;
 
 pub fn validate_environment(path: &str, store: &Path) -> Result<PathBuf> {
     let name = path
@@ -94,13 +97,39 @@ fn kill_group(id: i32) {
     );
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Caches {
+    pub own: Option<PathBuf>,
+    pub fallback: Option<PathBuf>,
+}
+
+impl Caches {
+    pub fn from_environment() -> Self {
+        let own = std::env::var_os("CACHE_DIRECTORY")
+            .and_then(|value| std::env::split_paths(&value).next())
+            .filter(|path| path.is_dir());
+        let fallback = Some(PathBuf::from(DEFAULT_CACHE)).filter(|path| path.is_dir());
+        Self { own, fallback }
+    }
+}
+
 pub async fn serve(
+    input: impl AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+    workspace: &Path,
+    store: &Path,
+) -> Result<()> {
+    serve_with(input, output, workspace, store, &Caches::from_environment()).await
+}
+
+pub async fn serve_with(
     mut input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
     workspace: &Path,
     store: &Path,
+    caches: &Caches,
 ) -> Result<()> {
-    let result = run(&mut input, &mut output, workspace, store).await;
+    let result = run(&mut input, &mut output, workspace, store, caches).await;
     let frame = match result {
         Ok(code) => Frame::Result { code, error: None },
         Err(error) => Frame::Result {
@@ -142,6 +171,7 @@ async fn run(
     output: &mut (impl AsyncWrite + Unpin),
     workspace: &Path,
     store: &Path,
+    caches: &Caches,
 ) -> Result<Option<i32>> {
     let (frame, script) = expect(input, "a job specification").await?;
     let Frame::Spec {
@@ -153,6 +183,7 @@ async fn run(
         artifacts,
         lua,
         base,
+        cache,
     } = frame
     else {
         bail!("the first job frame must be a specification");
@@ -205,6 +236,9 @@ async fn run(
     )
     .await?;
     let timeout = Duration::from_secs(timeout_seconds);
+    if let Some(cache) = &cache {
+        restore(output, caches, cache, &environment, workspace).await?;
+    }
     let code = match context {
         Some(context) => {
             let session = Session {
@@ -231,6 +265,11 @@ async fn run(
             .await?
         }
     };
+    if code == Some(0)
+        && let Some(cache) = &cache
+    {
+        save(output, caches, cache, &environment, workspace).await?;
+    }
     let staged = workspace.join("upload");
     let has_staged = std::fs::read_dir(&staged)?.next().is_some();
     if code == Some(0) && (!artifacts.is_empty() || has_staged) {
@@ -293,6 +332,151 @@ async fn shell_job(
         }
     }
     Ok(status.and_then(|status| status.code()))
+}
+
+fn cache_paths(cache: &crate::jobs::Cache, workspace: &Path) -> Vec<(PathBuf, PathBuf)> {
+    cache
+        .paths
+        .iter()
+        .map(|path| match path.strip_prefix("~/") {
+            Some(home) => (
+                Path::new("home").join(home),
+                workspace.join("home").join(home),
+            ),
+            None => (
+                Path::new("source").join(path),
+                workspace.join("source").join(path),
+            ),
+        })
+        .collect()
+}
+
+async fn copy(environment: &Path, workspace: &Path, from: &Path, to: &Path) -> Result<()> {
+    let mut child = command(
+        environment,
+        workspace,
+        "if [ -d \"$3\" ]; then cp -a --reflink=auto -- \"$2/.\" \"$3\"; else mkdir -p -- \"$(dirname -- \"$3\")\" && cp -a --reflink=auto -- \"$2\" \"$3\"; fi",
+        &[from, to],
+    )
+    .spawn()?;
+    drop(child.stdin.take());
+    let finished = child.wait_with_output().await?;
+    ensure!(
+        finished.status.success(),
+        "copying {} failed: {}",
+        from.display(),
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    Ok(())
+}
+
+async fn note(output: &mut (impl AsyncWrite + Unpin), text: String) -> Result<()> {
+    job_protocol::write(output, &Frame::Log, format!("[muros: {text}]\n").as_bytes()).await
+}
+
+async fn restore(
+    output: &mut (impl AsyncWrite + Unpin),
+    caches: &Caches,
+    cache: &crate::jobs::Cache,
+    environment: &Path,
+    workspace: &Path,
+) -> Result<()> {
+    let found = [
+        (&caches.own, "this ref"),
+        (&caches.fallback, "the default branch"),
+    ]
+    .into_iter()
+    .find_map(|(root, origin)| {
+        let directory = root.as_ref()?.join(&cache.key);
+        directory.is_dir().then_some((directory, origin))
+    });
+    let Some((directory, origin)) = found else {
+        return note(output, format!("no cache {} yet", cache.key)).await;
+    };
+    for (stored, target) in cache_paths(cache, workspace) {
+        let source = directory.join(stored);
+        if source.exists() {
+            copy(environment, workspace, &source, &target).await?;
+        }
+    }
+    note(
+        output,
+        format!("restored cache {} from {origin}", cache.key),
+    )
+    .await
+}
+
+fn size(path: &Path) -> u64 {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !metadata.is_dir() {
+        return metadata.len();
+    }
+    std::fs::read_dir(path)
+        .map(|entries| entries.flatten().map(|entry| size(&entry.path())).sum())
+        .unwrap_or(0)
+}
+
+async fn save(
+    output: &mut (impl AsyncWrite + Unpin),
+    caches: &Caches,
+    cache: &crate::jobs::Cache,
+    environment: &Path,
+    workspace: &Path,
+) -> Result<()> {
+    let Some(root) = &caches.own else {
+        return note(
+            output,
+            format!(
+                "cache {} is not saved: this run cannot write caches",
+                cache.key
+            ),
+        )
+        .await;
+    };
+    let staging = root.join(format!(".{}.{}", cache.key, std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)?;
+    for (stored, target) in cache_paths(cache, workspace) {
+        if target.exists() {
+            copy(environment, workspace, &target, &staging.join(stored)).await?;
+        }
+    }
+    let bytes = size(&staging);
+    if bytes > CACHE_BYTES {
+        std::fs::remove_dir_all(&staging)?;
+        return note(
+            output,
+            format!(
+                "cache {} is not saved: {bytes} bytes exceed 8 GiB",
+                cache.key
+            ),
+        )
+        .await;
+    }
+    let destination = root.join(&cache.key);
+    let previous = root.join(format!(".{}.old.{}", cache.key, std::process::id()));
+    if destination.exists() {
+        std::fs::rename(&destination, &previous)?;
+    }
+    std::fs::rename(&staging, &destination)?;
+    let _ = std::fs::remove_dir_all(&previous);
+    let mut keys: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(root)?
+        .flatten()
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    keys.sort();
+    while keys.len() > CACHE_KEYS {
+        let (_, oldest) = keys.remove(0);
+        let _ = std::fs::remove_dir_all(oldest);
+    }
+    note(
+        output,
+        format!("saved cache {} ({} MiB)", cache.key, bytes / (1024 * 1024)),
+    )
+    .await
 }
 
 enum Event {
@@ -730,6 +914,17 @@ mod tests {
         files: &[(&str, &str)],
         lua: Option<LuaJob>,
     ) -> Result<Ran> {
+        cached(script, timeout_seconds, files, lua, None, Caches::default()).await
+    }
+
+    async fn cached(
+        script: &str,
+        timeout_seconds: u64,
+        files: &[(&str, &str)],
+        lua: Option<LuaJob>,
+        cache: Option<crate::jobs::Cache>,
+        caches: Caches,
+    ) -> Result<Ran> {
         let store = tempfile::tempdir()?;
         let environment = store
             .path()
@@ -758,7 +953,14 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let store_path = store.path().to_owned();
         let runtime = tokio::spawn(async move {
-            serve(worker_in, worker_out, workspace.path(), &store_path).await
+            serve_with(
+                worker_in,
+                worker_out,
+                workspace.path(),
+                &store_path,
+                &caches,
+            )
+            .await
         });
         let spec = Frame::Spec {
             version: job_protocol::VERSION,
@@ -769,6 +971,7 @@ mod tests {
             artifacts: vec!["input.txt".into()],
             lua: lua.is_some(),
             base: false,
+            cache,
         };
         job_protocol::write(&mut server, &spec, script.as_bytes()).await?;
         let secrets = BTreeMap::from([("TOKEN".to_owned(), "value-of-token".to_owned())]);
@@ -973,6 +1176,94 @@ muros.job {
             matches!(&ran.result, Frame::Result { error: Some(error), .. } if error.contains("timed out")),
             "{:?}",
             ran.result
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn caches_restore_own_or_default_and_save_only_when_writable() -> Result<()> {
+        let own = tempfile::tempdir()?;
+        let default = tempfile::tempdir()?;
+        std::fs::create_dir_all(default.path().join("deps/source/target"))?;
+        std::fs::write(
+            default.path().join("deps/source/target/marker"),
+            "from-default",
+        )?;
+        let cache = crate::jobs::Cache {
+            key: "deps".into(),
+            paths: vec!["target".into(), "~/.cache/tool".into()],
+        };
+        let writable = Caches {
+            own: Some(own.path().into()),
+            fallback: Some(default.path().into()),
+        };
+        let ran = cached(
+            "test \"$(cat target/marker)\" = from-default; echo own > target/marker; mkdir -p ~/.cache/tool; echo home > ~/.cache/tool/state",
+            30,
+            &[],
+            None,
+            Some(cache.clone()),
+            writable.clone(),
+        )
+        .await?;
+        let text = String::from_utf8(ran.logs)?;
+        assert_eq!(
+            ran.result,
+            Frame::Result {
+                code: Some(0),
+                error: None
+            },
+            "{text}"
+        );
+        assert!(
+            text.contains("restored cache deps from the default branch"),
+            "{text}"
+        );
+        assert!(text.contains("saved cache deps"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(own.path().join("deps/source/target/marker"))?.trim(),
+            "own"
+        );
+        let ran = cached(
+            "test \"$(cat target/marker)\" = own; test \"$(cat ~/.cache/tool/state)\" = home",
+            30,
+            &[],
+            None,
+            Some(cache.clone()),
+            writable,
+        )
+        .await?;
+        let text = String::from_utf8(ran.logs)?;
+        assert_eq!(
+            ran.result,
+            Frame::Result {
+                code: Some(0),
+                error: None
+            },
+            "{text}"
+        );
+        assert!(text.contains("restored cache deps from this ref"), "{text}");
+        let readonly = Caches {
+            own: None,
+            fallback: Some(default.path().into()),
+        };
+        let ran = cached(
+            "echo poisoned > target/marker",
+            30,
+            &[],
+            None,
+            Some(cache),
+            readonly,
+        )
+        .await?;
+        let text = String::from_utf8(ran.logs)?;
+        assert!(
+            text.contains("is not saved: this run cannot write caches"),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(default.path().join("deps/source/target/marker"))?,
+            "from-default"
         );
         Ok(())
     }

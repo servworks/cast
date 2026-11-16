@@ -31,6 +31,50 @@ pub struct JobSpec {
     pub secrets: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub function: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<Cache>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cache {
+    pub key: String,
+    pub paths: Vec<String>,
+}
+
+impl Cache {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.key.is_empty()
+                && self.key.len() <= 128
+                && !self.key.starts_with('.')
+                && self
+                    .key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)),
+            "cache keys are 1 to 128 letters, digits, dots, dashes or underscores"
+        );
+        ensure!(
+            !self.paths.is_empty() && self.paths.len() <= 16,
+            "a cache needs 1 to 16 paths"
+        );
+        for path in &self.paths {
+            let relative = path.strip_prefix("~/").unwrap_or(path);
+            ensure!(
+                !relative.is_empty()
+                    && relative.len() <= 256
+                    && !relative.starts_with('/')
+                    && !relative
+                        .split('/')
+                        .any(|part| part.is_empty() || part == "." || part == "..")
+                    && !relative
+                        .chars()
+                        .any(|c| c.is_control() || "*?[".contains(c)),
+                "cache paths are plain relative paths, or start with ~/: {path:?}"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +186,8 @@ impl JobSpec {
                     "optional",
                     "artifacts",
                     "secrets",
-                    "function"
+                    "function",
+                    "cache"
                 ]
                 .contains(&key.as_str()),
                 "unknown job field {key:?}"
@@ -184,6 +229,11 @@ impl JobSpec {
                 text("run").context("job requires run = \"shell script\" or a function")?
             },
             function,
+            cache: merged
+                .get("cache")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .context("cache must be { key = \"...\", paths = { ... } }")?,
             shell: text("shell"),
             packages,
             system: text("system").unwrap_or_else(|| default_system.to_owned()),
@@ -252,6 +302,11 @@ impl JobSpec {
             "job {}: secrets are at most 32 uppercase names",
             self.name
         );
+        if let Some(cache) = &self.cache {
+            cache
+                .validate()
+                .with_context(|| format!("job {}: invalid cache", self.name))?;
+        }
         for pattern in &self.artifacts {
             crate::step::validate_pattern(pattern)?;
         }

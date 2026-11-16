@@ -120,6 +120,31 @@ impl Files {
     }
 
     pub fn read(&self, path: &str) -> Result<String> {
+        String::from_utf8(self.read_bytes(path)?).context("repository file is not UTF-8")
+    }
+
+    pub fn hash(&self, patterns: &[String]) -> Result<String> {
+        use sha2::Digest;
+        ensure!(
+            !patterns.is_empty() && patterns.len() <= 64,
+            "files.hash needs 1 to 64 patterns"
+        );
+        let mut paths = std::collections::BTreeSet::new();
+        for pattern in patterns {
+            paths.extend(self.glob(pattern)?);
+        }
+        let mut digest = sha2::Sha256::new();
+        for path in paths {
+            let bytes = self.read_bytes(&path)?;
+            digest.update(path.as_bytes());
+            digest.update([0]);
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(&bytes);
+        }
+        Ok(format!("{:x}", digest.finalize()))
+    }
+
+    fn read_bytes(&self, path: &str) -> Result<Vec<u8>> {
         let file = self
             .open(path)?
             .with_context(|| format!("repository file {path:?} does not exist"))?;
@@ -133,7 +158,7 @@ impl Files {
         let total = self.bytes.get().saturating_add(bytes.len());
         self.bytes.set(total);
         ensure!(total <= TOTAL_BYTES, "repository read budget exceeds 8 MiB");
-        String::from_utf8(bytes).context("repository file is not UTF-8")
+        Ok(bytes)
     }
 
     pub fn glob(&self, pattern: &str) -> Result<Vec<String>> {

@@ -21,6 +21,7 @@ in {
       enable = lib.mkEnableOption "running repository CI jobs as throwaway systemd DynamicUser units";
       memoryMax = lib.mkOption { type = lib.types.str; default = "8G"; description = "MemoryMax for each job unit."; };
       tasksMax = lib.mkOption { type = lib.types.ints.positive; default = 4096; description = "TasksMax for each job unit."; };
+      cacheAge = lib.mkOption { type = lib.types.str; default = "14d"; description = "Job caches unused for this long are deleted by systemd-tmpfiles."; };
     };
   };
   config = lib.mkIf cfg.enable {
@@ -52,6 +53,7 @@ in {
     '';
     boot.binfmt.emulatedSystems = cfg.emulatedSystems;
     security.polkit.enable = lib.mkIf cfg.jobs.enable true;
+    systemd.tmpfiles.rules = lib.mkIf cfg.jobs.enable [ "d /var/cache/private 0700 root root -" "d /var/cache/private/muros 0755 root root ${cfg.jobs.cacheAge}" ];
     security.polkit.extraConfig = lib.mkIf cfg.jobs.enable ''
       polkit.addRule(function(action, subject) {
         if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "${cfg.user}") {

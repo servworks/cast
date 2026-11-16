@@ -305,6 +305,7 @@ async fn run_job(
         artifacts: job.artifacts.clone(),
         lua: job.function,
         base: false,
+        cache: job.cache.clone(),
     };
     job_protocol::write(&mut input, &spec, job.run.as_bytes()).await?;
     job_protocol::write(&mut input, &Frame::Secrets, &serde_json::to_vec(&granted)?).await?;
@@ -529,6 +530,7 @@ mod tests {
             artifacts: Vec::new(),
             secrets: Vec::new(),
             function: false,
+            cache: None,
         }
     }
 

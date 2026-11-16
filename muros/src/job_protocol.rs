@@ -27,6 +27,8 @@ pub enum Frame {
         lua: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         base: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache: Option<crate::jobs::Cache>,
     },
     Secrets,
     Context,
@@ -153,6 +155,7 @@ mod tests {
             artifacts: Vec::new(),
             lua: false,
             base: false,
+            cache: None,
         };
         write(&mut client, &spec, b"").await?;
         write(&mut client, &Frame::Log, b"bytes").await?;

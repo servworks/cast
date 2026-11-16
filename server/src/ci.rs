@@ -412,6 +412,36 @@ async fn execute(
     result.map(|_| ())
 }
 
+pub fn cache_scope(repository: &str, reference: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(format!("{repository}\0{reference}").as_bytes());
+    format!("{digest:x}")[..32].to_owned()
+}
+
+async fn cache_scopes(
+    state: &AppState,
+    parent: &run::Model,
+    spec: &JobSpec,
+    trusted: bool,
+) -> Result<(String, String)> {
+    if spec.cache.is_none() {
+        return Ok(("-".into(), "-".into()));
+    }
+    let repository = crate::database::entities::repo::Entity::find_by_id(&parent.repo_id)
+        .one(&state.db)
+        .await?
+        .context("repository removed")?;
+    let own = if trusted {
+        cache_scope(&parent.repo_id, &parent.branch)
+    } else {
+        "-".into()
+    };
+    Ok((
+        own,
+        cache_scope(&parent.repo_id, &repository.default_branch),
+    ))
+}
+
 async fn archive(
     input: &mut tokio::process::ChildStdin,
     mirror: &std::path::Path,
@@ -556,8 +586,9 @@ async fn session(
         String::from_utf8_lossy(&copied.stderr)
     );
     let directory = tempfile::tempdir_in(&state.config.state.path)?;
+    let (own, fallback) = cache_scopes(state, &parent, &spec, trusted_run).await?;
     let operation = format!(
-        "{} {} {} --stdio",
+        "{} {} {} {own} {fallback} --stdio",
         binding
             .profile
             .program(false)?
@@ -598,6 +629,7 @@ async fn session(
         artifacts: spec.artifacts.clone(),
         lua: spec.function,
         base: base.is_some(),
+        cache: spec.cache.clone(),
     };
     let granted = job_protocol::json_payload(&secrets, "the granted secrets")?;
     let lua = if spec.function {
@@ -771,6 +803,7 @@ mod tests {
             artifacts: Vec::new(),
             secrets: Vec::new(),
             function: false,
+            cache: None,
         }
     }
 

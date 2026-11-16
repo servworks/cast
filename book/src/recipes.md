@@ -97,6 +97,7 @@ All paths are relative to the repository root, not `flake_dir`.
 | `muros.files.read(path)` | UTF-8 contents, at most 1 MiB per read |
 | `muros.files.glob(pattern)` | Sorted matching regular-file paths |
 | `muros.files.changed(pattern)` | Whether any changed path matches |
+| `muros.files.hash(pattern, ...)` | SHA-256 hex digest of the matching files, stable across machines |
 
 Globs use `/` as a literal directory separator; `**` traverses directories.
 Absolute paths, `..`, `.git`, special files and symlinks are not readable.
@@ -189,6 +190,17 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   ref patterns don't match the run's branch or tag. Values are replaced by `***`
   in the job log, including their base64 and URL-encoded forms. That is defence
   in depth, not a guarantee.
+
+- `cache = { key = "cargo-" .. muros.files.hash("Cargo.lock"), paths = { "target", "~/.cargo/registry" } }`
+  keeps directories between runs on the same worker. Paths are relative to the
+  checkout, or to the job's home with `~/`. Before the job, the cache with that
+  key is restored from this ref's caches, or else from the default branch's.
+  After a successful job it is saved to this ref's caches only, so a branch can
+  never change what the default branch reads. Untrusted changes read but never
+  write. Each ref keeps its 8 newest keys of at most 8 GiB, and caches unused
+  for `services.muros-worker.jobs.cacheAge` (default 14 days) are deleted.
+  `muros.files.hash(pattern, ...)` gives a digest of the matching files for
+  such keys.
 
 The environment is built like any recipe and is never published; it appears in
 the run as `@env::NAME`, and the job as `@job::NAME`. The job then runs on an

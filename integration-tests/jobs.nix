@@ -29,6 +29,11 @@ let
     muros.job { name = "notify", needs = { "greet" }, when = "failure", run = "echo should-not-run" }
     muros.job { name = "flaky", optional = true, run = "exit 7" }
     muros.job {
+      name = "cached",
+      cache = { key = "deps-" .. string.sub(muros.files.hash("marker"), 1, 12), paths = { "target" } },
+      run = "if [ -f target/stamp ]; then echo cache-hit; else echo cache-miss; fi; mkdir -p target; echo stamp > target/stamp",
+    }
+    muros.job {
       name = "scripted",
       needs = { "greet" },
       packages = { "hello" },
@@ -166,6 +171,10 @@ in pkgs.testers.runNixOSTest {
     server.succeed(f"curl -fsS -o /tmp/greet.tar http://127.0.0.1:8090/api/v1/jobs/{greet['id']}/artifact")
     server.succeed("tar -xOf /tmp/greet.tar out/greeting.txt | grep artifact-content")
     report = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{by_name['@job::report']['id']}/log")
+    def job_log(job):
+        return server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{job['id']}/log")
+    first_cache = job_log(by_name["@job::cached"])
+    assert "cache-miss" in first_cache and "saved cache deps-" in first_cache, first_cache
     assert "report-read-artifact" in report, report
     scripted = by_name["@job::scripted"]
     assert scripted["status"] == "succeeded", scripted
@@ -188,6 +197,8 @@ in pkgs.testers.runNixOSTest {
     assert after["status"] == "skipped" and "needs broken failed" in after["error"], after
     output = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{broken['id']}/log")
     assert "before-failure" in output, output
+    second_cache = job_log(failed_jobs["@job::cached"])
+    assert "cache-hit" in second_cache and "restored cache deps-" in second_cache and "from this ref" in second_cache, second_cache
 
     builder.succeed("cd /srv/git/project && git checkout -q -b fork && git rm -q fail && sed -i 's/hello; id -u/exit 99; id -u/' .muros.lua && git commit -qam 'test:untrusted change' && git update-ref refs/pull/9/head HEAD && git checkout -q main && git branch -q -D fork")
     untrusted = builder.succeed("git -C /srv/git/project rev-parse refs/pull/9/head").strip()
@@ -199,6 +210,9 @@ in pkgs.testers.runNixOSTest {
     change_jobs = {job["attr"]: job for job in api("GET", f"runs/{run['id']}/jobs")}
     assert "@job::broken" not in change_jobs, change_jobs
     assert change_jobs["@job::scripted"]["status"] == "succeeded", change_jobs["@job::scripted"]
+    change_cache = job_log(change_jobs["@job::cached"])
+    assert "cache-hit" in change_cache and "from the default branch" in change_cache, change_cache
+    assert "cannot write caches" in change_cache, change_cache
     output = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{change_jobs['@job::greet']['id']}/log")
     assert "Hello, world!" in output, output
     events = [event for event in api("GET", "feed?limit=1000")["events"] if event["run"] == run["id"]]

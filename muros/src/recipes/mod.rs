@@ -425,6 +425,16 @@ fn evaluate_inner(
                 }),
             )?;
         }
+        let hashed = files.clone();
+        api.set(
+            ctx,
+            "hash",
+            native_callback(ctx, move |ctx, _, mut stack| {
+                let patterns = stack.consume::<Variadic<Vec<String>>>(ctx)?.0;
+                stack.replace(ctx, hashed.hash(&patterns).map_err(RuntimeError::new)?);
+                Ok(CallbackReturn::Return)
+            }),
+        )?;
         let changed = context.changed_files.clone();
         let incomplete = context.changed_incomplete;
         api.set(
