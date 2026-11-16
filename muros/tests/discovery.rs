@@ -47,6 +47,7 @@ async fn evaluate(source: &str, config: RepoConfig) -> Result<Vec<EvalJob>> {
         netrc_file: None,
         substituters: vec![],
         trusted_public_keys: vec![],
+        lock_override: None,
     };
     std::fs::create_dir(&settings.gc_roots)?;
     let command = eval::command(root.path(), &config, &settings, None)?;
@@ -263,5 +264,88 @@ async fn prefer_local_and_dependency_derivations_cannot_execute_on_controller() 
             "missing explicit execution-platform rejection: {log}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the Nix development shell; evaluates fixtures without building them"]
+async fn unlocked_inputs_are_locked_outside_the_repository_and_then_evaluate() -> Result<()> {
+    let dependency = tempfile::tempdir()?;
+    std::fs::write(
+        dependency.path().join("flake.nix"),
+        FLAKE.replace("muros-discovery", "muros-locked-input"),
+    )?;
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join("flake.nix"),
+        format!(
+            "{{ inputs.dependency.url = \"path:{}\"; outputs = {{ dependency, ... }}: {{ checks = dependency.checks; }}; }}",
+            dependency.path().display()
+        ),
+    )?;
+    git(root.path(), &["init", "-b", "main"]).await?;
+    git(root.path(), &["add", "flake.nix"]).await?;
+    git(root.path(), &["commit", "-m", "test:unlocked input"]).await?;
+    let revision = git(root.path(), &["rev-parse", "HEAD"]).await?;
+    let locks = tempfile::tempdir()?;
+    let output = locks.path().join("generated.lock");
+    let mut settings = EvalSettings {
+        revision,
+        workers: 1,
+        max_memory_size: 128,
+        sandbox: false,
+        procfs: ProcfsMode::Private,
+        timeout: Duration::from_secs(60),
+        gc_roots: root.path().join("roots"),
+        netrc_file: None,
+        substituters: vec![],
+        trusted_public_keys: vec![],
+        lock_override: None,
+    };
+    std::fs::create_dir(&settings.gc_roots)?;
+    let config = RepoConfig {
+        attribute: Some("checks".into()),
+        ..Default::default()
+    };
+    let mut command = eval::lock_command(root.path(), &config, &settings, None, &output)?;
+    let result = muros::process::output(&mut command, settings.timeout, 1024 * 1024).await?;
+    ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let lock: serde_json::Value = serde_json::from_slice(&std::fs::read(&output)?)?;
+    ensure!(lock["nodes"]["dependency"]["locked"].is_object(), "{lock}");
+    ensure!(
+        !root.path().join("flake.lock").exists(),
+        "the repository was written to"
+    );
+    ensure!(
+        git(root.path(), &["status", "--porcelain"])
+            .await?
+            .is_empty()
+    );
+    settings.lock_override = Some(output);
+    let command = eval::command(root.path(), &config, &settings, None)?;
+    let (tx, mut rx) = mpsc::channel(16);
+    let task = eval::run(command, settings.timeout, tx, None);
+    let collect = async {
+        let mut jobs = Vec::new();
+        while let Some(event) = rx.recv().await {
+            if let EvalEvent::Job(job) = event {
+                jobs.push(job);
+            }
+        }
+        jobs
+    };
+    let (result, jobs) = tokio::join!(task, collect);
+    result?;
+    ensure!(
+        jobs.iter().any(|job| job
+            .drv_path
+            .as_deref()
+            .is_some_and(|drv| drv.contains("muros-locked-input"))),
+        "{jobs:?}"
+    );
     Ok(())
 }

@@ -203,13 +203,22 @@ in pkgs.testers.runNixOSTest {
     empty = commit_script("if muros.files.exists('absent-file') then muros.recipe { name = 'unexpected' } end", "test:empty recipe plan")
     no_jobs = completed(empty, "succeeded")
     assert api("GET", f"runs/{no_jobs['id']}/jobs") == []
+    def rejected(commit, text):
+        import time
+        for _ in range(120):
+            settings = api("GET", "repos/test/lua/settings")
+            if settings["error"] and text in settings["error"] and settings["commit"] == commit:
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError(settings)
+        assert "no build was authorized" in settings["decision"], settings
+        assert not any(run["commit"] == commit for run in api("GET", "runs")), commit
+
     bad = commit_script("error('recipe-error-proof')", "test:recipe error")
-    failed = completed(bad, "failed")
-    assert "recipe-error-proof" in failed["error"], failed
-    assert failed["eval_log_id"] is not None and api("GET", f"runs/{failed['id']}/jobs") == []
+    rejected(bad, "recipe-error-proof")
     loop = commit_script("while true do end", "test:recipe fuel limit")
-    failed = completed(loop, "failed")
-    assert "instruction budget" in failed["error"], failed
+    rejected(loop, "instruction budget")
     recovery = commit_script("muros.recipe { name = 'recovered', attribute = 'second' }", "test:recipe recovery")
     recovered = completed(recovery, "succeeded")
     assert len(api("GET", f"runs/{recovered['id']}/jobs")) == 1

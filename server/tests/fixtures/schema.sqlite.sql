@@ -148,6 +148,9 @@ CREATE TABLE "run" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar NOT NU
 -- table run_event
 CREATE TABLE "run_event" ( "id" varchar NOT NULL PRIMARY KEY, "key" varchar NOT NULL, "context" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "run" ("id") ON DELETE CASCADE );
 
+-- table run_lock
+CREATE TABLE "run_lock" ( "id" varchar NOT NULL PRIMARY KEY, "locks" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "run" ("id") ON DELETE CASCADE );
+
 -- table run_manifest
 CREATE TABLE "run_manifest" ( "id" varchar NOT NULL PRIMARY KEY, "run_id" varchar NOT NULL, "created_at" bigint NOT NULL, "content" json_text NOT NULL, FOREIGN KEY ("run_id") REFERENCES "run" ("id") ON DELETE CASCADE );
 

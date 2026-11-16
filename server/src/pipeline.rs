@@ -750,6 +750,7 @@ async fn evaluate_inner(
         netrc_file: None,
         substituters,
         trusted_public_keys,
+        lock_override: None,
     };
     group = if settings.sandbox {
         Some(
@@ -760,8 +761,10 @@ async fn evaluate_inner(
     } else {
         None
     };
+    let locks = crate::locks::resolve(state, run, &config, worktree, &settings, group.as_ref(), &capture).await?;
+    let input_locks = generated_locks(input_locks, &locks.digests);
         let (sender, mut receiver) = mpsc::channel(2);
-        let evaluation = recipe_plan::evaluate(worktree, &config, &settings, group.as_ref(), selected.clone(), sender);
+        let evaluation = recipe_plan::evaluate(worktree, &config, &settings, group.as_ref(), selected.clone(), &locks.overrides, sender);
         tokio::pin!(evaluation);
         let mut done = None;
         let mut errors = 0;
@@ -950,6 +953,18 @@ async fn store_job_at(
     }
     transaction.commit().await?;
     Ok(())
+}
+
+fn generated_locks(mut inputs: Value, digests: &HashMap<Option<String>, String>) -> Value {
+    if let Some(entries) = inputs.as_array_mut() {
+        for entry in entries {
+            let recipe = entry["recipe"].as_str().map(str::to_owned);
+            if let Some(digest) = digests.get(&recipe) {
+                entry["generated_lock_sha256"] = json!(digest);
+            }
+        }
+    }
+    inputs
 }
 
 async fn requeue_run(state: &AppState, id: &str) -> Result<()> {

@@ -102,3 +102,4 @@ entity!(build_observation, "build_observation", {
 });
 entity!(pin_owner, "pin_owner", { repo_id: String, endpoint: String, name: String, claimed_at: i64 });
 entity!(repo_cache, "repo_cache", { caches: Json });
+entity!(run_lock, "run_lock", { locks: Json });

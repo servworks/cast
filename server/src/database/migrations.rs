@@ -39,6 +39,7 @@ impl MigratorTrait for Migrator {
             Box::new(BuildAttempts),
             Box::new(RepositoryIsolation),
             Box::new(QueryIndexes),
+            Box::new(RunLocks),
         ]
     }
 }
@@ -101,6 +102,31 @@ impl MigrationTrait for BuildAttempts {
             .await?;
         manager
             .drop_table(Table::drop().table(Alias::new("build_attempt")).to_owned())
+            .await
+    }
+}
+
+struct RunLocks;
+impl MigrationName for RunLocks {
+    fn name(&self) -> &str {
+        "m0018_run_locks"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for RunLocks {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let mut table = frozen::run_lock();
+        table.foreign_key(
+            ForeignKey::create()
+                .from(Alias::new("run_lock"), Alias::new("id"))
+                .to(Alias::new("run"), Alias::new("id"))
+                .on_delete(ForeignKeyAction::Cascade),
+        );
+        manager.create_table(table).await
+    }
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(Alias::new("run_lock")).to_owned())
             .await
     }
 }

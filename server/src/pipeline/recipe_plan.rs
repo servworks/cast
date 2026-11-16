@@ -125,6 +125,7 @@ pub(super) async fn evaluate(
     settings: &EvalSettings,
     group: Option<&Cgroup>,
     selected: Option<HashMap<String, String>>,
+    locks: &HashMap<Option<String>, std::path::PathBuf>,
     sender: mpsc::Sender<Event>,
 ) -> Result<()> {
     let plans = match &config.recipes {
@@ -144,6 +145,7 @@ pub(super) async fn evaluate(
             continue;
         }
         let mut settings = settings.clone();
+        settings.lock_override = locks.get(&name).cloned();
         if let Some(name) = &name {
             settings.gc_roots = settings.gc_roots.join(format!("recipe-{index}"));
             tokio::fs::create_dir_all(&settings.gc_roots).await?;

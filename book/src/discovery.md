@@ -68,8 +68,12 @@ attributes, derivations, output names, execution requirements, cache observation
 alias identities and execution-verified builder candidates with blocking reasons.
 Required feature labels remain operator declarations. Lock
 contents are not exposed: digests identify committed input locks without leaking
-credential-bearing URLs. Missing locks are recorded as null; the pinned evaluator
-rejects inputs requiring lock-file updates. Candidates and cache states are
+credential-bearing URLs. Missing locks are recorded as null. When the repository
+commits no lock, or its lock misses inputs, muros locks those inputs to the newest
+revision their `flake.nix` URL names while planning the run, without writing to
+the repository. That lock is stored with the run, so every evaluation of the run
+and every restart use the same revisions, and the manifest records only its
+`generated_lock_sha256`. A new run locks again. Candidates and cache states are
 planning observations, not proof of execution on a particular machine. Worker
 readiness comes from [explicit probes](workers.md); actual job endpoint provenance
 is separate from candidate selection.
