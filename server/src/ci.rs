@@ -505,7 +505,7 @@ async fn session(
     );
     let directory = tempfile::tempdir_in(&state.config.state.path)?;
     let operation = format!(
-        "{} {} {}",
+        "{} {} {} --stdio",
         binding
             .profile
             .program(false)?
