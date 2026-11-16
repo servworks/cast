@@ -39,8 +39,16 @@ pub struct RunContext {
     pub commit: String,
     pub default_branch: String,
     pub changed_files: Vec<String>,
+    pub changed_incomplete: bool,
     pub tag: Option<String>,
     pub event: String,
+}
+
+impl RunContext {
+    pub fn changes(&mut self, changes: crate::git::Changes) {
+        self.changed_incomplete = !changes.complete;
+        self.changed_files = changes.files;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,11 +226,12 @@ fn evaluate_inner(
             }))?;
         }
         let changed = context.changed_files.clone();
+        let incomplete = context.changed_incomplete;
         api.set(ctx, "changed", native_callback(ctx, move |ctx, _, mut stack| {
             let pattern = stack.consume::<String>(ctx)?;
             validate_path(&pattern).map_err(RuntimeError::new)?;
             let pattern = glob::Pattern::new(&pattern).map_err(RuntimeError::new)?;
-            let changed = changed.iter().any(|path| pattern.matches_with(path, glob::MatchOptions {
+            let changed = incomplete || changed.iter().any(|path| pattern.matches_with(path, glob::MatchOptions {
                 case_sensitive: true, require_literal_separator: true, require_literal_leading_dot: false,
             }));
             stack.replace(ctx, changed);
@@ -232,7 +241,8 @@ fn evaluate_inner(
         module.set(ctx, "files", api)?;
         let context = value::from_json(ctx, &json!({"branch":context.branch, "commit":context.commit,
             "default_branch":context.default_branch, "is_default_branch":context.branch == context.default_branch,
-            "changed_files":context.changed_files, "tag":context.tag, "event":context.event}));
+            "changed_files":context.changed_files, "changed_complete": !context.changed_incomplete,
+            "tag":context.tag, "event":context.event}));
         if let Value::Table(context) = context {
             context.get::<_, Table>(ctx, "changed_files")?.set_readonly(&ctx, true);
             context.set_readonly(&ctx, true);

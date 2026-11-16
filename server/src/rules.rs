@@ -1,7 +1,12 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use muros::{git::References, recipes::RunContext, repo_config::RepoConfig, triggers::Mode};
+use muros::{
+    git::{Changes, References},
+    recipes::RunContext,
+    repo_config::RepoConfig,
+    triggers::Mode,
+};
 use sea_orm::{ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +28,8 @@ pub struct Event {
     pub policy_commit: String,
     pub fallback: Value,
     pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub changed_incomplete: bool,
 }
 
 pub struct Candidate {
@@ -134,14 +141,14 @@ async fn resolve_inner(state: &AppState, repository: &repo::Model) -> Result<Res
             let has_file = configuration_file(&tree)?;
             let config = if has_file {
                 let report = async {
-                    let context = RunContext {
+                    let mut context = RunContext {
                         branch: repository.default_branch.clone(),
                         default_branch: repository.default_branch.clone(),
                         commit: head.clone(),
-                        changed_files: git.changed_files(&tree).await?,
                         event: "policy".into(),
                         ..Default::default()
                     };
+                    context.changes(git.changed_files(&tree).await?);
                     crate::recipes::load(
                         &tree,
                         context,
@@ -243,7 +250,7 @@ fn candidate(
     branch: &str,
     commit: &str,
     tag: Option<&str>,
-    changed_files: Vec<String>,
+    changes: Changes,
     manual: bool,
 ) -> Candidate {
     let kind = if tag.is_some() { "tag" } else { "push" };
@@ -258,9 +265,26 @@ fn candidate(
             source: policy.record.source.clone(),
             policy_commit: policy.record.source_head.clone().unwrap_or_default(),
             fallback: policy.record.config.clone(),
-            changed_files,
+            changed_files: changes.files,
+            changed_incomplete: !changes.complete,
         },
     }
+}
+
+async fn changes(
+    git: &muros::git::Git,
+    rules: &muros::triggers::TriggerRules,
+    policy: &Resolved,
+    before: Option<&str>,
+    commit: &str,
+) -> Result<Changes> {
+    if !rules.filters_paths() {
+        return Ok(Changes {
+            files: Vec::new(),
+            complete: true,
+        });
+    }
+    git.changes(&policy.mirror, before, commit).await
 }
 
 pub async fn existing(
@@ -391,18 +415,21 @@ pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
         return Ok(());
     }
     let mut queued = 0;
+    let mut overflowed = 0;
     for (branch, head) in branches {
         let branch_key = format!("branch:{branch}");
         if matches!(rules.mode, Mode::Push | Mode::PushOrTag)
             && observed.get(&branch_key) != Some(&head)
         {
-            let changed = git
-                .changes(
-                    &policy.mirror,
-                    observed.get(&branch_key).map(String::as_str),
-                    &head,
-                )
-                .await?;
+            let changed = changes(
+                &git,
+                &rules,
+                &policy,
+                observed.get(&branch_key).map(String::as_str),
+                &head,
+            )
+            .await?;
+            overflowed += usize::from(!changed.complete);
             if rules.changed(&changed) {
                 let candidate =
                     candidate(repository, &policy, &branch, &head, None, changed, false);
@@ -434,7 +461,8 @@ pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
                 let previous = observed
                     .get(&format!("last-tag:{branch}"))
                     .map(String::as_str);
-                let changed = git.changes(&policy.mirror, previous, &commit).await?;
+                let changed = changes(&git, &rules, &policy, previous, &commit).await?;
+                overflowed += usize::from(!changed.complete);
                 if rules.changed(&changed) {
                     let candidate = candidate(
                         repository,
@@ -471,6 +499,11 @@ pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
     } else {
         format!("Queued {queued} matching build(s)")
     };
+    if overflowed > 0 {
+        policy.record.decision.push_str(&format!(
+            "; {overflowed} changed-file list(s) exceeded the listing limit and counted as matching"
+        ));
+    }
     save(state, policy.record).await
 }
 

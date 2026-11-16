@@ -10,6 +10,34 @@ use tokio::process::Command;
 use crate::process;
 
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+const CHANGED_BYTES: usize = 512 * 1024;
+const CHANGED_FILES: usize = 20_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changes {
+    pub files: Vec<String>,
+    pub complete: bool,
+}
+
+impl Changes {
+    fn parse(bytes: &[u8], complete: bool) -> Self {
+        let text = String::from_utf8_lossy(bytes);
+        let mut segments: Vec<_> = text.split('\0').collect();
+        if !complete {
+            segments.pop();
+        }
+        let mut files: Vec<String> = segments
+            .into_iter()
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let complete = complete && files.len() <= CHANGED_FILES;
+        files.truncate(CHANGED_FILES);
+        files.sort();
+        files.dedup();
+        Self { files, complete }
+    }
+}
 
 /// Parses a Git remote for validation; fetches must retain its original spelling.
 pub fn remote_url(value: &str) -> Result<url::Url> {
@@ -176,8 +204,33 @@ impl Git {
         directory: &Path,
         before: Option<&str>,
         commit: &str,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Changes> {
         validate_object_id(commit)?;
+        let before = match before {
+            Some(before) => Some(before.to_owned()),
+            None => self.first_parent(directory, commit).await?,
+        };
+        self.paths(directory, before.as_deref(), commit).await
+    }
+
+    async fn first_parent(&self, directory: &Path, commit: &str) -> Result<Option<String>> {
+        let parents = self
+            .run(self.command().arg("-C").arg(directory).args([
+                "show",
+                "--format=%P",
+                "--no-patch",
+                &format!("{commit}^{{commit}}"),
+                "--",
+            ]))
+            .await?;
+        let parent = parents.split_whitespace().next().map(str::to_owned);
+        if let Some(parent) = &parent {
+            validate_object_id(parent)?;
+        }
+        Ok(parent)
+    }
+
+    async fn paths(&self, directory: &Path, before: Option<&str>, commit: &str) -> Result<Changes> {
         let mut command = self.command();
         command.arg("-C").arg(directory);
         if let Some(before) = before {
@@ -194,17 +247,14 @@ impl Git {
         } else {
             command.args(["ls-tree", "-r", "--name-only", "-z", commit]);
         }
-        let output = self.run(&mut command).await?;
-        let files = output
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let (output, complete) = process::prefix(&mut command, self.timeout, CHANGED_BYTES).await?;
         ensure!(
-            files.len() <= 20_000 && output.len() <= 512 * 1024,
-            "changed file list exceeds limits"
+            !complete || output.status.success(),
+            "git exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
-        Ok(files)
+        Ok(Changes::parse(&output.stdout, complete))
     }
 
     pub async fn checkout(&self, url: &str, commit: &str, directory: &Path) -> Result<String> {
@@ -261,44 +311,10 @@ impl Git {
         result
     }
 
-    pub async fn changed_files(&self, directory: &Path) -> Result<Vec<String>> {
-        let parents = self
-            .run(self.command().arg("-C").arg(directory).args([
-                "show",
-                "--format=%P",
-                "--no-patch",
-                "HEAD",
-            ]))
-            .await?;
-        let mut command = self.command();
-        command.arg("-C").arg(directory);
-        if let Some(parent) = parents.split_whitespace().next() {
-            validate_object_id(parent)?;
-            command.args([
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                parent,
-                "HEAD",
-                "--",
-            ]);
-        } else {
-            command.args(["ls-tree", "-r", "--name-only", "-z", "HEAD"]);
-        }
-        let output = self.run(&mut command).await?;
-        let mut paths = output
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        ensure!(
-            paths.len() <= 20_000 && paths.iter().map(String::len).sum::<usize>() <= 512 * 1024,
-            "changed file list exceeds Lua context limits"
-        );
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
+    pub async fn changed_files(&self, directory: &Path) -> Result<Changes> {
+        let head = self.head(directory).await?;
+        let parent = self.first_parent(directory, &head).await?;
+        self.paths(directory, parent.as_deref(), &head).await
     }
 
     pub async fn head(&self, directory: &Path) -> Result<String> {
@@ -455,7 +471,7 @@ mod tests {
             tokio::fs::read(origin.join("flake.nix")).await?,
             tokio::fs::read(checkout.join("flake.nix")).await?
         );
-        assert_eq!(git.changed_files(&checkout).await?, ["flake.nix"]);
+        assert_eq!(git.changed_files(&checkout).await?.files, ["flake.nix"]);
         tokio::fs::remove_file(origin.join("flake.nix")).await?;
         tokio::fs::write(origin.join("second.txt"), "next revision").await?;
         git.run(git.command().arg("-C").arg(&origin).args(["add", "-A"]))
@@ -476,7 +492,10 @@ mod tests {
         let revision = git.head(&origin).await?;
         let next = root.path().join("next");
         git.checkout(&url, &revision, &next).await?;
-        assert_eq!(git.changed_files(&next).await?, ["flake.nix", "second.txt"]);
+        assert_eq!(
+            git.changed_files(&next).await?.files,
+            ["flake.nix", "second.txt"]
+        );
         assert!(
             git.checkout(&url, &"f".repeat(40), &root.path().join("bad"))
                 .await

@@ -99,11 +99,10 @@ async fn context(
     event: Option<&crate::rules::Event>,
     worktree: &Path,
 ) -> Result<RunContext> {
-    Ok(RunContext {
+    let mut context = RunContext {
         branch: parent.branch.clone(),
         commit: parent.commit.clone(),
         default_branch: repository.default_branch.clone(),
-        changed_files: muros::git::Git::default().changed_files(worktree).await?,
         tag: event.and_then(|event| event.tag.clone()),
         event: event
             .map(|event| {
@@ -114,7 +113,10 @@ async fn context(
                 }
             })
             .unwrap_or_else(|| "push".into()),
-    })
+        ..Default::default()
+    };
+    context.changes(muros::git::Git::default().changed_files(worktree).await?);
+    Ok(context)
 }
 
 pub(super) async fn evaluate(
@@ -262,6 +264,7 @@ mod tests {
             policy_commit: commit.clone(),
             fallback: serde_json::Value::Null,
             changed_files: vec!["README".into(), "src/lib.rs".into()],
+            changed_incomplete: false,
         };
         let context = context(&parent, &repository, Some(&manual), tree).await?;
         assert_eq!(context.changed_files, ["README"]);

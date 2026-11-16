@@ -81,9 +81,65 @@ pub async fn output(command: &mut Command, timeout: Duration, limit: usize) -> R
     })
 }
 
+pub async fn prefix(
+    command: &mut Command,
+    timeout: Duration,
+    limit: usize,
+) -> Result<(Output, bool)> {
+    let mut process = Process::spawn(command)?;
+    let stdout = process.child.stdout.take().context("missing stdout")?;
+    let stderr = process.child.stderr.take().context("missing stderr")?;
+    tokio::time::timeout(timeout, async {
+        let diagnostics = tokio::spawn(read_bounded(stderr, 64 * 1024));
+        let mut bytes = Vec::new();
+        stdout
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        let complete = bytes.len() <= limit;
+        if !complete {
+            process.kill_group();
+            bytes.truncate(limit);
+        }
+        let status = process.child.wait().await?;
+        let stderr = diagnostics.await?.unwrap_or_default();
+        Ok((
+            Output {
+                stdout: bytes,
+                stderr,
+                status,
+            },
+            complete,
+        ))
+    })
+    .await
+    .context("subprocess timed out")?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prefixes_stop_reading_and_kill_at_the_limit() -> Result<()> {
+        let (output, complete) = prefix(
+            Command::new("sh").args(["-c", "while :; do printf 1234567890; done"]),
+            Duration::from_secs(5),
+            25,
+        )
+        .await?;
+        assert!(!complete);
+        assert_eq!(output.stdout, b"1234567890123456789012345");
+        let (output, complete) = prefix(
+            Command::new("printf").arg("short"),
+            Duration::from_secs(5),
+            25,
+        )
+        .await?;
+        assert!(complete && output.status.success());
+        assert_eq!(output.stdout, b"short");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn captures_both_streams_and_rejects_unbounded_output() -> Result<()> {

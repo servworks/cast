@@ -113,6 +113,13 @@ successful CI run, and it is the same for every event, including Build now. Git
 fetches include the immediate parents for this purpose. Trigger path filters
 (`paths`, `paths_ignore`) use a different range: every commit since the last
 head muros observed on that branch, so a multi-commit push is judged as a whole.
+A branch seen for the first time is compared against its head's first parent.
+
+Changed-file lists stop at 20,000 paths or 512 KiB of names. A list cut short
+sets `muros.context.changed_complete` to false, makes `muros.files.changed`
+return true for every pattern, and counts as matching for trigger path filters,
+so an oversized change builds rather than being skipped. The repository's rule
+decision notes when that happened.
 
 ```lua
 local muros = require("muros")

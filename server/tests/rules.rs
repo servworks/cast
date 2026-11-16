@@ -328,3 +328,42 @@ async fn rule_edits_that_keep_tag_patterns_keep_the_tag_baseline() -> Result<()>
     assert_eq!(tags, ["v0.1", "v0.2", "v0.3"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn oversized_changes_still_build_and_advance_the_baseline() -> Result<()> {
+    for filtered in [false, true] {
+        let (_root, source, state, repository) = fixture().await?;
+        if filtered {
+            configure(
+                &state,
+                &repository,
+                TriggerRules {
+                    paths: vec!["src/**".into()],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        let bulk = source.join("bulk");
+        std::fs::create_dir_all(&bulk)?;
+        for index in 0..25_000 {
+            std::fs::write(bulk.join(format!("{index}.txt")), "x")?;
+        }
+        let head = commit(&source, "marker", "bulk change").await?;
+        rules::poll(&state, &repository).await?;
+        let all = runs(&state).await?;
+        assert_eq!(all.len(), 1, "filtered={filtered}");
+        assert_eq!(all[0].commit, head);
+        let record = rules::settings(&state, &repository).await?;
+        assert_eq!(record.observed["branch:main"], head);
+        assert_eq!(
+            record.decision.contains("exceeded the listing limit"),
+            filtered,
+            "{}",
+            record.decision
+        );
+        let event = rules::event(&state, &all[0].id).await?.unwrap();
+        assert_eq!(event.changed_incomplete, filtered);
+    }
+    Ok(())
+}

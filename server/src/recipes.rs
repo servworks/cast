@@ -166,14 +166,14 @@ pub async fn load(
 
 pub async fn check(worktree: PathBuf, branch: String, default_branch: String) -> Result<Report> {
     let git = muros::git::Git::default();
-    let context = RunContext {
+    let mut context = RunContext {
         branch,
         default_branch,
         commit: git.head(&worktree).await?,
-        changed_files: git.changed_files(&worktree).await?,
         event: "check".into(),
         ..Default::default()
     };
+    context.changes(git.changed_files(&worktree).await?);
     load(
         &worktree,
         context,
