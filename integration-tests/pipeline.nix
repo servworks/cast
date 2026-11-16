@@ -195,14 +195,17 @@ in pkgs.testers.runNixOSTest {
     server.succeed("chown -hR murosd:murosd /var/lib/murosd/gcroots/deleted-run /nix/var/nix/gcroots/per-user/muros/runs/deleted-run /nix/var/nix/gcroots/per-user/muros/latest/deleted-repo")
     server.succeed("systemctl kill --kill-whom=all --signal=KILL murosd.service")
     server.wait_until_succeeds("systemctl is-active murosd.service", timeout=30)
-    server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{running['id']} | jq -e '.status == \"failed\"'", timeout=30)
-    recovered = api("GET", f"runs/{running['id']}/jobs")
-    failed = next(j for j in recovered if j["id"] == job["id"])
-    assert failed["status"] == "failed" and "interrupted by server restart" in failed["error"], failed
+    server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{job['id']}/attempts | jq -e 'length == 3'", timeout=60)
     recovered_attempts = api("GET", f"jobs/{job['id']}/attempts")
-    assert len(recovered_attempts) == 2 and recovered_attempts[1]["status"] == "interrupted" and not recovered_attempts[1]["observations_complete"], recovered_attempts
+    assert recovered_attempts[1]["status"] == "interrupted" and not recovered_attempts[1]["observations_complete"], recovered_attempts
+    requeued = next(j for j in api("GET", f"runs/{running['id']}/jobs") if j["id"] == job["id"])
+    assert requeued["status"] in ("queued", "building") and requeued["error"] is None, requeued
+    assert api("GET", f"runs/{running['id']}")["status"] == "building"
     assert api("GET", f"attempts/{cancelled_attempts[0]['id']}/observations")["records"] == cancelled_records
-    server.succeed(f"status=0; {cli} run watch {running['id']} > /tmp/cli-failed.json || status=$?; test $status = 1")
+    server.succeed(cli + f" run cancel {running['id']}")
+    server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{running['id']} | jq -e '.status == \"cancelled\"'", timeout=30)
+    server.succeed(f"status=0; {cli} run watch {running['id']} > /tmp/cli-cancelled.json || status=$?; test $status = 3")
+    recovered = api("GET", f"runs/{running['id']}/jobs")
     assert [j for j in recovered if j["id"] != job["id"]] == siblings, recovered
     builder.wait_until_succeeds("! ps -eo user= | grep -E '^[[:space:]]*nixbld[0-9]+[[:space:]]*$'", timeout=30)
     server.succeed(f"curl -fsSN --max-time 10 http://127.0.0.1:8090/api/v1/jobs/{job['id']}/log/stream | grep 'event: done'")
@@ -216,7 +219,7 @@ in pkgs.testers.runNixOSTest {
     assert timed_out["status"] == "failed" and timed_out["attempts"] == 1, timed_out
     assert "silent" in timed_out["error"] or "silence" in timed_out["error"], timed_out
     timeout_attempts = api("GET", f"jobs/{job['id']}/attempts")
-    assert len(timeout_attempts) == 3 and timeout_attempts[2]["status"] == "failed", timeout_attempts
+    assert len(timeout_attempts) == 4 and timeout_attempts[3]["status"] == "failed", timeout_attempts
     assert 5000 <= timed_out["finished_at"] - timed_out["started_at"] < 20000, timed_out
     assert server.succeed("find /nix/var/nix/gcroots/per-user/muros/latest -type l -printf '%l\\n'") == old_roots
 

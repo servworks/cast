@@ -69,9 +69,13 @@ is not automatically a repository-fetch key.
 - Forge status delivery is a separate state from the build result. Wait for its
   acknowledgement before deleting a repository if the forge must see cancellation.
 
-Builds have overall and silence deadlines. Evaluation timeout/OOM, interrupted
-evaluation and interrupted builds become failures, rather than an unbounded
-automatic restart loop. Eligible transport failures receive one build retry;
+Builds have overall and silence deadlines. Evaluation timeout and OOM become
+failures. A server stop or crash does not: evaluations it interrupts return to
+the queue and are evaluated again, and builds it interrupts record an
+`interrupted` attempt and are queued again, so a deploy leaves runs pending
+rather than red. A job interrupted three times fails instead of looping.
+`build.shutdown-grace` (default `0s`) lets running builds finish before a stop
+kills them; keep it below the unit's `TimeoutStopSec`. Eligible transport failures receive one build retry;
 ordinary failed derivations do not. Publication and forge delivery retry from
 their durable queues independently.
 

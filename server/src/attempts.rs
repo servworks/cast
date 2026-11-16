@@ -201,6 +201,32 @@ pub async fn finish(state: &AppState, id: &str, result: &Result<BuildResult>) ->
     Ok(())
 }
 
+pub async fn interrupt(state: &AppState, id: &str) -> Result<()> {
+    build_attempt::Entity::update_many()
+        .col_expr(build_attempt::Column::Status, Expr::value("interrupted"))
+        .col_expr(
+            build_attempt::Column::FinishedAt,
+            Expr::value(database::now()),
+        )
+        .col_expr(
+            build_attempt::Column::Error,
+            Expr::value("build attempt interrupted by server shutdown; the job was requeued"),
+        )
+        .filter(build_attempt::Column::Id.eq(id))
+        .exec(&state.db)
+        .await?;
+    Ok(())
+}
+
+pub async fn interruptions(state: &AppState, job: &str) -> Result<u64> {
+    use sea_orm::PaginatorTrait;
+    Ok(build_attempt::Entity::find()
+        .filter(build_attempt::Column::JobId.eq(job))
+        .filter(build_attempt::Column::Status.eq("interrupted"))
+        .count(&state.db)
+        .await?)
+}
+
 pub async fn recover(state: &AppState) -> Result<()> {
     build_attempt::Entity::update_many()
         .col_expr(build_attempt::Column::Status, Expr::value("interrupted"))

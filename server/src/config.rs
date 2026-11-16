@@ -115,6 +115,8 @@ pub struct Build {
     #[serde(with = "humantime_serde")]
     pub probe_timeout: Duration,
     pub post_build: Vec<Vec<String>>,
+    #[serde(with = "humantime_serde")]
+    pub shutdown_grace: Duration,
 }
 impl Default for Build {
     fn default() -> Self {
@@ -131,6 +133,7 @@ impl Default for Build {
             probe_expression: None,
             probe_timeout: Duration::from_secs(300),
             post_build: vec![],
+            shutdown_grace: Duration::ZERO,
         }
     }
 }

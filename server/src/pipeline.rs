@@ -116,12 +116,7 @@ async fn recover(state: &AppState) -> Result<()> {
         .all(&state.db)
         .await?
     {
-        fail_run(
-            state,
-            &interrupted.id,
-            "evaluation interrupted by server restart",
-        )
-        .await?;
+        requeue_run(state, &interrupted.id).await?;
         if let Some(id) = &interrupted.eval_log_id {
             crate::logs::recover(state, id).await?;
         }
@@ -486,9 +481,15 @@ async fn eval_loop(
         };
         let result = evaluate(&state, &run, cgroups.as_ref().as_ref(), &mut stopped).await;
         if let Err(error) = result {
-            tracing::warn!(run = %run.id, %error, "evaluation failed");
-            if let Err(error) = fail_run(&state, &run.id, &format!("{error:#}")).await {
-                tracing::error!(%error, "persisting evaluation failure");
+            let persisted = if *stopped.borrow() {
+                tracing::info!(run = %run.id, "evaluation interrupted by shutdown; requeued");
+                requeue_run(&state, &run.id).await
+            } else {
+                tracing::warn!(run = %run.id, %error, "evaluation failed");
+                fail_run(&state, &run.id, &format!("{error:#}")).await
+            };
+            if let Err(error) = persisted {
+                tracing::error!(%error, "persisting evaluation result");
             }
         }
         if let Err(error) = finish_evaluation(&state, &run.id, active).await {
@@ -860,6 +861,32 @@ async fn store_job(
         }
         .insert(&transaction)
         .await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn requeue_run(state: &AppState, id: &str) -> Result<()> {
+    let transaction = state.db.begin().await?;
+    let restarting = job_restart::Entity::find().all(&transaction).await?;
+    let selected = job::Entity::find()
+        .filter(job::Column::RunId.eq(id))
+        .filter(job::Column::Id.is_in(restarting.into_iter().map(|row| row.id)))
+        .one(&transaction)
+        .await?
+        .is_some();
+    let requeued = run::Entity::update_many()
+        .col_expr(run::Column::Status, Expr::value("queued"))
+        .col_expr(run::Column::StartedAt, Expr::value(Option::<i64>::None))
+        .filter(run::Column::Id.eq(id))
+        .filter(run::Column::Status.eq("evaluating"))
+        .exec(&transaction)
+        .await?;
+    if requeued.rows_affected == 1 && !selected {
+        job::Entity::delete_many()
+            .filter(job::Column::RunId.eq(id))
+            .exec(&transaction)
+            .await?;
     }
     transaction.commit().await?;
     Ok(())
@@ -1316,7 +1343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persists_warnings_and_recovery_is_permanent() -> Result<()> {
+    async fn persists_warnings_and_recovery_requeues_evaluations() -> Result<()> {
         let (root, mut state, repo) = fixture().await?;
         let repo = repo::ActiveModel {
             id: Set(repo.id),
@@ -1365,19 +1392,14 @@ mod tests {
         tokio::fs::create_dir_all(&checkout).await?;
         tokio::fs::create_dir_all(&roots).await?;
         recover(&state).await?;
-        assert_eq!(
-            run::Entity::find_by_id(&id)
-                .one(&state.db)
-                .await?
-                .unwrap()
-                .status,
-            "failed"
-        );
+        let requeued = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+        assert_eq!(requeued.status, "queued");
+        assert!(requeued.error.is_none() && requeued.finished_at.is_none());
+        assert!(job::Entity::find().all(&state.db).await?.is_empty());
         let reports = crate::forge::status::for_run(&state, &id).await?;
         assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].payload["state"], "failure");
-        assert_eq!(reports[0].generation, 2);
-        assert_eq!(reports[0].acknowledged, 0);
+        assert_eq!(reports[0].payload["state"], "pending");
+        assert_eq!(reports[0].generation, 1);
         assert!(!checkout.exists() && !roots.exists());
         assert!(
             enqueue(&state, &repo.id, "main", &"a".repeat(40))

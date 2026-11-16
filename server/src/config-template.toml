@@ -35,6 +35,7 @@ cancel-running = false
 ssh-key-runtime-dir = "/run/murosd" # private copy for the Nix daemon's SSH client
 extra-substituters = []
 post-build = [] # argv arrays, executed after publishing
+# shutdown-grace = "0s" # wait this long for running builds before stopping; keep below TimeoutStopSec
 
 [polling]
 default-interval = "60s"
