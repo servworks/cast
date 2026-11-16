@@ -74,6 +74,11 @@ pub async fn resolve(
             let mut command = muros::eval::lock_command(worktree, &plan, settings, group, &output)?;
             let result = muros::process::output(&mut command, settings.timeout, LOCK_BYTES).await?;
             ensure!(
+                result.status.success()
+                    || !group.map(Cgroup::oom_killed).transpose()?.unwrap_or(false),
+                "locking flake inputs exhausted the evaluation memory cgroup (permanent failure)"
+            );
+            ensure!(
                 result.status.success(),
                 "locking flake inputs failed: {}",
                 String::from_utf8_lossy(&result.stderr[result.stderr.len().saturating_sub(4096)..])
