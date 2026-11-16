@@ -25,13 +25,25 @@ pub struct Locks {
 }
 
 fn plans(config: &RepoConfig) -> Vec<(Option<String>, RepoConfig)> {
-    match &config.recipes {
+    let mut plans: Vec<_> = match &config.recipes {
         Some(recipes) => recipes
             .iter()
             .map(|recipe| (Some(recipe.name.clone()), recipe.config()))
             .collect(),
         None => vec![(None, config.clone())],
+    };
+    if config.recipes.is_some() && config.jobs.as_ref().is_some_and(|jobs| !jobs.is_empty()) {
+        let mut root = config.clone();
+        root.recipes = None;
+        root.jobs = None;
+        plans.push((None, root));
     }
+    plans
+}
+
+pub fn has_flake(worktree: &Path, config: &RepoConfig) -> bool {
+    crate::manifests::flake_directory(worktree, &config.flake_dir)
+        .is_ok_and(|directory| directory.join("flake.nix").is_file())
 }
 
 fn committed(worktree: &Path, plan: &RepoConfig) -> Result<Option<Value>> {
@@ -66,6 +78,9 @@ pub async fn resolve(
     let mut digests = HashMap::new();
     let mut changed = false;
     for (index, (name, plan)) in plans(config).into_iter().enumerate() {
+        if !has_flake(worktree, &plan) {
+            continue;
+        }
         let key = name.clone().unwrap_or_default();
         let output = directory.path().join(format!("{index}.lock"));
         let lock = if let Some(lock) = stored.get(&key) {
@@ -131,5 +146,69 @@ pub async fn resolve(
         _directory: directory,
         overrides,
         digests,
+    })
+}
+
+pub async fn locked_reference(
+    state: &AppState,
+    parent: &run::Model,
+    reference: &str,
+    worktree: &Path,
+    config: &RepoConfig,
+    settings: &EvalSettings,
+    group: Option<&Cgroup>,
+) -> Result<String> {
+    let key = format!("ref:{reference}");
+    let mut stored: BTreeMap<String, Value> = match run_lock::Entity::find_by_id(&parent.id)
+        .one(&state.db)
+        .await?
+    {
+        Some(row) => serde_json::from_value(row.locks)?,
+        None => BTreeMap::new(),
+    };
+    if let Some(url) = stored.get(&key).and_then(Value::as_str) {
+        return Ok(url.to_owned());
+    }
+    let mut command = muros::eval::metadata_command(worktree, config, settings, group, reference)?;
+    let result = muros::process::output(&mut command, settings.timeout, LOCK_BYTES).await?;
+    ensure!(
+        result.status.success(),
+        "locking flake reference {reference} failed: {}",
+        String::from_utf8_lossy(&result.stderr[result.stderr.len().saturating_sub(4096)..])
+    );
+    let metadata: Value = serde_json::from_slice(&result.stdout)?;
+    let url = metadata["url"]
+        .as_str()
+        .with_context(|| format!("nix reported no locked URL for {reference}"))?
+        .to_owned();
+    stored.insert(key, Value::String(url.clone()));
+    run_lock::Entity::insert(run_lock::ActiveModel {
+        id: Set(parent.id.clone()),
+        locks: Set(serde_json::to_value(&stored)?),
+    })
+    .on_conflict(
+        OnConflict::column(run_lock::Column::Id)
+            .update_column(run_lock::Column::Locks)
+            .to_owned(),
+    )
+    .exec(&state.db)
+    .await?;
+    Ok(url)
+}
+
+pub fn has_input(worktree: &Path, config: &RepoConfig, locks: &Locks, name: &str) -> bool {
+    let lock = locks
+        .overrides
+        .get(&None)
+        .and_then(|path| std::fs::read(path).ok())
+        .or_else(|| {
+            crate::manifests::flake_directory(worktree, &config.flake_dir)
+                .ok()
+                .and_then(|directory| std::fs::read(directory.join(&config.lock_file)).ok())
+        })
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    lock.is_some_and(|lock| {
+        let root = lock["root"].as_str().unwrap_or("root").to_owned();
+        lock["nodes"][root]["inputs"].get(name).is_some()
     })
 }

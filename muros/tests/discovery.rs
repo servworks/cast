@@ -400,6 +400,10 @@ async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result
             .collect(),
         system: "x86_64-linux".into(),
         timeout_seconds: 60,
+        needs: Vec::new(),
+        when: Default::default(),
+        optional: false,
+        artifacts: Vec::new(),
     };
     let jobs = [
         job("shell", Some(".#ci"), &[]),

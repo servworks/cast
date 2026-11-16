@@ -38,6 +38,7 @@ ssh-key-runtime-dir = "/run/murosd" # private copy for the Nix daemon's SSH clie
 extra-substituters = []
 post-build = [] # argv arrays, executed after publishing
 # shutdown-grace = "0s" # wait this long for running builds before stopping; keep below TimeoutStopSec
+# default-nixpkgs = "github:NixOS/nixpkgs/nixos-unstable" # for job packages when the repository flake has no nixpkgs input
 
 [retention]
 # run-age = "90d"      # finished runs older than this are deleted; "0s" keeps them forever

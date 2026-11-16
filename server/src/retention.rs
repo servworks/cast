@@ -191,6 +191,9 @@ async fn delete_runs(state: &AppState, ids: &[String]) -> Result<()> {
             .exec(&transaction)
             .await?;
         transaction.commit().await?;
+        for id in chunk {
+            remove(&crate::ci::artifacts_directory(state, id)).await;
+        }
     }
     Ok(())
 }

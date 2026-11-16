@@ -47,7 +47,10 @@ fn documented_lua_examples_and_selfhost_plan_execute() -> Result<()> {
             let report =
                 muros::recipes::evaluate(root.path(), ".muros.lua", &context, &Default::default());
             let config = report.config()?;
-            assert!(!config.recipes.unwrap().is_empty());
+            assert!(
+                !config.recipes.unwrap().is_empty()
+                    || config.jobs.is_some_and(|jobs| !jobs.is_empty())
+            );
         }
     }
     std::fs::write(

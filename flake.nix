@@ -63,6 +63,7 @@
             reuse = ./integration-tests/reuse.nix;
             publish-queue = ./integration-tests/publish-queue.nix;
             publish = ./integration-tests/publish.nix;
+            jobs = ./integration-tests/jobs.nix;
           };
         in {
           inherit (build) tests clippy fmt;
@@ -103,6 +104,10 @@
               cargo rustc rustfmt clippy rust-analyzer pkg-config
               git nix nix-eval-jobs bubblewrap openssh zstd mdbook curl jq binutils sudo util-linux
             ];
+          };
+          ci = pkgs.mkShell {
+            MUROS_TEST_SHELL = "${pkgs.bash}/bin/bash";
+            packages = with pkgs; [ cargo rustc rustfmt clippy pkg-config git zstd curl jq ];
           };
         });
     };

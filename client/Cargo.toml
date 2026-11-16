@@ -10,6 +10,11 @@ name = "muros"
 path = "src/main.rs"
 doc = false
 
+[[bin]]
+name = "muros-step"
+path = "src/step.rs"
+doc = false
+
 [dependencies]
 muros = { path = "../muros" }
 anyhow.workspace = true

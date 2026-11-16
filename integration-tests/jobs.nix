@@ -1,0 +1,160 @@
+{ pkgs, package, module }:
+let
+  keys = import (pkgs.path + "/nixos/tests/ssh-keys.nix") pkgs;
+  system = pkgs.stdenv.hostPlatform.system;
+  flake = pkgs.writeText "flake.nix" ''
+    {
+      inputs.nixpkgs.url = "path:${pkgs.path}";
+      outputs = { nixpkgs, ... }: let pkgs = nixpkgs.legacyPackages.${system}; in {
+        devShells.${system}.ci = pkgs.mkShell { packages = [ pkgs.hello ]; };
+      };
+    }
+  '';
+  config = pkgs.writeText "muros.lua" ''
+    local muros = require("muros")
+    muros.defaults = { timeout = "5m" }
+    muros.job {
+      name = "greet",
+      shell = ".#ci",
+      artifacts = { "out/**" },
+      run = "test \"$(cat marker)\" = from-repository; hello; id -u > /dev/stderr; mkdir -p out; echo artifact-content > out/greeting.txt; echo job-finished",
+    }
+    muros.job {
+      name = "report",
+      needs = { "greet" },
+      packages = { "hello" },
+      run = "test \"$(cat .muros/needs/greet/out/greeting.txt)\" = artifact-content; echo report-read-artifact",
+    }
+    muros.job { name = "cleanup", needs = { "greet" }, when = "always", run = "echo cleanup-ran" }
+    muros.job { name = "notify", needs = { "greet" }, when = "failure", run = "echo should-not-run" }
+    muros.job { name = "flaky", optional = true, run = "exit 7" }
+    if muros.files.exists("fail") then
+      muros.job { name = "broken", packages = { "hello" }, run = "echo before-failure; exit 3" }
+      muros.job { name = "after", needs = { "broken" }, run = "echo should-not-run" }
+    end
+  '';
+  shells = [
+    (pkgs.mkShell { packages = [ pkgs.hello ]; }).inputDerivation
+    (pkgs.mkShell { packages = map (name: pkgs.${name}) [ "bash" "coreutils" "findutils" "gnugrep" "gnused" "gnutar" "gzip" "git" "curl" "hello" ]; }).inputDerivation
+  ];
+in pkgs.testers.runNixOSTest {
+  name = "muros-jobs";
+  nodes = {
+    builder = { ... }: {
+      imports = [ (import ./worker-node.nix { inherit keys; }) ];
+      services.muros-worker.jobs.enable = true;
+      nix.settings = { experimental-features = [ "nix-command" ]; substituters = pkgs.lib.mkForce [ ]; max-jobs = 2; };
+      services.openssh.hostKeys = [ { type = "ed25519"; path = "/etc/ssh/test_host_key"; } ];
+      systemd.tmpfiles.rules = [ "C /etc/ssh/test_host_key 0600 root root - ${keys.snakeOilEd25519PrivateKey}" ];
+      system.extraDependencies = shells;
+      environment.systemPackages = [ pkgs.git ];
+      systemd.services.git-fixture = {
+        wantedBy = [ "multi-user.target" ]; path = [ pkgs.git pkgs.coreutils ];
+        preStart = ''
+          mkdir -p /srv/git/project
+          cd /srv/git/project
+          git init -b main
+          git config user.name fixture
+          git config user.email fixture@example.org
+          git config commit.gpgsign false
+          cp ${flake} flake.nix
+          cp ${config} .muros.lua
+          echo from-repository > marker
+          git add .
+          git commit -m 'test:job fixture'
+          chmod -R a+rX /srv/git
+        '';
+        serviceConfig.ExecStart = "${pkgs.git}/bin/git daemon --reuseaddr --export-all --base-path=/srv/git /srv/git";
+      };
+      networking.firewall.allowedTCPPorts = [ 9418 ];
+      virtualisation.memorySize = 2048;
+      virtualisation.diskSize = 4096;
+    };
+    server = { ... }: {
+      imports = [ module ];
+      services.murosd = {
+        enable = true; inherit package;
+        credentials = { token-secret = "/var/lib/muros-token"; builder-key = "/var/lib/muros-ssh"; };
+        settings = {
+          listen = "127.0.0.1:8090"; polling.spread = "0s";
+          eval = { workers = 1; max-memory-size = 1024; memory-limit = 1536 * 1024 * 1024; };
+          build = { max-concurrent = 2; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
+          token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+        };
+      };
+      system.extraDependencies = [ pkgs.path ];
+      systemd.tmpfiles.rules = [
+        "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901"
+        "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}"
+      ];
+      nix.settings.substituters = pkgs.lib.mkForce [ ];
+      environment.systemPackages = [ package pkgs.jq ];
+      virtualisation.memorySize = 3072;
+      virtualisation.diskSize = 4096;
+    };
+  };
+  testScript = ''
+    import json
+    import shlex
+    start_all()
+    builder.wait_for_unit("sshd.service")
+    builder.wait_for_unit("git-fixture.service")
+    server.wait_for_unit("murosd.service")
+    server.succeed("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n' > /var/lib/murosd/adm.toml""")
+    token = server.succeed("murosadm -f /var/lib/murosd/adm.toml make-token --sub test --admin '*/*'").strip()
+
+    def api(method, path, body=None):
+        command = f"curl -fsS -X {method} -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json'"
+        if body is not None:
+            command += " --data-binary " + shlex.quote(json.dumps(body))
+        text = server.succeed(command + " http://127.0.0.1:8090/api/v1/" + path)
+        return json.loads(text) if text.strip() else None
+
+    def finished(commit, status):
+        expression = 'any(.[]; .commit == "' + commit + '" and .status == "' + status + '")'
+        server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/api/v1/runs | jq -e " + shlex.quote(expression), timeout=600)
+        return next(run for run in api("GET", "runs") if run["commit"] == commit)
+
+    ${import ./enroll-worker.nix { inherit pkgs; }}
+    api("POST", "builders", {"name": "remote", "address": "builder", "systems": ["${system}"],
+        "jobs": 2, "enabled": True, "host_key": "${builtins.concatStringsSep " " (pkgs.lib.take 2 (pkgs.lib.splitString " " keys.snakeOilEd25519PublicKey))}"})
+    verify_worker()
+    api("POST", "repos", {"owner": "test", "name": "jobs", "url": "git://builder/project", "poll_interval": 1})
+    head = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
+    run = finished(head, "succeeded")
+    jobs = api("GET", f"runs/{run['id']}/jobs")
+    greet = next(job for job in jobs if job["attr"] == "@job::greet")
+    environment = next(job for job in jobs if job["attr"] == "@env::greet")
+    assert greet["status"] == "succeeded" and greet["builder"] == "remote", greet
+    assert environment["status"] in ("succeeded", "cached"), environment
+    output = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{greet['id']}/log")
+    assert "Hello, world!" in output and "job-finished" in output, output
+    uid = int(next(line for line in output.splitlines() if line.strip().isdigit()))
+    assert 61184 <= uid <= 65519, uid
+    builder.succeed("test -z \"$(systemctl list-units --all --plain --no-legend 'muros-job-*')\"")
+    manifest = api("GET", f"runs/{run['id']}/manifests")[0]["content"]
+    assert manifest["inputs"][0].get("generated_lock_sha256"), manifest["inputs"]
+    by_name = {job["attr"]: job for job in jobs}
+    assert by_name["@job::report"]["status"] == "succeeded", by_name["@job::report"]
+    assert by_name["@job::cleanup"]["status"] == "succeeded", by_name["@job::cleanup"]
+    assert by_name["@job::notify"]["status"] == "unneeded", by_name["@job::notify"]
+    assert by_name["@job::flaky"]["status"] == "failed", by_name["@job::flaky"]
+    server.succeed(f"curl -fsS -o /tmp/greet.tar http://127.0.0.1:8090/api/v1/jobs/{greet['id']}/artifact")
+    server.succeed("tar -xOf /tmp/greet.tar out/greeting.txt | grep artifact-content")
+    report = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{by_name['@job::report']['id']}/log")
+    assert "report-read-artifact" in report, report
+
+    builder.succeed("cd /srv/git/project && touch fail && git add fail && git commit -m 'test:failing job'")
+    failing = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
+    run = finished(failing, "failed")
+    failed_jobs = {job["attr"]: job for job in api("GET", f"runs/{run['id']}/jobs")}
+    broken = failed_jobs["@job::broken"]
+    assert broken["status"] == "failed" and "exited with code 3" in broken["error"], broken
+    after = failed_jobs["@job::after"]
+    assert after["status"] == "skipped" and "needs broken failed" in after["error"], after
+    output = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{broken['id']}/log")
+    assert "before-failure" in output, output
+    print("MUROS_JOBS_OK")
+  '';
+}

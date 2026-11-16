@@ -176,6 +176,7 @@ pub struct Build {
     pub post_build: Vec<Vec<String>>,
     #[serde(with = "humantime_serde")]
     pub shutdown_grace: Duration,
+    pub default_nixpkgs: String,
 }
 impl Default for Build {
     fn default() -> Self {
@@ -193,6 +194,7 @@ impl Default for Build {
             probe_timeout: Duration::from_secs(300),
             post_build: vec![],
             shutdown_grace: Duration::ZERO,
+            default_nixpkgs: "github:NixOS/nixpkgs/nixos-unstable".into(),
         }
     }
 }

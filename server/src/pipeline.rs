@@ -1,3 +1,4 @@
+pub mod jobs;
 mod recipe_plan;
 
 const ERROR_BYTES: usize = 16 * 1024;
@@ -91,6 +92,7 @@ impl Pipeline {
         tasks.spawn(crate::workers::run_loop(state.clone(), stopped.clone()));
         tasks.spawn(crate::publishing::run_loop(state.clone(), stopped.clone()));
         tasks.spawn(crate::retention::run_loop(state.clone(), stopped.clone()));
+        tasks.spawn(crate::ci::run_loop(state.clone(), stopped.clone()));
         tasks.spawn(crate::forge::hooks::run_loop(
             state.clone(),
             stopped.clone(),
@@ -802,6 +804,13 @@ async fn evaluate_inner(
                     if current.is_none_or(|run| run.status == "cancelled") { break Err(anyhow::anyhow!("evaluation cancelled")); }
                 }
             }
+        };
+        let stream_result = match (stream_result, config.jobs.as_ref().filter(|jobs| !jobs.is_empty() && selected.is_none())) {
+            (Ok(()), Some(jobs)) => {
+                let environments = jobs::evaluate(state, run, &config, worktree, &settings, group.as_ref(), &locks, jobs, &capture, job_count).await;
+                environments.map(|stored| { job_count += stored; })
+            }
+            (result, _) => result,
         };
         crate::manifests::record(state, run, &config, input_locks, stream_result.as_ref().err().map(|e| format!("{e:#}"))).await?;
         stream_result?;

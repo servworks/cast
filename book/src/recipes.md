@@ -140,6 +140,56 @@ loaded from the host, downloaded at runtime or supplied as Lua bytecode.
 Recipes can be registered by the module itself or by functions it returns.
 Commit the module alongside the configuration so both are pinned to the run.
 
+## Jobs
+
+A job runs a shell script on a worker, inside an environment Nix provides:
+
+```lua
+local muros = require("muros")
+muros.defaults = { timeout = "30m" }
+muros.job { name = "test", shell = ".#ci", run = "cargo test --locked" }
+muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck scripts/*.sh" }
+```
+
+- `name` identifies the job; registering the same name again replaces it.
+- `run` is a bash script that runs in the repository checkout with
+  `set -euo pipefail`. A non-zero exit fails the job.
+- `shell = ".#name"` uses `devShells.<system>.<name>` of the repository flake.
+- `packages` lists nixpkgs attribute names (`"python3Packages.pytest"`) or
+  flake references (`"github:owner/tool#cli"`), locked once per run. Names come
+  from the flake's `nixpkgs` input, or from `build.default-nixpkgs` when the
+  repository has no flake or no such input. A repository without a flake can
+  still run `packages` jobs.
+- Without either, a job gets the base set: bash, coreutils, findutils, grep,
+  sed, tar, gzip, git and curl.
+- `system` (default: the server's) and `timeout` (`"90s"`, `"30m"`, `"2h"`;
+  default one hour, at most 24 hours).
+- `muros.defaults` is a table every job inherits field by field.
+- `needs = { "build", "static" }` names jobs or recipes that must finish first.
+  A recipe has finished when all its derivations have; it succeeded when they
+  all built or were cached.
+- `when = "success"` (the default) runs the job only if everything it needs
+  succeeded, and otherwise skips it with `skipped: needs X failed`, which fails
+  the run. `"failure"` runs only if something it needs failed, for
+  notifications, and ends `unneeded` otherwise. `"always"` runs either way,
+  for cleanup. An `unneeded` job never fails a run.
+- `optional = true` lets the job, and its environment, fail without failing the
+  run.
+- `artifacts = { "dist/**", "report.xml" }` lists bash glob patterns, relative to
+  the checkout. After a successful run the matching files are stored on the
+  server as one tar archive, at most 2 GiB, downloadable from
+  `GET /api/v1/jobs/{id}/artifact`. Jobs that `need` this job find it unpacked
+  under `.muros/needs/NAME/` in their checkout. Artifacts are deleted with
+  their run by [retention](administration.md#retention).
+
+The environment is built like any recipe and is never published; it appears in
+the run as `@env::NAME`, and the job as `@job::NAME`. The job then runs on an
+enrolled worker with `services.muros-worker.jobs.enable` (see
+[worker enrollment](workers.md)), as a fresh systemd `DynamicUser` with a
+private `/tmp`, a read-only system, network access and the worker's memory and
+task limits. The workspace and the user disappear when the job ends. The job's
+output streams to its log like a build log.
+
 ## Execution, errors and restarts
 
 The worker exposes selected base, string, table, math and UTF-8 functions. It

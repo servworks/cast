@@ -308,6 +308,42 @@ fn reference_lock(
         .or_else(|| (config.lock_file != Path::new("flake.lock")).then(|| prepared.lock.clone()))
 }
 
+pub fn metadata_command(
+    worktree: &Path,
+    config: &RepoConfig,
+    settings: &EvalSettings,
+    cgroup: Option<&Cgroup>,
+    reference: &str,
+) -> Result<Command> {
+    ensure!(
+        reference.contains(':')
+            && !reference
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control()),
+        "invalid flake reference {reference:?}"
+    );
+    let mut plan = config.clone();
+    plan.attribute = None;
+    plan.recipes = None;
+    plan.jobs = None;
+    let prepared = prepare(worktree, &plan, settings, cgroup, None)?;
+    let mut args = prepared.args.clone();
+    args.extend([
+        executable("nix")?.into_os_string(),
+        "--extra-experimental-features".into(),
+        "nix-command flakes".into(),
+        "--option".into(),
+        "accept-flake-config".into(),
+        "false".into(),
+        "flake".into(),
+        "metadata".into(),
+        "--json".into(),
+        "--no-write-lock-file".into(),
+        reference.into(),
+    ]);
+    wrap(args, &prepared.worktree, cgroup)
+}
+
 pub fn lock_command(
     worktree: &Path,
     config: &RepoConfig,

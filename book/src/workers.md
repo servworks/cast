@@ -26,6 +26,16 @@ services.muros-worker = {
 };
 ```
 
+`jobs.enable = true` also lets the worker run [Lua jobs](recipes.md#jobs). The
+session then accepts one more operation, which starts a transient
+`muros-job-*.service` through `systemd-run`. A polkit rule allows the worker
+account to start only units with that prefix. The unit runs the `muros-step`
+store path the server copied, as a `DynamicUser` with `PrivateTmp`,
+`ProtectSystem=strict`, `ProtectHome`, `NoNewPrivileges`, `PrivateDevices` and
+`jobs.memoryMax` (default `8G`) and `jobs.tasksMax` (default 4096). The SSH
+account itself still never runs repository code. Without `jobs.enable` the
+operation is refused, and the worker only builds.
+
 Activation is a separate administrator operation. The dedicated account defaults
 to `muros-worker`; register that username in Muros. No emulator is installed by
 default. The explicit emulation option affects the host kernel's binfmt setup.

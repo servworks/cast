@@ -1,0 +1,653 @@
+use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+
+use anyhow::{Context, Result, bail, ensure};
+use muros::{
+    job_protocol::{self, Frame},
+    jobs::JobSpec,
+    repo_config::RepoConfig,
+};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, sea_query::Expr,
+};
+
+use tokio::{io::AsyncReadExt, process::Command, sync::watch, task::JoinSet};
+
+use crate::{
+    AppState,
+    database::{
+        self,
+        entities::{job, job_runtime, log, run},
+    },
+    logs::LiveLog,
+    pipeline::jobs::{ENV, JOB},
+};
+
+const SOURCE_CHUNK: usize = 512 * 1024;
+const ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+pub fn artifacts_directory(state: &AppState, run: &str) -> PathBuf {
+    state.config.state.path.join("artifacts").join(run)
+}
+
+pub fn artifact_path(state: &AppState, run: &str, job: &str) -> PathBuf {
+    artifacts_directory(state, run).join(format!("{job}.tar"))
+}
+
+struct Active {
+    run: String,
+    cancel: watch::Sender<bool>,
+}
+
+pub fn job_name(attr: &str) -> Option<&str> {
+    attr.strip_prefix(JOB)?.strip_prefix("::")
+}
+
+fn step_path() -> Result<PathBuf> {
+    let current = std::env::current_exe()?;
+    let step = current
+        .parent()
+        .context("server executable has no directory")?
+        .join("muros-step");
+    ensure!(
+        step.starts_with("/nix/store/") && step.is_file(),
+        "muros-step must be installed next to murosd from the Nix store to run jobs on workers"
+    );
+    Ok(step)
+}
+
+fn store_directory(path: &std::path::Path) -> Result<PathBuf> {
+    let mut components = path.components();
+    let root: PathBuf = components.by_ref().take(4).collect();
+    ensure!(
+        root.starts_with("/nix/store/"),
+        "not a store path: {}",
+        path.display()
+    );
+    Ok(root)
+}
+
+async fn terminal(state: &AppState, id: &str, status: &str, error: Option<String>) -> Result<()> {
+    job::Entity::update_many()
+        .col_expr(job::Column::Status, Expr::value(status))
+        .col_expr(job::Column::Error, Expr::value(error))
+        .col_expr(job::Column::FinishedAt, Expr::value(database::now()))
+        .filter(job::Column::Id.eq(id))
+        .filter(job::Column::Status.is_in(["queued", "building"]))
+        .exec(&state.db)
+        .await?;
+    Ok(())
+}
+
+pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
+    let mut tasks = JoinSet::<(String, String)>::new();
+    let mut active = HashMap::<String, Active>::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = stopped.changed() => break,
+            Some(done) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Ok((id, run)) = done {
+                    active.remove(&id);
+                    if let Err(error) = crate::scheduler::finish_run(&state, &run).await {
+                        tracing::error!(%error, "finishing run after job");
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                if let Err(error) = dispatch(&state, &mut active, &mut tasks).await {
+                    tracing::error!(%error, "dispatching jobs");
+                }
+            }
+        }
+    }
+    for entry in active.values() {
+        let _ = entry.cancel.send(true);
+    }
+    while tasks.join_next().await.is_some() {}
+    for id in active.keys() {
+        let requeued = job::Entity::update_many()
+            .col_expr(job::Column::Status, Expr::value("queued"))
+            .col_expr(job::Column::StartedAt, Expr::value(Option::<i64>::None))
+            .filter(job::Column::Id.eq(id))
+            .filter(job::Column::Status.eq("building"))
+            .exec(&state.db)
+            .await;
+        if let Err(error) = requeued {
+            tracing::error!(%error, job = %id, "requeueing interrupted job");
+        }
+    }
+}
+
+async fn dispatch(
+    state: &AppState,
+    active: &mut HashMap<String, Active>,
+    tasks: &mut JoinSet<(String, String)>,
+) -> Result<()> {
+    for (id, entry) in active.iter() {
+        let parent = run::Entity::find_by_id(&entry.run).one(&state.db).await?;
+        let runtime = job_runtime::Entity::find_by_id(id).one(&state.db).await?;
+        if parent.is_none_or(|run| run.status == "cancelled")
+            || runtime.is_some_and(|runtime| runtime.cancel_requested)
+        {
+            let _ = entry.cancel.send(true);
+        }
+    }
+    let runs: Vec<String> = run::Entity::find()
+        .filter(run::Column::Status.eq("building"))
+        .order_by_asc(run::Column::CreatedAt)
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|run| run.id)
+        .collect();
+    let queued = job::Entity::find()
+        .filter(job::Column::Status.eq("queued"))
+        .filter(job::Column::RunId.is_in(runs))
+        .filter(job::Column::Attr.like(format!("{JOB}::%")))
+        .all(&state.db)
+        .await?;
+    let mut plans = HashMap::<String, (Vec<JobSpec>, Vec<job::Model>)>::new();
+    for target in queued {
+        if active.len() >= state.config.build.max_concurrent {
+            break;
+        }
+        let name = job_name(&target.attr).context("invalid job attribute")?;
+        if !plans.contains_key(&target.run_id) {
+            let parent = run::Entity::find_by_id(&target.run_id)
+                .one(&state.db)
+                .await?
+                .context("run removed")?;
+            let specs = RepoConfig::from_snapshot(parent.config)?
+                .jobs
+                .unwrap_or_default();
+            let siblings = job::Entity::find()
+                .filter(job::Column::RunId.eq(&target.run_id))
+                .all(&state.db)
+                .await?;
+            plans.insert(target.run_id.clone(), (specs, siblings));
+        }
+        let (specs, siblings) = &plans[&target.run_id];
+        let Some(spec) = specs.iter().find(|spec| spec.name == name) else {
+            terminal(
+                state,
+                &target.id,
+                "failed",
+                Some("job is absent from the run plan".into()),
+            )
+            .await?;
+            continue;
+        };
+        match readiness(spec, siblings) {
+            Readiness::Waiting => continue,
+            Readiness::Run => {}
+            Readiness::Skip(status, reason) => {
+                terminal(state, &target.id, status, Some(reason)).await?;
+                crate::scheduler::finish_run(state, &target.run_id).await?;
+                continue;
+            }
+        }
+        let Some(environment) = job::Entity::find()
+            .filter(job::Column::RunId.eq(&target.run_id))
+            .filter(job::Column::Attr.eq(format!("{ENV}::{name}")))
+            .one(&state.db)
+            .await?
+        else {
+            terminal(
+                state,
+                &target.id,
+                "failed",
+                Some("job environment is missing".into()),
+            )
+            .await?;
+            crate::scheduler::finish_run(state, &target.run_id).await?;
+            continue;
+        };
+        match environment.status.as_str() {
+            "succeeded" | "cached" => {}
+            "failed" | "skipped" => {
+                terminal(
+                    state,
+                    &target.id,
+                    "skipped",
+                    Some(format!(
+                        "skipped: the environment for job {name} did not build"
+                    )),
+                )
+                .await?;
+                crate::scheduler::finish_run(state, &target.run_id).await?;
+                continue;
+            }
+            _ => continue,
+        }
+        let claimed = job::Entity::update_many()
+            .col_expr(job::Column::Status, Expr::value("building"))
+            .col_expr(job::Column::StartedAt, Expr::value(database::now()))
+            .filter(job::Column::Id.eq(&target.id))
+            .filter(job::Column::Status.eq("queued"))
+            .exec(&state.db)
+            .await?;
+        if claimed.rows_affected != 1 {
+            continue;
+        }
+        let (cancel, cancelled) = watch::channel(false);
+        active.insert(
+            target.id.clone(),
+            Active {
+                run: target.run_id.clone(),
+                cancel,
+            },
+        );
+        let state = state.clone();
+        tasks.spawn(async move {
+            let id = target.id.clone();
+            let run = target.run_id.clone();
+            if let Err(error) = execute(&state, &target, &environment, cancelled).await {
+                tracing::warn!(job = %id, %error, "job failed");
+            }
+            (id, run)
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Readiness {
+    Waiting,
+    Run,
+    Skip(&'static str, String),
+}
+
+fn outcome(siblings: &[job::Model], need: &str) -> Option<bool> {
+    let job = format!("{JOB}::{need}");
+    if let Some(row) = siblings.iter().find(|row| row.attr == job) {
+        return match row.status.as_str() {
+            "queued" | "building" => None,
+            status => Some(matches!(status, "succeeded" | "unneeded")),
+        };
+    }
+    let prefix = format!("{need}::");
+    let rows: Vec<_> = siblings
+        .iter()
+        .filter(|row| row.attr.starts_with(&prefix))
+        .collect();
+    if rows
+        .iter()
+        .any(|row| matches!(row.status.as_str(), "queued" | "building"))
+    {
+        return None;
+    }
+    Some(
+        rows.iter()
+            .all(|row| matches!(row.status.as_str(), "succeeded" | "cached")),
+    )
+}
+
+pub fn readiness(spec: &JobSpec, siblings: &[job::Model]) -> Readiness {
+    let mut failed = None;
+    for need in &spec.needs {
+        match outcome(siblings, need) {
+            None => return Readiness::Waiting,
+            Some(true) => {}
+            Some(false) => {
+                failed.get_or_insert(need.clone());
+            }
+        }
+    }
+    if spec.when.admits(failed.is_none()) {
+        return Readiness::Run;
+    }
+    match failed {
+        Some(need) => Readiness::Skip("skipped", format!("skipped: needs {need} failed")),
+        None => Readiness::Skip("unneeded", "not run: nothing it needs failed".into()),
+    }
+}
+
+fn environment_path(environment: &job::Model) -> Result<String> {
+    let paths = crate::scheduler::output_paths(&environment.outputs);
+    paths
+        .into_iter()
+        .find(|path| path.contains("-muros-env-"))
+        .context("the job environment has no output path")
+}
+
+async fn execute(
+    state: &AppState,
+    target: &job::Model,
+    environment: &job::Model,
+    cancelled: watch::Receiver<bool>,
+) -> Result<()> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = state.config.state.path.join("logs").join(&id);
+    let capture = state
+        .logs
+        .create(&id, path.clone(), state.config.log_cap_bytes()?.try_into()?)
+        .await?;
+    log::ActiveModel {
+        id: Set(id.clone()),
+        path: Set(path.to_string_lossy().into_owned()),
+        size: Set(0),
+        truncated: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+    job::Entity::update_many()
+        .col_expr(job::Column::LogId, Expr::value(id.clone()))
+        .filter(job::Column::Id.eq(&target.id))
+        .exec(&state.db)
+        .await?;
+    let result = session(state, target, environment, &capture, cancelled.clone()).await;
+    let (status, error) = match &result {
+        Ok(Some(0)) => ("succeeded", None),
+        Ok(Some(code)) => ("failed", Some(format!("job exited with code {code}"))),
+        Ok(None) => ("failed", Some("job ended without an exit code".into())),
+        Err(_) if *cancelled.borrow() => ("skipped", Some("job cancelled".into())),
+        Err(error) => ("failed", Some(format!("{error:#}"))),
+    };
+    if let Some(error) = &error {
+        let _ = capture
+            .append(format!("\n[muros: {error}]\n").into_bytes())
+            .await;
+    }
+    if let Err(error) = crate::logs::finish(state, &id, &capture).await {
+        tracing::error!(%error, "closing job log");
+    }
+    terminal(state, &target.id, status, error).await?;
+    result.map(|_| ())
+}
+
+async fn session(
+    state: &AppState,
+    target: &job::Model,
+    environment: &job::Model,
+    capture: &Arc<LiveLog>,
+    mut cancelled: watch::Receiver<bool>,
+) -> Result<Option<i32>> {
+    let parent = run::Entity::find_by_id(&target.run_id)
+        .one(&state.db)
+        .await?
+        .context("run removed")?;
+    let name = job_name(&target.attr).context("invalid job attribute")?;
+    let spec: JobSpec = RepoConfig::from_snapshot(parent.config.clone())?
+        .jobs
+        .unwrap_or_default()
+        .into_iter()
+        .find(|job| job.name == name)
+        .with_context(|| format!("job {name} is absent from the run plan"))?;
+    let environment = environment_path(environment)?;
+    let step = step_path()?;
+    let binding = crate::workers::bindings(state)
+        .await?
+        .into_iter()
+        .find(|binding| binding.machine.enabled && binding.machine.systems.contains(&spec.system))
+        .with_context(|| format!("no enabled, execution-verified worker for {}", spec.system))?;
+    let key = crate::builders::prepare_key(state)
+        .await?
+        .context("builder SSH key is not configured")?;
+    job::Entity::update_many()
+        .col_expr(
+            job::Column::Builder,
+            Expr::value(binding.machine.name.clone()),
+        )
+        .filter(job::Column::Id.eq(&target.id))
+        .exec(&state.db)
+        .await?;
+    capture
+        .append(
+            format!(
+                "[muros: copying the job environment to {}]\n",
+                binding.machine.name
+            )
+            .into_bytes(),
+        )
+        .await?;
+    let mut store = binding.machine.store_url(&key)?;
+    store
+        .query_pairs_mut()
+        .append_pair("remote-program", &binding.profile.program(false)?);
+    let mut copy = Command::new("nix");
+    copy.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "copy",
+        "--to",
+        store.as_str(),
+    ])
+    .arg(&environment)
+    .arg(store_directory(&step)?)
+    .env(
+        "NIX_SSHOPTS",
+        "-F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oIdentitiesOnly=yes",
+    );
+    let copied = muros::process::output(&mut copy, Duration::from_secs(3600), 1024 * 1024).await?;
+    ensure!(
+        copied.status.success(),
+        "copying the job environment failed: {}",
+        String::from_utf8_lossy(&copied.stderr)
+    );
+    let directory = tempfile::tempdir_in(&state.config.state.path)?;
+    let operation = format!(
+        "{} {} {}",
+        binding
+            .profile
+            .program(false)?
+            .replacen("-v2-build-", "-v3-job-", 1),
+        step.display(),
+        spec.timeout_seconds
+    );
+    let mut ssh =
+        crate::builders::ssh_command(&binding.machine, &key, directory.path(), &operation).await?;
+    ssh.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = ssh.spawn()?;
+    let mut input = child.stdin.take().context("ssh stdin")?;
+    let mut output = child.stdout.take().context("ssh stdout")?;
+    let mut diagnostics = child.stderr.take().context("ssh stderr")?;
+    let diagnostics = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        let _ = (&mut diagnostics)
+            .take(64 * 1024)
+            .read_to_end(&mut bytes)
+            .await;
+        bytes
+    });
+    let inputs: Vec<(String, PathBuf)> = spec
+        .needs
+        .iter()
+        .map(|need| (need.clone(), artifact_path(state, &parent.id, need)))
+        .filter(|(_, path)| path.is_file())
+        .collect();
+    let spec_frame = Frame::Spec {
+        version: job_protocol::VERSION,
+        job: spec.name.clone(),
+        script: spec.run.clone(),
+        environment: environment.clone(),
+        timeout_seconds: spec.timeout_seconds,
+        inputs: inputs.iter().map(|(name, _)| name.clone()).collect(),
+        artifacts: spec.artifacts.clone(),
+    };
+    let mirror = state
+        .config
+        .state
+        .path
+        .join("sources")
+        .join(&parent.repo_id);
+    let send = async {
+        job_protocol::write(&mut input, &spec_frame, b"").await?;
+        let mut archive = Command::new("git");
+        archive
+            .arg("-C")
+            .arg(&mirror)
+            .args(["archive", "--format=tar", &parent.commit])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut archive = archive.spawn()?;
+        let mut stdout = archive.stdout.take().context("git archive stdout")?;
+        let mut chunk = vec![0; SOURCE_CHUNK];
+        loop {
+            let count = stdout.read(&mut chunk).await?;
+            if count == 0 {
+                break;
+            }
+            job_protocol::write(&mut input, &Frame::Source, &chunk[..count]).await?;
+        }
+        ensure!(
+            archive.wait().await?.success(),
+            "git archive of {} failed",
+            parent.commit
+        );
+        job_protocol::write(&mut input, &Frame::Source, b"").await?;
+        for (_, path) in &inputs {
+            let mut file = tokio::fs::File::open(path).await?;
+            loop {
+                let count = file.read(&mut chunk).await?;
+                if count == 0 {
+                    break;
+                }
+                job_protocol::write(&mut input, &Frame::Input, &chunk[..count]).await?;
+            }
+            job_protocol::write(&mut input, &Frame::Input, b"").await?;
+        }
+        Ok::<_, anyhow::Error>(input)
+    };
+    let target = artifact_path(state, &parent.id, &spec.name);
+    let _ = tokio::fs::remove_file(&target).await;
+    let mut upload: Option<(tempfile::NamedTempFile, u64)> = None;
+    let mut input = tokio::select! {
+        sent = send => sent?,
+        _ = cancelled.changed() => bail!("job cancelled"),
+    };
+    let flush = tokio::time::interval(Duration::from_secs(1));
+    tokio::pin!(flush);
+    let result = loop {
+        tokio::select! {
+            frame = job_protocol::read(&mut output) => match frame? {
+                Some((Frame::Log, bytes)) => capture.append(bytes).await?,
+                Some((Frame::Artifact, bytes)) if bytes.is_empty() => {
+                    let (file, size) = upload.take().context("empty artifact")?;
+                    file.persist(&target)?;
+                    capture.append(format!("[muros: stored a {size}-byte artifact]\n").into_bytes()).await?;
+                }
+                Some((Frame::Artifact, bytes)) => {
+                    use std::io::Write;
+                    if upload.is_none() {
+                        let directory = target.parent().context("artifact directory")?;
+                        tokio::fs::create_dir_all(directory).await?;
+                        upload = Some((tempfile::NamedTempFile::new_in(directory)?, 0));
+                    }
+                    let (file, size) = upload.as_mut().expect("artifact upload");
+                    *size += bytes.len() as u64;
+                    ensure!(*size <= ARTIFACT_BYTES, "the artifact exceeds {ARTIFACT_BYTES} bytes");
+                    file.write_all(&bytes)?;
+                }
+                Some((Frame::Result { code, error }, _)) => break match error {
+                    Some(error) => Err(anyhow::anyhow!("{error}")),
+                    None => Ok(code),
+                },
+                Some((other, _)) => bail!("unexpected frame from the worker: {other:?}"),
+                None => {
+                    let stderr = diagnostics.await.unwrap_or_default();
+                    bail!("the worker closed the job session: {}", String::from_utf8_lossy(&stderr).trim());
+                }
+            },
+            _ = cancelled.changed() => {
+                let _ = job_protocol::write(&mut input, &Frame::Cancel, b"").await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = child.start_kill();
+                bail!("job cancelled");
+            }
+            _ = flush.tick() => capture.flush().await?,
+        }
+    };
+    drop(input);
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(attr: &str, status: &str) -> job::Model {
+        job::Model {
+            id: attr.into(),
+            run_id: "run".into(),
+            attr: attr.into(),
+            system: "x86_64-linux".into(),
+            drv_path: String::new(),
+            outputs: serde_json::Value::Null,
+            cache_status: "notBuilt".into(),
+            status: status.into(),
+            builder: None,
+            started_at: None,
+            finished_at: None,
+            log_id: None,
+            error: None,
+            attempts: 0,
+        }
+    }
+
+    fn spec(needs: &[&str], when: muros::jobs::When) -> JobSpec {
+        JobSpec {
+            name: "dependent".into(),
+            run: "true".into(),
+            shell: None,
+            packages: Vec::new(),
+            system: "x86_64-linux".into(),
+            timeout_seconds: 60,
+            needs: needs.iter().map(|need| (*need).to_owned()).collect(),
+            when,
+            optional: false,
+            artifacts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dependents_wait_run_or_skip_by_their_needs_and_when() {
+        use muros::jobs::When;
+        let running = [
+            row("@job::build", "building"),
+            row("static::pkg", "succeeded"),
+        ];
+        assert_eq!(
+            readiness(&spec(&["build", "static"], When::Success), &running),
+            Readiness::Waiting
+        );
+        let passed = [
+            row("@job::build", "succeeded"),
+            row("static::pkg", "cached"),
+        ];
+        assert_eq!(
+            readiness(&spec(&["build", "static"], When::Success), &passed),
+            Readiness::Run
+        );
+        let failed = [
+            row("@job::build", "failed"),
+            row("static::pkg", "succeeded"),
+        ];
+        assert!(matches!(
+            readiness(&spec(&["build", "static"], When::Success), &failed),
+            Readiness::Skip("skipped", reason) if reason.contains("needs build failed")
+        ));
+        assert_eq!(
+            readiness(&spec(&["build"], When::Failure), &failed),
+            Readiness::Run
+        );
+        assert!(matches!(
+            readiness(&spec(&["build"], When::Failure), &passed),
+            Readiness::Skip("unneeded", _)
+        ));
+        assert_eq!(
+            readiness(&spec(&["build"], When::Always), &failed),
+            Readiness::Run
+        );
+        let broken_recipe = [row("static::pkg", "failed")];
+        assert!(matches!(
+            readiness(&spec(&["static"], When::Success), &broken_recipe),
+            Readiness::Skip("skipped", _)
+        ));
+        assert_eq!(readiness(&spec(&[], When::Success), &[]), Readiness::Run);
+    }
+}

@@ -31,6 +31,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/jobs/{id}/log/stream", get(stream))
         .route("/api/v1/runs/{id}/log", get(eval_whole))
         .route("/api/v1/runs/{id}/log/stream", get(eval_stream))
+        .route("/api/v1/jobs/{id}/artifact", get(artifact))
 }
 
 async fn record(state: &AppState, id: String, eval: bool) -> Result<log::Model, ApiError> {
@@ -181,5 +182,45 @@ async fn stream_record(
     };
     Ok(Sse::new(events)
         .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+async fn artifact(
+    State(state): State<AppState>,
+    identity: Identity,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let permit = permit(&state, &identity)?;
+    let row = job::Entity::find_by_id(id)
+        .one(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let name = crate::ci::job_name(&row.attr).ok_or(ApiError::NotFound)?;
+    let path = crate::ci::artifact_path(&state, &row.run_id, name);
+    let mut file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| ApiError::NotFound)?;
+    let body = async_stream::stream! {
+        use tokio::io::AsyncReadExt;
+        let _permit = permit;
+        let mut chunk = vec![0; 256 * 1024];
+        loop {
+            match file.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(count) => yield Ok::<_, std::io::Error>(chunk[..count].to_vec()),
+                Err(error) => { yield Err(error); break; }
+            }
+        }
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/x-tar".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}.tar\""),
+            ),
+        ],
+        Body::from_stream(body),
+    )
         .into_response())
 }

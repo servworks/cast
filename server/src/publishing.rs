@@ -120,7 +120,11 @@ pub async fn enqueue(
     cached: bool,
 ) -> Result<bool> {
     let publishing = state.config.publish.attic_endpoint.is_some();
-    if !publishing && state.config.build.post_build.is_empty() {
+    if (!publishing && state.config.build.post_build.is_empty())
+        || target
+            .attr
+            .starts_with(&format!("{}::", crate::pipeline::jobs::ENV))
+    {
         return Ok(false);
     }
     let repo = repo::Entity::find_by_id(&parent.repo_id)

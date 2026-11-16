@@ -15,9 +15,11 @@ Implemented and covered by unit, integration and NixOS VM tests:
 - retention of old runs and orphaned logs;
 - OIDC and trusted-proxy sign-in, scoped tokens and forge commit statuses.
 
-Not implemented yet: general CI jobs that run commands on workers, secrets,
-artifacts and pull-request events. Their design is tracked outside this
-repository and is not part of the current release.
+CI jobs (`muros.job`) run shell scripts on enrolled workers in Nix-built
+environments, as throwaway `DynamicUser` units, with streamed logs. Not
+implemented yet: dependencies between jobs (`needs`), Lua `run` functions,
+secrets, artifacts, caches, pull-request events, schedules and manual inputs.
+Their design is tracked outside this repository.
 
 Passing local tests does not establish a live deployment. Verify a real
 deployment with an actual build before relying on it.

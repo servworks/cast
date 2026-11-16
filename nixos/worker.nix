@@ -1,7 +1,13 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.muros-worker;
-  session = import ./worker-session.nix { inherit pkgs; inherit (cfg) cores maxJobs; };
+  session = import ./worker-session.nix {
+    inherit pkgs;
+    inherit (cfg) cores maxJobs;
+    jobs = cfg.jobs.enable;
+    jobMemoryMax = cfg.jobs.memoryMax;
+    jobTasksMax = cfg.jobs.tasksMax;
+  };
 in {
   options.services.muros-worker = {
     enable = lib.mkEnableOption "the restricted Muros SSH worker session";
@@ -11,6 +17,11 @@ in {
     cores = lib.mkOption { type = lib.types.ints.between 1 1024; default = 1; description = "Compiler core hint per worker build session, not a CPU quota."; };
     maxJobs = lib.mkOption { type = lib.types.ints.between 1 1024; default = 1; description = "Nix build concurrency per worker session."; };
     emulatedSystems = lib.mkOption { type = lib.types.listOf lib.types.str; default = []; description = "Explicitly approved Linux binfmt platforms; empty installs no emulation."; };
+    jobs = {
+      enable = lib.mkEnableOption "running repository CI jobs as throwaway systemd DynamicUser units";
+      memoryMax = lib.mkOption { type = lib.types.str; default = "8G"; description = "MemoryMax for each job unit."; };
+      tasksMax = lib.mkOption { type = lib.types.ints.positive; default = 4096; description = "TasksMax for each job unit."; };
+    };
   };
   config = lib.mkIf cfg.enable {
     assertions = [
@@ -40,5 +51,16 @@ in {
       Match All
     '';
     boot.binfmt.emulatedSystems = cfg.emulatedSystems;
+    security.polkit.enable = lib.mkIf cfg.jobs.enable true;
+    security.polkit.extraConfig = lib.mkIf cfg.jobs.enable ''
+      polkit.addRule(function(action, subject) {
+        if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "${cfg.user}") {
+          var unit = action.lookup("unit");
+          if (unit && unit.indexOf("muros-job-") == 0) {
+            return polkit.Result.YES;
+          }
+        }
+      });
+    '';
   };
 }

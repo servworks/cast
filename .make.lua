@@ -194,6 +194,9 @@ make.recipe { name = "test-reuse", desc = "failed-result reuse, provenance, manu
 make.recipe { name = "test-publish-queue", desc = "durable post-build queue, named outputs, GC retention and crash recovery VM test",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.publish-queue", "--no-link") end }
 
+make.recipe { name = "test-jobs", desc = "Lua CI jobs in DynamicUser units on a real worker VM test",
+  run = function() script("tests/nix-build.sh", "checks.x86_64-linux.jobs", "--no-link") end }
+
 make.recipe { name = "test-publish", desc = "real atticd, deployment pins, HTTP faults and large direct-upload VM test",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.publish", "--no-link") end }
 

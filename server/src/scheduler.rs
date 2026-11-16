@@ -263,6 +263,7 @@ async fn dispatch(
     let mut jobs = job::Entity::find()
         .filter(job::Column::Status.eq("queued"))
         .filter(job::Column::RunId.is_in(runs.iter().map(|run| run.id.clone())))
+        .filter(job::Column::Attr.not_like(format!("{}::%", crate::pipeline::jobs::JOB)))
         .all(&state.db)
         .await?;
     let order: HashMap<_, _> = job_runtime::Entity::find()
@@ -655,11 +656,25 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
             .get("recipes")
             .and_then(Value::as_array)
             .is_some_and(Vec::is_empty);
+        let optional: std::collections::HashSet<String> =
+            muros::repo_config::RepoConfig::from_snapshot(parent.config.clone())
+                .ok()
+                .and_then(|config| config.jobs)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|spec| spec.optional)
+                .flat_map(|spec| {
+                    [
+                        format!("{}::{}", crate::pipeline::jobs::JOB, spec.name),
+                        format!("{}::{}", crate::pipeline::jobs::ENV, spec.name),
+                    ]
+                })
+                .collect();
         let status = if (!jobs.is_empty() || explicit_empty)
-            && jobs
-                .iter()
-                .all(|job| matches!(job.status.as_str(), "succeeded" | "cached"))
-        {
+            && jobs.iter().all(|job| {
+                matches!(job.status.as_str(), "succeeded" | "cached" | "unneeded")
+                    || optional.contains(&job.attr)
+            }) {
             "succeeded"
         } else {
             "failed"

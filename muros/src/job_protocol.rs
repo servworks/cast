@@ -1,0 +1,114 @@
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const VERSION: u32 = 1;
+pub const HEADER_LIMIT: usize = 64 * 1024;
+pub const PAYLOAD_LIMIT: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Frame {
+    Spec {
+        version: u32,
+        job: String,
+        script: String,
+        environment: String,
+        timeout_seconds: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inputs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        artifacts: Vec<String>,
+    },
+    Source,
+    Input,
+    Cancel,
+    Log,
+    Artifact,
+    Result {
+        code: Option<i32>,
+        error: Option<String>,
+    },
+}
+
+pub async fn write(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &Frame,
+    payload: &[u8],
+) -> Result<()> {
+    let header = serde_json::to_vec(frame)?;
+    ensure!(
+        header.len() <= HEADER_LIMIT,
+        "job frame header exceeds 64 KiB"
+    );
+    ensure!(
+        payload.len() <= PAYLOAD_LIMIT,
+        "job frame payload exceeds 1 MiB"
+    );
+    writer.write_u32(header.len() as u32).await?;
+    writer.write_all(&header).await?;
+    writer.write_u32(payload.len() as u32).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<(Frame, Vec<u8>)>> {
+    let length = match reader.read_u32().await {
+        Ok(length) => length as usize,
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(length <= HEADER_LIMIT, "job frame header exceeds 64 KiB");
+    let mut header = vec![0; length];
+    reader
+        .read_exact(&mut header)
+        .await
+        .context("truncated job frame header")?;
+    let frame = serde_json::from_slice(&header).context("invalid job frame header")?;
+    let length = reader.read_u32().await.context("truncated job frame")? as usize;
+    ensure!(length <= PAYLOAD_LIMIT, "job frame payload exceeds 1 MiB");
+    let mut payload = vec![0; length];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .context("truncated job frame payload")?;
+    Ok(Some((frame, payload)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frames_roundtrip_and_reject_oversized_parts() -> Result<()> {
+        let (mut client, mut server) = tokio::io::duplex(4 * 1024 * 1024);
+        let spec = Frame::Spec {
+            version: VERSION,
+            job: "test".into(),
+            script: "echo hi".into(),
+            environment: "/nix/store/00000000000000000000000000000000-muros-env-test".into(),
+            timeout_seconds: 60,
+            inputs: Vec::new(),
+            artifacts: Vec::new(),
+        };
+        write(&mut client, &spec, b"").await?;
+        write(&mut client, &Frame::Log, b"bytes").await?;
+        assert!(
+            write(&mut client, &Frame::Log, &vec![0; PAYLOAD_LIMIT + 1])
+                .await
+                .is_err()
+        );
+        drop(client);
+        assert_eq!(read(&mut server).await?, Some((spec, Vec::new())));
+        assert_eq!(
+            read(&mut server).await?,
+            Some((Frame::Log, b"bytes".to_vec()))
+        );
+        assert_eq!(read(&mut server).await?, None);
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        client.write_u32(HEADER_LIMIT as u32 + 1).await?;
+        assert!(read(&mut server).await.is_err());
+        Ok(())
+    }
+}

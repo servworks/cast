@@ -2,6 +2,7 @@ pub mod access;
 pub mod api;
 pub mod attempts;
 pub mod builders;
+pub mod ci;
 pub mod config;
 pub mod database;
 pub mod forge;

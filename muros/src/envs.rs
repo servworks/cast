@@ -16,7 +16,7 @@ pub const BASE: [&str; 9] = [
     "curl",
 ];
 
-const EXCLUDED: &str = "HOME|OLDPWD|PWD|SHLVL|TEMP|TEMPDIR|TMP|TMPDIR|NIX_BUILD_TOP|NIX_BUILD_CORES|NIX_LOG_FD|NIX_ENFORCE_PURITY|out|outputs|builder|stdenv|shellHook";
+const EXCLUDED: &str = "HOME|OLDPWD|PWD|SHLVL|TEMP|TEMPDIR|TMP|TMPDIR|NIX_BUILD_TOP|NIX_BUILD_CORES|NIX_LOG_FD|NIX_ENFORCE_PURITY|SSL_CERT_FILE|NIX_SSL_CERT_FILE|out|outputs|builder|shellHook";
 
 pub fn nix_string(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
@@ -56,7 +56,7 @@ pub fn select(
         None => "throw \"no nixpkgs input or server default nixpkgs for packages\"".into(),
     };
     let script = format!(
-        "source $stdenv/setup; mkdir -p $out; export -p | grep -vE '^declare -x ({EXCLUDED})=' > $out/rc.sh"
+        "source $stdenv/setup; mkdir -p $out; export -p | grep -vE '^declare -x ({EXCLUDED})=' > $out/rc.sh; ln -s \"$BASH\" $out/shell"
     );
     let mut entries = String::new();
     for job in jobs {
@@ -127,6 +127,10 @@ mod tests {
                 .collect(),
             system: "x86_64-linux".into(),
             timeout_seconds: 60,
+            needs: Vec::new(),
+            when: Default::default(),
+            optional: false,
+            artifacts: Vec::new(),
         }
     }
 

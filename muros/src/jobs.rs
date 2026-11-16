@@ -19,6 +19,53 @@ pub struct JobSpec {
     pub packages: Vec<String>,
     pub system: String,
     pub timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
+    #[serde(default, skip_serializing_if = "When::is_success")]
+    pub when: When,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum When {
+    #[default]
+    Success,
+    Failure,
+    Always,
+}
+
+impl When {
+    fn is_success(&self) -> bool {
+        *self == Self::Success
+    }
+
+    pub fn admits(self, all_succeeded: bool) -> bool {
+        match self {
+            Self::Success => all_succeeded,
+            Self::Failure => !all_succeeded,
+            Self::Always => true,
+        }
+    }
+}
+
+fn strings(value: Option<&Value>, field: &str) -> Result<Vec<String>> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .with_context(|| format!("{field} must be strings"))
+            })
+            .collect(),
+        Some(Value::Object(items)) if items.is_empty() => Ok(Vec::new()),
+        Some(_) => anyhow::bail!("{field} must be a list"),
+    }
 }
 
 pub fn parse_duration(value: &Value) -> Result<u64> {
@@ -71,7 +118,19 @@ impl JobSpec {
         }
         for key in merged.keys() {
             ensure!(
-                ["name", "run", "shell", "packages", "system", "timeout"].contains(&key.as_str()),
+                [
+                    "name",
+                    "run",
+                    "shell",
+                    "packages",
+                    "system",
+                    "timeout",
+                    "needs",
+                    "when",
+                    "optional",
+                    "artifacts"
+                ]
+                .contains(&key.as_str()),
                 "unknown job field {key:?}"
             );
         }
@@ -89,7 +148,20 @@ impl JobSpec {
             Some(Value::Object(items)) if items.is_empty() => Vec::new(),
             Some(_) => anyhow::bail!("packages must be a list of names"),
         };
+        let when = match merged.get("when") {
+            None => When::Success,
+            Some(value) => serde_json::from_value(value.clone())
+                .context("when must be \"success\", \"failure\" or \"always\"")?,
+        };
+        let optional = match merged.get("optional") {
+            None => false,
+            Some(value) => value.as_bool().context("optional must be a boolean")?,
+        };
         let spec = Self {
+            needs: strings(merged.get("needs"), "needs")?,
+            artifacts: strings(merged.get("artifacts"), "artifacts")?,
+            when,
+            optional,
             name: text("name").context("job requires a string name")?,
             run: text("run").context("job requires run = \"shell script\"")?,
             shell: text("shell"),
@@ -139,6 +211,14 @@ impl JobSpec {
         );
         crate::builder::validate_word(&self.system)?;
         ensure!(
+            self.artifacts.len() <= 32,
+            "job {}: at most 32 artifact patterns",
+            self.name
+        );
+        for pattern in &self.artifacts {
+            crate::step::validate_pattern(pattern)?;
+        }
+        ensure!(
             (1..=MAX_TIMEOUT_SECONDS).contains(&self.timeout_seconds),
             "job {}: timeout must be between 1s and 24h",
             self.name
@@ -147,7 +227,7 @@ impl JobSpec {
     }
 }
 
-pub fn validate_all(jobs: &[JobSpec]) -> Result<()> {
+pub fn validate_all(jobs: &[JobSpec], recipes: &[String]) -> Result<()> {
     ensure!(
         jobs.len() <= MAX_JOBS,
         "at most {MAX_JOBS} jobs are allowed"
@@ -155,7 +235,52 @@ pub fn validate_all(jobs: &[JobSpec]) -> Result<()> {
     let mut names = std::collections::HashSet::new();
     for job in jobs {
         job.validate()?;
-        ensure!(names.insert(&job.name), "duplicate job name {}", job.name);
+        ensure!(
+            names.insert(job.name.as_str()),
+            "duplicate job name {}",
+            job.name
+        );
+    }
+    for job in jobs {
+        for need in &job.needs {
+            ensure!(
+                names.contains(need.as_str()) || recipes.contains(need),
+                "job {} needs {need}, which is neither a job nor a recipe",
+                job.name
+            );
+        }
+    }
+    let graph: std::collections::HashMap<&str, &[String]> = jobs
+        .iter()
+        .map(|job| (job.name.as_str(), job.needs.as_slice()))
+        .collect();
+    fn visit<'a>(
+        name: &'a str,
+        graph: &std::collections::HashMap<&'a str, &'a [String]>,
+        visiting: &mut Vec<&'a str>,
+        done: &mut std::collections::HashSet<&'a str>,
+    ) -> Result<()> {
+        if done.contains(name) {
+            return Ok(());
+        }
+        ensure!(
+            !visiting.contains(&name),
+            "jobs form a cycle: {} -> {name}",
+            visiting.join(" -> ")
+        );
+        visiting.push(name);
+        for need in graph.get(name).copied().unwrap_or_default() {
+            if graph.contains_key(need.as_str()) {
+                visit(need, graph, visiting, done)?;
+            }
+        }
+        visiting.pop();
+        done.insert(name);
+        Ok(())
+    }
+    let mut done = std::collections::HashSet::new();
+    for job in jobs {
+        visit(&job.name, &graph, &mut Vec::new(), &mut done)?;
     }
     Ok(())
 }
@@ -198,7 +323,49 @@ mod tests {
             );
         }
         let twice = vec![job.clone(), job];
-        assert!(validate_all(&twice).is_err());
+        assert!(validate_all(&twice, &[]).is_err());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn job(name: &str, extra: Value) -> JobSpec {
+        let mut fields = json!({"name": name, "run": "true"});
+        fields
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        JobSpec::from_lua(&json!({}), &fields, "x86_64-linux").unwrap()
+    }
+
+    #[test]
+    fn needs_reference_known_names_without_cycles() {
+        let build = job("build", json!({}));
+        let test = job(
+            "test",
+            json!({"needs": ["build", "static"], "when": "always", "optional": true}),
+        );
+        assert_eq!(test.when, When::Always);
+        assert!(test.optional);
+        validate_all(&[build.clone(), test.clone()], &["static".into()]).unwrap();
+        assert!(validate_all(&[build.clone(), test.clone()], &[]).is_err());
+        let first = job("first", json!({"needs": ["second"]}));
+        let second = job("second", json!({"needs": ["first"]}));
+        assert!(validate_all(&[first, second], &[]).is_err());
+        assert!(
+            JobSpec::from_lua(
+                &json!({}),
+                &json!({"name": "x", "run": "true", "when": "sometimes"}),
+                "x86_64-linux"
+            )
+            .is_err()
+        );
+        assert!(
+            When::Failure.admits(false) && !When::Failure.admits(true) && When::Always.admits(true)
+        );
     }
 }

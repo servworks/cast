@@ -223,7 +223,13 @@ impl RepoConfig {
             }
         }
         if let Some(jobs) = &self.jobs {
-            crate::jobs::validate_all(jobs)?;
+            let names: Vec<String> = self
+                .recipes
+                .iter()
+                .flatten()
+                .map(|recipe| recipe.name.clone())
+                .collect();
+            crate::jobs::validate_all(jobs, &names)?;
             let recipes: std::collections::HashSet<_> = self
                 .recipes
                 .iter()
