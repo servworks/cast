@@ -195,6 +195,7 @@ impl Cursor {
                     }
                 }
             }
+            "error" => anyhow::bail!("log stream ended incompletely: {}", event.data),
             "done" => {
                 ensure!(self.initialized, "log completed without a snapshot");
                 self.finish_snapshot()?;
@@ -247,6 +248,7 @@ mod tests {
             "event: reset\ndata: {\"offset\":1,\"truncated\":false}\n\nevent: done\ndata: {}\n\n",
             "event: reset\ndata: {\"offset\":0,\"truncated\":false}\n\nevent: data\nid: 2\ndata: YQ==\n\n",
             "event: reset\ndata: {\"offset\":0,\"truncated\":false}\n\nevent: reset\ndata: {\"offset\":9,\"truncated\":true}\n\n",
+            "event: reset\ndata: {\"offset\":0,\"truncated\":false}\n\nevent: error\ndata: {\"error\":\"lost\"}\n\n",
         ] {
             assert!(decode(wire.as_bytes(), &mut Cursor::default(), &mut Vec::new()).is_err());
         }

@@ -104,6 +104,7 @@ async fn stream_record(state: &AppState, record: log::Model) -> Result<Response,
         )
     };
     let events = async_stream::stream! {
+        let mut failure = None;
         loop {
             yield Ok::<_, Infallible>(Event::default().event("reset").data(json!({"offset": snapshot.metadata.size, "truncated": snapshot.metadata.truncated}).to_string()));
             for chunk in snapshot.bytes.chunks(64 * 1024) {
@@ -118,7 +119,7 @@ async fn stream_record(state: &AppState, record: log::Model) -> Result<Response,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         match live.as_ref().unwrap().subscribe().await {
                             Ok((next, next_receiver)) => { snapshot = next; receiver = Some(next_receiver); }
-                            Err(error) => { tracing::warn!(%error, "resetting log subscriber failed"); receiver = None; }
+                            Err(error) => { tracing::warn!(%error, "resetting log subscriber failed"); failure = Some(format!("{error:#}")); receiver = None; }
                         }
                         break;
                     }
@@ -126,7 +127,10 @@ async fn stream_record(state: &AppState, record: log::Model) -> Result<Response,
             }
             if receiver.is_none() { break; }
         }
-        yield Ok(Event::default().event("done").data("{}"));
+        yield Ok(match failure {
+            Some(error) => Event::default().event("error").data(json!({"error": error}).to_string()),
+            None => Event::default().event("done").data("{}"),
+        });
     };
     Ok(Sse::new(events)
         .keep_alive(KeepAlive::default())
