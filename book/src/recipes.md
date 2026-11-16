@@ -226,7 +226,9 @@ enrolled worker with `services.muros-worker.jobs.enable` (see
 [worker enrollment](workers.md)), as a fresh systemd `DynamicUser` with a
 private `/tmp`, a read-only system, network access and the worker's memory and
 task limits. The workspace and the user disappear when the job ends. The job's
-output streams to its log like a build log.
+output streams to its log like a build log. If the worker fails rather than the
+job (copying the environment, the SSH session or the connection), the job runs
+once more, preferring another worker. A job's own failure never retries.
 
 ### Run functions
 

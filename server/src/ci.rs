@@ -382,7 +382,10 @@ async fn dispatch(
             continue;
         }
         let trusted_run = crate::rules::trusted(state, &target.run_id).await?;
-        let binding = match select_worker(state, spec, trusted_run, active, probing).await? {
+        let avoid = (target.attempts > 0)
+            .then_some(target.builder.as_deref())
+            .flatten();
+        let binding = match select_worker(state, spec, trusted_run, active, probing, avoid).await? {
             Selection::Found(binding) => *binding,
             Selection::Busy => continue,
             Selection::Missing(reason) => {
@@ -544,6 +547,10 @@ async fn execute(
             ),
         ),
         Err(_) if *cancelled.borrow() => ("skipped", Some("job cancelled".into())),
+        Err(error) if error.downcast_ref::<Infrastructure>().is_some() && target.attempts < 1 => (
+            "retry",
+            Some(format!("{error:#}; retrying once on another worker")),
+        ),
         Err(error) => ("failed", Some(format!("{error:#}"))),
     };
     if let Some(error) = &error {
@@ -554,8 +561,20 @@ async fn execute(
     if let Err(error) = crate::logs::finish(state, &id, &capture).await {
         tracing::error!(%error, "closing job log");
     }
-    if status != "building" {
-        terminal(state, &target.id, status, error).await?;
+    match status {
+        "building" => {}
+        "retry" => {
+            job::Entity::update_many()
+                .col_expr(job::Column::Status, Expr::value("queued"))
+                .col_expr(job::Column::Attempts, Expr::value(target.attempts + 1))
+                .col_expr(job::Column::StartedAt, Expr::value(Option::<i64>::None))
+                .filter(job::Column::Id.eq(&target.id))
+                .filter(job::Column::Status.eq("building"))
+                .exec(&state.db)
+                .await?;
+            state.dispatch.notify_one();
+        }
+        _ => terminal(state, &target.id, status, error).await?,
     }
     result.map(|_| ())
 }
@@ -588,6 +607,21 @@ async fn cache_scopes(
         own,
         cache_scope(&parent.repo_id, &repository.default_branch),
     ))
+}
+
+#[derive(Debug)]
+struct Infrastructure(anyhow::Error);
+
+impl std::fmt::Display for Infrastructure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for Infrastructure {}
+
+fn infrastructure(error: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(Infrastructure(error))
 }
 
 type Probing = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
@@ -778,6 +812,7 @@ async fn select_worker(
     trusted_run: bool,
     active: &HashMap<String, Active>,
     probing: &Probing,
+    avoid: Option<&str>,
 ) -> Result<Selection> {
     if !trusted_run && !spec.secrets.is_empty() {
         return Ok(Selection::Missing(
@@ -786,7 +821,9 @@ async fn select_worker(
     }
     let mut busy = false;
     let mut failures = Vec::new();
-    for candidate in crate::workers::bindings(state).await? {
+    let mut candidates = crate::workers::bindings(state).await?;
+    candidates.sort_by_key(|candidate| Some(candidate.machine.name.as_str()) == avoid);
+    for candidate in candidates {
         let name = candidate.machine.name.clone();
         if !candidate.machine.enabled || !candidate.machine.systems.contains(&spec.system) {
             continue;
@@ -966,7 +1003,8 @@ async fn session(
     paths.extend(recipe_paths.iter().map(PathBuf::from));
     copy_to(&binding, &key, &paths)
         .await
-        .context("copying the job environment")?;
+        .context("copying the job environment")
+        .map_err(infrastructure)?;
     let directory = tempfile::tempdir_in(&state.config.state.path)?;
     let (own, fallback) = cache_scopes(state, &parent, &spec, trusted_run).await?;
     let operation = format!(
@@ -977,12 +1015,14 @@ async fn session(
         spec.worker_flags()
     );
     let mut ssh =
-        crate::builders::ssh_command(&binding.machine, &key, directory.path(), &operation).await?;
+        crate::builders::ssh_command(&binding.machine, &key, directory.path(), &operation)
+            .await
+            .map_err(infrastructure)?;
     ssh.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = ssh.spawn()?;
+    let mut child = ssh.spawn().map_err(|error| infrastructure(error.into()))?;
     let mut input = child.stdin.take().context("ssh stdin")?;
     let mut output = child.stdout.take().context("ssh stdout")?;
     let mut diagnostics = child.stderr.take().context("ssh stderr")?;
@@ -1114,7 +1154,7 @@ async fn session(
                 Some((other, _)) => bail!("unexpected frame from the worker: {other:?}"),
                 None => {
                     let stderr = diagnostics.await.unwrap_or_default();
-                    bail!("the worker closed the job session: {}", String::from_utf8_lossy(&stderr).trim());
+                    return Err(infrastructure(anyhow::anyhow!("the worker closed the job session: {}", String::from_utf8_lossy(&stderr).trim())));
                 }
             },
             _ = cancelled.changed() => {
@@ -1191,6 +1231,15 @@ mod tests {
             network: true,
             resources: None,
         }
+    }
+
+    #[test]
+    fn infrastructure_errors_stay_recognisable_through_context() {
+        let error = infrastructure(anyhow::anyhow!("ssh dropped")).context("running the job");
+        assert!(error.downcast_ref::<Infrastructure>().is_some());
+        assert!(format!("{error:#}").contains("ssh dropped"));
+        let own = anyhow::anyhow!("job exited with code 3");
+        assert!(own.downcast_ref::<Infrastructure>().is_none());
     }
 
     #[test]
