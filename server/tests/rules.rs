@@ -367,3 +367,45 @@ async fn oversized_changes_still_build_and_advance_the_baseline() -> Result<()> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn tag_scans_with_many_tags_stay_fast_and_pick_the_newest() -> Result<()> {
+    let (_root, source, state, repository) = fixture().await?;
+    configure(
+        &state,
+        &repository,
+        TriggerRules {
+            mode: Mode::Tag,
+            ..Default::default()
+        },
+    )
+    .await?;
+    for index in 0..300 {
+        git(
+            &source,
+            &["tag", "-a", "-m", "release", &format!("v1.{index}")],
+        )
+        .await?;
+    }
+    let newest = commit(&source, "newest", "newest release").await?;
+    git(&source, &["tag", "v2.0"]).await?;
+    let started = std::time::Instant::now();
+    rules::poll(&state, &repository).await?;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let all = runs(&state).await?;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].commit, newest);
+    assert_eq!(
+        rules::event(&state, &all[0].id)
+            .await?
+            .unwrap()
+            .tag
+            .as_deref(),
+        Some("v2.0")
+    );
+    Ok(())
+}

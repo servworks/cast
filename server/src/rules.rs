@@ -340,15 +340,14 @@ async fn tags(
         matching.len() <= 2048,
         "more than 2048 tags match; narrow the tag patterns"
     );
+    let merged = git
+        .merged_tags(&policy.mirror, &policy.refs.branches[branch])
+        .await?;
     for (tag, commit) in matching {
-        let Ok(time) = git.commit_time(&policy.mirror, commit).await else {
-            continue;
-        };
-        if git
-            .ancestor(&policy.mirror, commit, &policy.refs.branches[branch])
-            .await?
+        if let Some((merged_commit, time)) = merged.get(tag)
+            && merged_commit == commit
         {
-            tags.push((time, tag.clone(), commit.clone()));
+            tags.push((*time, tag.clone(), commit.clone()));
         }
     }
     tags.sort();

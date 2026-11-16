@@ -169,34 +169,37 @@ impl Git {
         Ok(())
     }
 
-    pub async fn ancestor(&self, directory: &Path, commit: &str, head: &str) -> Result<bool> {
-        validate_object_id(commit)?;
+    pub async fn merged_tags(
+        &self,
+        directory: &Path,
+        head: &str,
+    ) -> Result<BTreeMap<String, (String, i64)>> {
         validate_object_id(head)?;
         let output = self
             .run(self.command().arg("-C").arg(directory).args([
-                "rev-list",
-                "--max-count=1",
-                commit,
-                "--not",
-                head,
-                "--",
+                "for-each-ref",
+                &format!("--merged={head}"),
+                "--format=%(refname:strip=2)%00%(objectname)%00%(*objectname)%00%(committerdate:unix)%00%(*committerdate:unix)",
+                "refs/tags/",
             ]))
             .await?;
-        Ok(output.trim().is_empty())
-    }
-
-    pub async fn commit_time(&self, directory: &Path, commit: &str) -> Result<i64> {
-        validate_object_id(commit)?;
-        let output = self
-            .run(self.command().arg("-C").arg(directory).args([
-                "show",
-                "--no-patch",
-                "--format=%ct",
-                &format!("{commit}^{{commit}}"),
-                "--",
-            ]))
-            .await?;
-        Ok(output.trim().parse()?)
+        let mut tags = BTreeMap::new();
+        for line in output.lines() {
+            let fields: Vec<_> = line.split('\0').collect();
+            let [name, object, peeled, time, peeled_time] = fields[..] else {
+                continue;
+            };
+            let (commit, time) = if peeled.is_empty() {
+                (object, time)
+            } else {
+                (peeled, peeled_time)
+            };
+            let (Ok(()), Ok(time)) = (validate_object_id(commit), time.parse()) else {
+                continue;
+            };
+            tags.insert(name.to_owned(), (commit.to_owned(), time));
+        }
+        Ok(tags)
     }
 
     pub async fn changes(
