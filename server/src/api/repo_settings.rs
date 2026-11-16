@@ -79,17 +79,9 @@ pub(crate) async fn write(
     }
     let config = RepoConfig::from_snapshot(input)
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    if config.cache.pin {
-        muros::publish::validate_pin_name(
-            &config
-                .cache
-                .pin_name
-                .replace("{name}", "package")
-                .replace("{system}", "x86_64-linux")
-                .replace("{recipe}", "recipe"),
-        )
-        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    }
+    config
+        .validate_pin_templates()
+        .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?;
     let repo = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;

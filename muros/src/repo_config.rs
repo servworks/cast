@@ -255,6 +255,32 @@ impl RepoConfig {
         Ok(())
     }
 
+    pub fn validate_pin_templates(&self) -> Result<()> {
+        let render = |config: &RepoConfig, recipe: Option<&str>| -> Result<()> {
+            if !config.cache.pin {
+                return Ok(());
+            }
+            let template = &config.cache.pin_name;
+            ensure!(
+                recipe.is_some() || !template.contains("{recipe}"),
+                "pin name {template:?} uses {{recipe}}, which is only available inside recipes"
+            );
+            super::publish::validate_pin_name(
+                &template
+                    .replace("{recipe}", recipe.unwrap_or_default())
+                    .replace("{name}", "package")
+                    .replace("{system}", "x86_64-linux"),
+            )
+            .with_context(|| format!("invalid pin name template {template:?}"))
+        };
+        match &self.recipes {
+            Some(recipes) => recipes
+                .iter()
+                .try_for_each(|recipe| render(&recipe.config(), Some(&recipe.name))),
+            None => render(self, None),
+        }
+    }
+
     pub fn selection(&self) -> String {
         self.attribute.clone().unwrap_or_else(|| {
             self.discovery
@@ -374,6 +400,31 @@ pub fn validate_recipe_name(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_templates_render_per_recipe_and_reject_recipe_outside_recipes() {
+        let mut config = RepoConfig::default();
+        config.cache.pin = true;
+        config.cache.pin_name = "{recipe}-{name}".into();
+        assert!(config.validate_pin_templates().is_err());
+        config.cache.pin_name = "{name}-{system}".into();
+        config.validate_pin_templates().unwrap();
+        let mut cache = config.cache.clone();
+        cache.pin_name = "{recipe}-{name}".into();
+        let recipe = |name: &str, cache: CacheConfig| Recipe {
+            name: name.into(),
+            flake_dir: ".".into(),
+            attribute: None,
+            discovery: default_discovery(),
+            lock_file: "flake.lock".into(),
+            cache,
+        };
+        config.recipes = Some(vec![recipe("static", cache.clone())]);
+        config.validate_pin_templates().unwrap();
+        cache.pin_name = "{recipe}/{name}".into();
+        config.recipes = Some(vec![recipe("static", cache)]);
+        assert!(config.validate_pin_templates().is_err());
+    }
 
     #[test]
     fn explicit_cache_overrides_server_default() -> Result<()> {

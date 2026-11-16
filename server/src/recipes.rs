@@ -157,7 +157,9 @@ pub async fn load(
     let report: Report =
         serde_json::from_slice(&output.stdout).context("invalid Lua worker report")?;
     if report.error.is_none() {
-        report.config()?.validate()?;
+        let config = report.config()?;
+        config.validate()?;
+        config.validate_pin_templates()?;
     }
     Ok(report)
 }
