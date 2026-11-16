@@ -37,6 +37,9 @@ CREATE INDEX "oidc_login_browser" ON "oidc_login" ("browser_hash");
 -- index oidc_login_expiry
 CREATE INDEX "oidc_login_expiry" ON "oidc_login" ("expires_at");
 
+-- index pin_owner_name_lookup
+CREATE INDEX "pin_owner_name_lookup" ON "pin_owner" ("name");
+
 -- index publish_due_lookup
 CREATE INDEX "publish_due_lookup" ON "publish_queue" ("status", "next_attempt_at");
 
@@ -106,6 +109,9 @@ CREATE TABLE "oidc_login" ( "id" varchar NOT NULL PRIMARY KEY, "browser_hash" va
 -- table pin_generation
 CREATE TABLE "pin_generation" ( "id" varchar NOT NULL PRIMARY KEY, "run_created_at" bigint NOT NULL, "queued_at" bigint NOT NULL, "publication_id" varchar NOT NULL );
 
+-- table pin_owner
+CREATE TABLE "pin_owner" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar NOT NULL, "endpoint" varchar NOT NULL, "name" varchar NOT NULL, "claimed_at" bigint NOT NULL, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE );
+
 -- table publish_payload
 CREATE TABLE "publish_payload" ( "id" varchar NOT NULL PRIMARY KEY, "snapshot" json_text NOT NULL, "created_at" bigint NOT NULL, "post_index" integer NOT NULL, FOREIGN KEY ("id") REFERENCES "publish_queue" ("id") ON DELETE CASCADE );
 
@@ -114,6 +120,9 @@ CREATE TABLE "publish_queue" ( "id" varchar NOT NULL PRIMARY KEY, "job_id" varch
 
 -- table repo
 CREATE TABLE "repo" ( "id" varchar NOT NULL PRIMARY KEY, "forge" varchar NOT NULL, "url" varchar NOT NULL, "owner" varchar NOT NULL, "name" varchar NOT NULL, "default_branch" varchar NOT NULL, "enabled" boolean NOT NULL, "poll_interval" bigint NOT NULL, "credentials_ref" varchar, "added_by" varchar NOT NULL, "created_at" bigint NOT NULL );
+
+-- table repo_cache
+CREATE TABLE "repo_cache" ( "id" varchar NOT NULL PRIMARY KEY, "caches" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "repo" ("id") ON DELETE CASCADE );
 
 -- table repo_settings
 CREATE TABLE "repo_settings" ( "id" varchar NOT NULL PRIMARY KEY, "config" json_text NOT NULL, "resolved" json_text, "source" varchar NOT NULL, "source_head" varchar, "source_url" varchar NOT NULL, "refs" json_text NOT NULL, "observed" json_text NOT NULL, "error" varchar, "decision" varchar NOT NULL, FOREIGN KEY ("id") REFERENCES "repo" ("id") ON DELETE CASCADE );

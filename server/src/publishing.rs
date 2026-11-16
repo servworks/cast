@@ -21,7 +21,10 @@ use crate::{
     AppState,
     database::{
         self,
-        entities::{job, job_runtime, pin_generation, publish_payload, publish_queue, repo, run},
+        entities::{
+            job, job_runtime, pin_generation, pin_owner, publish_payload, publish_queue, repo,
+            repo_cache, run,
+        },
     },
     scheduler,
 };
@@ -131,6 +134,18 @@ pub async fn enqueue(
         parent.branch == repo.default_branch,
         &state.config.publish.default_cache,
     )?;
+    if publishing {
+        let allowed = allowed_caches(state, &repo.id).await?;
+        if !allowed.contains(&destination.cache) {
+            return Err(muros::publish::permanent(anyhow::anyhow!(
+                "cache {} is not allowed for {}/{}; allowed: {}",
+                destination.cache,
+                repo.owner,
+                repo.name,
+                allowed.join(", ")
+            )));
+        }
+    }
     let snapshot = Snapshot {
         repo_id: repo.id,
         owner: repo.owner,
@@ -215,7 +230,62 @@ pub async fn owns_attempt(state: &AppState, target: &job::Model) -> Result<bool>
     Ok(false)
 }
 
+async fn seed_pin_owners(state: &AppState) -> Result<()> {
+    let config = &state.config.publish;
+    let Some(endpoint) = config
+        .pin_endpoint
+        .as_ref()
+        .or(config.attic_endpoint.as_ref())
+    else {
+        return Ok(());
+    };
+    for generation in pin_generation::Entity::find().all(&state.db).await? {
+        if pin_owner::Entity::find_by_id(&generation.id)
+            .one(&state.db)
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+        let Some(queued) = publish_queue::Entity::find_by_id(&generation.publication_id)
+            .one(&state.db)
+            .await?
+        else {
+            continue;
+        };
+        let Some(name) = queued.pin_name else {
+            continue;
+        };
+        let (base, key) = pin_key(endpoint, &name)?;
+        let Some(payload) = publish_payload::Entity::find_by_id(&queued.id)
+            .one(&state.db)
+            .await?
+        else {
+            continue;
+        };
+        let snapshot: Snapshot = serde_json::from_value(payload.snapshot)?;
+        if key == generation.id
+            && repo::Entity::find_by_id(&snapshot.repo_id)
+                .one(&state.db)
+                .await?
+                .is_some()
+        {
+            pin_owner::ActiveModel {
+                id: Set(key),
+                repo_id: Set(snapshot.repo_id),
+                endpoint: Set(base.to_string()),
+                name: Set(name),
+                claimed_at: Set(database::now()),
+            }
+            .insert(&state.db)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn recover(state: &AppState) -> Result<()> {
+    seed_pin_owners(state).await?;
     publish_queue::Entity::update_many()
         .col_expr(publish_queue::Column::Status, Expr::value("queued"))
         .filter(publish_queue::Column::Status.eq("uploading"))
@@ -478,14 +548,7 @@ async fn token(path: Option<&PathBuf>, label: &str) -> Result<String> {
     Ok(value.trim().to_owned())
 }
 
-async fn reserve_pin(
-    state: &AppState,
-    endpoint: &url::Url,
-    name: &str,
-    queued: &publish_queue::Model,
-    payload: &publish_payload::Model,
-    snapshot: &Snapshot,
-) -> Result<bool> {
+pub fn pin_key(endpoint: &url::Url, name: &str) -> Result<(url::Url, String)> {
     let mut base = endpoint.clone();
     if !base.path().ends_with('/') {
         base.set_path(&format!("{}/", base.path()));
@@ -494,7 +557,62 @@ async fn reserve_pin(
         "{:x}",
         Sha256::digest(base.join(&format!("-/pins/{name}"))?.as_str().as_bytes())
     );
+    Ok((base, key))
+}
+
+pub async fn allowed_caches(state: &AppState, repo_id: &str) -> Result<Vec<String>> {
+    Ok(
+        match repo_cache::Entity::find_by_id(repo_id)
+            .one(&state.db)
+            .await?
+        {
+            Some(row) => serde_json::from_value(row.caches)?,
+            None => vec![state.config.publish.default_cache.clone()],
+        },
+    )
+}
+
+async fn reserve_pin(
+    state: &AppState,
+    endpoint: &url::Url,
+    name: &str,
+    queued: &publish_queue::Model,
+    payload: &publish_payload::Model,
+    snapshot: &Snapshot,
+) -> Result<bool> {
+    let (base, key) = pin_key(endpoint, name)?;
     let tx = state.db.begin().await?;
+    match pin_owner::Entity::find_by_id(&key).one(&tx).await? {
+        Some(owner) if owner.repo_id != snapshot.repo_id => {
+            let holder = repo::Entity::find_by_id(&owner.repo_id)
+                .one(&tx)
+                .await?
+                .map_or(owner.repo_id, |repo| {
+                    format!("{}/{}", repo.owner, repo.name)
+                });
+            return Err(muros::publish::permanent(anyhow::anyhow!(
+                "pin {name} is owned by {holder}; an administrator can release or transfer it"
+            )));
+        }
+        Some(_) => {}
+        None => {
+            if repo::Entity::find_by_id(&snapshot.repo_id)
+                .one(&tx)
+                .await?
+                .is_some()
+            {
+                pin_owner::ActiveModel {
+                    id: Set(key.clone()),
+                    repo_id: Set(snapshot.repo_id.clone()),
+                    endpoint: Set(base.to_string()),
+                    name: Set(name.into()),
+                    claimed_at: Set(database::now()),
+                }
+                .insert(&tx)
+                .await?;
+            }
+        }
+    }
     let rank = (
         snapshot.run_created_at,
         payload.created_at,

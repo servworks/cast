@@ -130,6 +130,15 @@ async fn repo(api: &Api, command: RepoCommand) -> Result<Value> {
             )
             .await
         }
+        RepoCommand::Caches { repo, caches } => {
+            let path = format!("{}/caches", repo_path(&repo)?);
+            if caches.is_empty() {
+                api.request(Method::GET, &path, None).await
+            } else {
+                api.request(Method::PUT, &path, Some(json!({"caches": caches})))
+                    .await
+            }
+        }
         RepoCommand::Add {
             url,
             owner,

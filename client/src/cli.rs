@@ -80,6 +80,11 @@ pub enum RepoCommand {
     Disable {
         repo: String,
     },
+    #[command(about = "Show the caches a repository may publish to, or replace them (admin)")]
+    Caches {
+        repo: String,
+        caches: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]

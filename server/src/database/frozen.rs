@@ -129,4 +129,6 @@ frozen! {
         attempt_id: String, sequence: i64, observed_at: i64, kind: String,
         derivation: String, endpoint: Option<String>, authorized: bool, evidence: Json,
     }
+    pin_owner { repo_id: String, endpoint: String, name: String, claimed_at: i64 }
+    repo_cache { caches: Json }
 }

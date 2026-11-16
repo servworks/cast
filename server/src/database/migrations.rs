@@ -37,6 +37,7 @@ impl MigratorTrait for Migrator {
             Box::new(BuildManifests),
             Box::new(WorkerCapabilities),
             Box::new(BuildAttempts),
+            Box::new(RepositoryIsolation),
         ]
     }
 }
@@ -100,6 +101,52 @@ impl MigrationTrait for BuildAttempts {
         manager
             .drop_table(Table::drop().table(Alias::new("build_attempt")).to_owned())
             .await
+    }
+}
+
+struct RepositoryIsolation;
+impl MigrationName for RepositoryIsolation {
+    fn name(&self) -> &str {
+        "m0016_repository_isolation"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for RepositoryIsolation {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for (table, mut statement) in [
+            ("pin_owner", frozen::pin_owner()),
+            ("repo_cache", frozen::repo_cache()),
+        ] {
+            let column = if table == "pin_owner" {
+                "repo_id"
+            } else {
+                "id"
+            };
+            statement.foreign_key(
+                ForeignKey::create()
+                    .from(Alias::new(table), Alias::new(column))
+                    .to(Alias::new("repo"), Alias::new("id"))
+                    .on_delete(ForeignKeyAction::Cascade),
+            );
+            manager.create_table(statement).await?;
+        }
+        manager
+            .create_index(
+                Index::create()
+                    .name("pin_owner_name_lookup")
+                    .table(Alias::new("pin_owner"))
+                    .col(Alias::new("name"))
+                    .to_owned(),
+            )
+            .await
+    }
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for table in ["repo_cache", "pin_owner"] {
+            manager
+                .drop_table(Table::drop().table(Alias::new(table)).to_owned())
+                .await?;
+        }
+        Ok(())
     }
 }
 

@@ -52,6 +52,22 @@ their checkpoint.
 Up to `publish.concurrency` publications (default 4) run at once. Two
 publications for the same job, or for the same pin name, never run together.
 
+## Repository isolation
+
+A pin belongs to the first repository that publishes it. A publication from any
+other repository fails permanently with `pin NAME is owned by OWNER/REPO`, so
+one repository's `.muros.lua` or admin cannot repoint another's deployment pin.
+Ownership is seeded from existing pins at startup. Global administrators manage
+it with `murosadm pin list`, `murosadm pin release NAME` and
+`murosadm pin transfer NAME OWNER/REPO`, or through `GET /api/v1/pins`,
+`DELETE /api/v1/pins/{key}` and `POST /api/v1/pins/{key}/transfer`.
+
+Each repository may only publish to its allowed caches, by default
+`publish.default-cache` alone. A global administrator sets the list with
+`muros repo caches OWNER/NAME CACHE…` or
+`PUT /api/v1/repos/{owner}/{name}/caches`. Evaluation logs warn about
+configured caches outside the list, and publishing to one fails permanently.
+
 Cancelling stops pending work but cannot undo an accepted upload or pin. Deleting
 a repository alone does not discard already queued publication: its own output
 roots remain until completion/cancellation. Cancel first when deleting should

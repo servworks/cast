@@ -9,6 +9,7 @@ use axum::{
 
 pub(crate) mod builders;
 pub(crate) mod control;
+pub(crate) mod isolation;
 mod logs;
 pub(crate) mod repo_settings;
 pub(crate) mod trigger;
@@ -100,6 +101,7 @@ pub fn router(state: AppState) -> Router {
         .merge(logs::routes())
         .merge(trigger::routes())
         .merge(repo_settings::routes())
+        .merge(isolation::routes())
         .route("/health", get(health))
         .route("/api/v1/health", get(health))
         .route("/api/v1/repos", get(repos).post(add_repo))

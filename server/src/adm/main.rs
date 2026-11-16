@@ -59,6 +59,17 @@ enum Command {
         #[arg(long, help = "Report what retention would delete without deleting it")]
         dry_run: bool,
     },
+    Pin {
+        #[command(subcommand)]
+        command: PinCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PinCommand {
+    List,
+    Release { name: String },
+    Transfer { name: String, repo: String },
 }
 
 #[derive(Subcommand)]
@@ -160,6 +171,7 @@ async fn execute(args: Args) -> Result<u8> {
         Command::Db {
             command: DbCommand::Migrate,
         } => println!("database is up to date"),
+        Command::Pin { command } => return pin(&db, command).await,
         Command::MakeToken {
             sub,
             validity,
@@ -194,6 +206,50 @@ async fn execute(args: Args) -> Result<u8> {
             .insert(&db)
             .await?;
             println!("{encoded}");
+        }
+    }
+    Ok(0)
+}
+
+async fn pin(db: &sea_orm::DatabaseConnection, command: PinCommand) -> Result<u8> {
+    use muros_server::database::entities::{pin_owner, repo};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
+    match command {
+        PinCommand::List => {
+            let repos = repo::Entity::find().all(db).await?;
+            for owner in pin_owner::Entity::find().all(db).await? {
+                let holder = repos
+                    .iter()
+                    .find(|repo| repo.id == owner.repo_id)
+                    .map_or(owner.repo_id.clone(), |repo| {
+                        format!("{}/{}", repo.owner, repo.name)
+                    });
+                println!("{}\t{}\t{holder}", owner.name, owner.endpoint);
+            }
+        }
+        PinCommand::Release { name } => {
+            let deleted = pin_owner::Entity::delete_many()
+                .filter(pin_owner::Column::Name.eq(&name))
+                .exec(db)
+                .await?;
+            anyhow::ensure!(deleted.rows_affected > 0, "pin {name} has no owner");
+            println!("released {name}");
+        }
+        PinCommand::Transfer { name, repo: target } => {
+            let (owner, project) = target
+                .split_once('/')
+                .context("repository must be OWNER/NAME")?;
+            let target = database::find_repo(db, owner, project)
+                .await?
+                .context("repository not found")?;
+            let moved = pin_owner::Entity::update_many()
+                .col_expr(pin_owner::Column::RepoId, Expr::value(target.id))
+                .col_expr(pin_owner::Column::ClaimedAt, Expr::value(database::now()))
+                .filter(pin_owner::Column::Name.eq(&name))
+                .exec(db)
+                .await?;
+            anyhow::ensure!(moved.rows_affected > 0, "pin {name} has no owner");
+            println!("transferred {name} to {owner}/{project}");
         }
     }
     Ok(0)

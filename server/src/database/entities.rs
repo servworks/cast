@@ -100,3 +100,5 @@ entity!(build_observation, "build_observation", {
     attempt_id: String, sequence: i64, observed_at: i64, kind: String,
     derivation: String, endpoint: Option<String>, authorized: bool, evidence: Json,
 });
+entity!(pin_owner, "pin_owner", { repo_id: String, endpoint: String, name: String, claimed_at: i64 });
+entity!(repo_cache, "repo_cache", { caches: Json });

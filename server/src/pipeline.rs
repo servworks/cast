@@ -675,6 +675,29 @@ async fn evaluate_inner(
     let mut group = None;
     let result = async {
     let config = recipe_plan::load(state, run, repository, worktree, stopped, &capture).await?;
+    if state.config.publish.attic_endpoint.is_some() {
+        let allowed = crate::publishing::allowed_caches(state, &repository.id).await?;
+        let caches = config
+            .recipes
+            .iter()
+            .flatten()
+            .map(|recipe| recipe.config().cache)
+            .chain(std::iter::once(config.cache.clone()))
+            .flat_map(|cache| {
+                cache
+                    .default
+                    .clone()
+                    .into_iter()
+                    .chain(cache.rules.values().cloned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        for cache in caches.iter().filter(|cache| !allowed.contains(cache)) {
+            capture
+                .append(format!("[muros: cache {cache} is not allowed for this repository; its publications will fail. Allowed: {}]\n", allowed.join(", ")).into_bytes())
+                .await?;
+        }
+    }
     let input_locks = crate::manifests::input_locks(worktree, &config)?;
     run::Entity::update_many()
         .col_expr(run::Column::TreeHash, Expr::value(tree))

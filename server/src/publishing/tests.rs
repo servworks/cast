@@ -664,3 +664,87 @@ async fn publications_run_concurrently_except_for_a_shared_pin_and_cancel_alone(
     worker.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn pins_belong_to_the_first_repository_that_publishes_them() -> Result<()> {
+    let (_root, state, parent, target) = fixture(vec![vec!["true".into()]], false).await?;
+    let (queued, payload, snapshot) = handoff(&state, &parent, &target).await?;
+    let endpoint = "https://cache.example.org".parse()?;
+    assert!(reserve_pin(&state, &endpoint, "pkg", &queued, &payload, &snapshot).await?);
+    let other = database::add_repo(
+        &state.db,
+        serde_json::from_value(
+            json!({"url":"https://example.org/team/other", "owner":"team", "name":"other"}),
+        )?,
+        "test",
+    )
+    .await?;
+    let mut intruder = snapshot.clone();
+    intruder.repo_id = other.id.clone();
+    intruder.run_created_at += 1;
+    let error = reserve_pin(&state, &endpoint, "pkg", &queued, &payload, &intruder)
+        .await
+        .unwrap_err();
+    assert!(muros::publish::is_permanent(&error));
+    assert!(
+        format!("{error:#}").contains("owned by team/project"),
+        "{error:#}"
+    );
+    assert!(reserve_pin(&state, &endpoint, "pkg", &queued, &payload, &snapshot).await?);
+    pin_owner::Entity::delete_many().exec(&state.db).await?;
+    recover(&state).await?;
+    assert_eq!(pin_owner::Entity::find().count(&state.db).await?, 0);
+    assert!(reserve_pin(&state, &endpoint, "pkg", &queued, &payload, &intruder).await?);
+    let owner = pin_owner::Entity::find().one(&state.db).await?.unwrap();
+    assert_eq!(owner.repo_id, other.id);
+    assert_eq!(owner.name, "pkg");
+    Ok(())
+}
+
+#[tokio::test]
+async fn publications_only_reach_caches_the_repository_may_use() -> Result<()> {
+    let (_root, state, parent, target) = fixture(vec![], true).await?;
+    crate::api::isolation::store_caches(&state, &parent.repo_id, &["other".into()])
+        .await
+        .map_err(|_| anyhow::anyhow!("storing caches"))?;
+    let outputs = BTreeMap::from([("out".into(), OUT.into())]);
+    let error = enqueue(
+        &state,
+        &parent,
+        &target,
+        target.log_id.as_deref().unwrap(),
+        outputs.clone(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(muros::publish::is_permanent(&error));
+    assert!(
+        format!("{error:#}").contains("cache packages is not allowed"),
+        "{error:#}"
+    );
+    assert_eq!(publish_queue::Entity::find().count(&state.db).await?, 0);
+    crate::api::isolation::store_caches(
+        &state,
+        &parent.repo_id,
+        &["other".into(), "packages".into()],
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("storing caches"))?;
+    assert!(
+        enqueue(
+            &state,
+            &parent,
+            &target,
+            target.log_id.as_deref().unwrap(),
+            outputs,
+            false
+        )
+        .await?
+    );
+    assert_eq!(
+        allowed_caches(&state, &parent.repo_id).await?,
+        ["other", "packages"]
+    );
+    Ok(())
+}
