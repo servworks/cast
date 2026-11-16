@@ -90,11 +90,7 @@ pub fn command(drv: &str, settings: &BuildSettings, substitute_only: bool) -> Re
     }
     command
         .arg(format!("{drv}^*"))
-        .env("NIX_REMOTE", "daemon")
-        .env(
-            "NIX_SSHOPTS",
-            "-F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oIdentitiesOnly=yes",
-        );
+        .env("NIX_REMOTE", "daemon");
     Ok(command)
 }
 
