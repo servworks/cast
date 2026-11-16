@@ -131,7 +131,11 @@ impl Files {
         );
         let mut paths = std::collections::BTreeSet::new();
         for pattern in patterns {
-            paths.extend(self.glob(pattern)?);
+            if pattern.contains(['*', '?', '[']) {
+                paths.extend(self.glob(pattern)?);
+            } else if self.is_file(pattern)? {
+                paths.insert(pattern.clone());
+            }
         }
         let mut digest = sha2::Sha256::new();
         for path in paths {
