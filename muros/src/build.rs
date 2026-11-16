@@ -88,9 +88,7 @@ pub fn command(drv: &str, settings: &BuildSettings, substitute_only: bool) -> Re
         ensure!(root.is_absolute(), "build root must be absolute");
         command.arg("--out-link").arg(root);
     }
-    command
-        .arg(format!("{drv}^*"))
-        .env("NIX_REMOTE", "daemon");
+    command.arg(format!("{drv}^*")).env("NIX_REMOTE", "daemon");
     Ok(command)
 }
 
