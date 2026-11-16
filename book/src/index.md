@@ -25,8 +25,7 @@ evaluation, resource limits, remote builds, failure reuse, durable publication,
 web/CLI controls, OIDC/proxy sign-in and aggregate commit statuses. It does not
 implement GitHub Check Runs, effects or a distributed multi-daemon scheduler.
 
-The repository's `PLAN.md` remains the full specification. `IMPLEMENTATION.md`
-records exact acceptance evidence and unfinished work. Passing local tests does
-not establish live deployment cutover, current static
+The [status page](status.md) lists what is implemented and what is not yet.
+Passing local tests does not establish live deployment cutover or current static
 artifacts on both architectures.
 

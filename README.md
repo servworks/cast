@@ -3,8 +3,8 @@
 Muros builds Nix flakes on remote builders and publishes their results to attic.
 `murosd` is the daemon, `murosadm` administers it, and `muros` is the user CLI.
 
-Implementation is in progress. See [IMPLEMENTATION.md](IMPLEMENTATION.md) for
-verified milestones and remaining work; `PLAN.md` is the full specification.
+Implementation is in progress. See [the status page](book/src/status.md) for what
+works today and what is not implemented yet.
 
 ## Commands
 
@@ -420,7 +420,7 @@ or another run owns this commit/context. `test-forge-status-browser` checks the
 delivery UI at desktop and narrow widths, saving `target/forge-status-captures/`.
 `test-forge-vm` exercises a disposable real Gitea service, remote builder and
 PostgreSQL rather than using any live forge account. Its acceptance status is
-recorded in `IMPLEMENTATION.md`.
+recorded in [the status page](book/src/status.md).
 
 ## Migration and documentation
 

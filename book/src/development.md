@@ -52,7 +52,7 @@ from `MUROS_TEST_SHELL` supplied by the dev shell.
 flake's `book` package/check builds it in a clean Nix environment. CI invokes
 the underlying tools directly because hosted runners need not have Oslo.
 
-See `IMPLEMENTATION.md` for accepted commands, logs and exact limitations.
+See the [status page](status.md) for what is implemented and its limits.
 Live deployment and actual self-hosted CI are independent acceptance requirements;
 do not infer them from a passing local unit suite.
 

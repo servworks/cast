@@ -1,6 +1,7 @@
 # Summary
 
 - [Muros](index.md)
+- [Project status](status.md)
 - [First remote build](tutorial.md)
 - [Administration](administration.md)
   - [Worker enrollment](workers.md)
