@@ -16,6 +16,8 @@ fn documented_toml_examples_match_typed_configuration() -> Result<()> {
     }
     let config: Config = toml::from_str(include_str!("../src/config-template.toml"))?;
     config.validate()?;
+    let config: Config = toml::from_str(include_str!("../../server.example.toml"))?;
+    config.validate()?;
     Ok(())
 }
 

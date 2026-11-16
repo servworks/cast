@@ -10,8 +10,12 @@ make.recipe { name = "build", desc = "build all three programs",
   run = function() sh.cargo("build", "--workspace", "--all-targets") end }
 make.alias("b", "build")
 
-make.recipe { name = "run", desc = "start murosd with server.toml",
-  run = function() sh.cargo("run", "--bin", "murosd", "--", "-f", "server.toml") end }
+make.recipe { name = "run", desc = "start murosd with server.toml (copy server.example.toml first)",
+  run = function()
+    assert(oslo.run { "test", "-f", "server.toml" }.ok,
+      "server.toml is missing; copy server.example.toml to server.toml and adjust it")
+    sh.cargo("run", "--bin", "murosd", "--", "-f", "server.toml")
+  end }
 make.alias("r", "run")
 
 make.recipe { name = "test", desc = "test every workspace target",
