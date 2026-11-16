@@ -454,7 +454,13 @@ fn jobs_register_by_name_inherit_defaults_and_survive_snapshots() -> Result<()> 
         muros.job { name = "hello", run = "hello", shell = nil, packages = { "hello" } }
     "#);
     let error = config.err().map(|error| format!("{error:#}"));
-    assert!(error.as_deref().unwrap_or_default().contains("set shell or packages"), "{error:?}");
+    assert!(
+        error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("set shell or packages"),
+        "{error:?}"
+    );
     let config = run(r#"
         local muros = require("muros")
         muros.defaults = { timeout = "20m" }
