@@ -38,6 +38,7 @@ impl MigratorTrait for Migrator {
             Box::new(WorkerCapabilities),
             Box::new(BuildAttempts),
             Box::new(RepositoryIsolation),
+            Box::new(QueryIndexes),
         ]
     }
 }
@@ -101,6 +102,44 @@ impl MigrationTrait for BuildAttempts {
         manager
             .drop_table(Table::drop().table(Alias::new("build_attempt")).to_owned())
             .await
+    }
+}
+
+struct QueryIndexes;
+impl MigrationName for QueryIndexes {
+    fn name(&self) -> &str {
+        "m0017_query_indexes"
+    }
+}
+const QUERY_INDEXES: [(&str, &str, &[&str]); 3] = [
+    ("run_created_lookup", "run", &["created_at"]),
+    (
+        "run_branch_created_lookup",
+        "run",
+        &["repo_id", "branch", "created_at"],
+    ),
+    ("job_run_status_lookup", "job", &["run_id", "status"]),
+];
+#[async_trait::async_trait]
+impl MigrationTrait for QueryIndexes {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for (name, table, columns) in QUERY_INDEXES {
+            let mut index = Index::create();
+            index.name(name).table(Alias::new(table));
+            for column in columns {
+                index.col(Alias::new(*column));
+            }
+            manager.create_index(index.to_owned()).await?;
+        }
+        Ok(())
+    }
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for (name, table, _) in QUERY_INDEXES {
+            manager
+                .drop_index(Index::drop().name(name).table(Alias::new(table)).to_owned())
+                .await?;
+        }
+        Ok(())
     }
 }
 

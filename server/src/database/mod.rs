@@ -22,7 +22,14 @@ pub async fn connect(url: &str) -> Result<DatabaseConnection> {
     let mut options = ConnectOptions::new(url);
     options
         .max_connections(if url.starts_with("sqlite:") { 1 } else { 10 })
-        .sqlx_logging(false);
+        .sqlx_logging(false)
+        .map_sqlx_sqlite_opts(|options| {
+            use sea_orm::sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
+            options
+                .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Normal)
+                .busy_timeout(std::time::Duration::from_secs(5))
+        });
     let db = Database::connect(options).await?;
     let transaction = db.begin().await?;
     migrations::Migrator::up(&transaction, None).await?;
@@ -156,6 +163,32 @@ mod tests {
             Some(row)
         );
         assert!(root_snapshot::Entity::find().all(&db).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_databases_use_write_ahead_logging_and_wait_for_locks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let url = format!("sqlite://{}?mode=rwc", temp.path().join("wal.db").display());
+        let db = connect(&url).await?;
+        for (pragma, expected) in [
+            ("journal_mode", "wal"),
+            ("busy_timeout", "5000"),
+            ("synchronous", "1"),
+        ] {
+            let row = db
+                .query_one(Statement::from_string(
+                    DbBackend::Sqlite,
+                    format!("PRAGMA {pragma}"),
+                ))
+                .await?
+                .unwrap();
+            let value = row.try_get_by_index::<String>(0).or_else(|_| {
+                row.try_get_by_index::<i32>(0)
+                    .map(|value| value.to_string())
+            })?;
+            assert_eq!(value, expected, "{pragma}");
+        }
         Ok(())
     }
 

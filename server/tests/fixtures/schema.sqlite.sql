@@ -22,6 +22,9 @@ CREATE INDEX "hook_delivery_received" ON "hook_delivery" ("received_at");
 -- index job_attr_unique
 CREATE UNIQUE INDEX "job_attr_unique" ON "job" ("run_id", "attr");
 
+-- index job_run_status_lookup
+CREATE INDEX "job_run_status_lookup" ON "job" ("run_id", "status");
+
 -- index job_status_lookup
 CREATE INDEX "job_status_lookup" ON "job" ("status");
 
@@ -49,8 +52,14 @@ CREATE INDEX "publish_job_lookup" ON "publish_queue" ("job_id");
 -- index repo_name_unique
 CREATE UNIQUE INDEX "repo_name_unique" ON "repo" ("owner", "name");
 
+-- index run_branch_created_lookup
+CREATE INDEX "run_branch_created_lookup" ON "run" ("repo_id", "branch", "created_at");
+
 -- index run_commit_lookup
 CREATE INDEX "run_commit_lookup" ON "run" ("repo_id", "branch", "commit");
+
+-- index run_created_lookup
+CREATE INDEX "run_created_lookup" ON "run" ("created_at");
 
 -- index run_event_unique
 CREATE UNIQUE INDEX "run_event_unique" ON "run_event" ("key");
