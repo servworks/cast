@@ -55,11 +55,11 @@ pub(super) async fn load(
             if config.flake_dir == std::path::Path::new(".") {
                 muros::recipes::source_name(worktree)?;
             } else {
-                let flake = worktree.join(&config.flake_dir).join("flake.nix");
+                let flake = crate::manifests::flake_directory(worktree, &config.flake_dir)?
+                    .join("flake.nix");
                 ensure!(
-                    std::fs::symlink_metadata(&flake)?.is_file()
-                        && flake.canonicalize()?.starts_with(worktree.canonicalize()?),
-                    "configured flake must remain inside the repository"
+                    std::fs::symlink_metadata(&flake).is_ok_and(|metadata| metadata.is_file()),
+                    "configured flake must be a regular flake.nix inside the repository"
                 );
             }
             return Ok(config);

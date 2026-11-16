@@ -17,6 +17,19 @@ use crate::{
     },
 };
 
+pub(crate) fn flake_directory(worktree: &Path, flake_dir: &Path) -> Result<std::path::PathBuf> {
+    let root = worktree.canonicalize()?;
+    let directory = root
+        .join(flake_dir)
+        .canonicalize()
+        .context("configured flake directory does not exist in the repository")?;
+    ensure!(
+        directory.starts_with(&root) && directory.is_dir(),
+        "configured flake directory must remain inside the repository"
+    );
+    Ok(directory)
+}
+
 pub fn input_locks(worktree: &Path, config: &RepoConfig) -> Result<Value> {
     let plans = match &config.recipes {
         Some(recipes) => recipes
@@ -28,7 +41,7 @@ pub fn input_locks(worktree: &Path, config: &RepoConfig) -> Result<Value> {
     let root = worktree.canonicalize()?;
     let mut locks = Vec::new();
     for (recipe, plan) in plans {
-        let path = root.join(&plan.flake_dir).join(&plan.lock_file);
+        let path = flake_directory(&root, &plan.flake_dir)?.join(&plan.lock_file);
         let lock = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => {
                 ensure!(
@@ -149,4 +162,29 @@ pub async fn record(
             "execution_policy": {"import_from_derivation": "reject", "implicit_activation": false}})),
     }.insert(&state.db).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flake_directories_cannot_escape_through_symlinks() -> Result<()> {
+        let outside = tempfile::tempdir()?;
+        std::fs::write(outside.path().join("flake.lock"), "{}")?;
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir_all(root.path().join("nix"))?;
+        std::os::unix::fs::symlink(outside.path(), root.path().join("escape"))?;
+        assert!(flake_directory(root.path(), Path::new("nix"))?.ends_with("nix"));
+        assert!(flake_directory(root.path(), Path::new(".")).is_ok());
+        for escaping in ["escape", "missing"] {
+            assert!(flake_directory(root.path(), Path::new(escaping)).is_err());
+            let config = RepoConfig {
+                flake_dir: escaping.into(),
+                ..Default::default()
+            };
+            assert!(input_locks(root.path(), &config).is_err());
+        }
+        Ok(())
+    }
 }
