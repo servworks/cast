@@ -139,6 +139,7 @@ pub struct Eval {
     #[serde(with = "humantime_serde")]
     pub timeout: Duration,
     pub max_jobs: usize,
+    pub concurrency: usize,
 }
 impl Default for Eval {
     fn default() -> Self {
@@ -150,6 +151,7 @@ impl Default for Eval {
             procfs: muros::eval::ProcfsMode::Private,
             timeout: Duration::from_secs(3600),
             max_jobs: 20_000,
+            concurrency: 1,
         }
     }
 }
@@ -300,6 +302,10 @@ impl Config {
         ensure!(
             (1..=64).contains(&self.publish.concurrency),
             "publish.concurrency must be between 1 and 64"
+        );
+        ensure!(
+            (1..=16).contains(&self.eval.concurrency),
+            "eval.concurrency must be between 1 and 16"
         );
         ensure!(
             self.retention.interval >= Duration::from_secs(60),

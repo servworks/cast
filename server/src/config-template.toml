@@ -17,6 +17,7 @@ sandbox = true
 procfs = "private" # private or explicitly selected parent-read-only
 timeout = "1h"
 # max-jobs = 20000 # an evaluation producing more jobs fails
+# concurrency = 1   # evaluations at once, at most one per repository; each may use memory-limit
 
 [lua]
 fuel = 5000000

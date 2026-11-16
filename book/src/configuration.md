@@ -74,7 +74,10 @@ equivalent to the tested module.
 
 The unit caps itself with `services.murosd.memoryMax` (default `16G`, which must
 exceed `eval.memory-limit`), optional `memoryHigh` and `tasksMax` (default
-8192). It also sets `ProtectKernelModules`, `ProtectClock`,
+8192). `eval.concurrency` (default 1) evaluates that many runs at once, at most
+one per repository, and each evaluation gets its own `eval.memory-limit` cgroup,
+so `memoryMax` must exceed `eval.concurrency × eval.memory-limit` plus the
+daemon's own use. It also sets `ProtectKernelModules`, `ProtectClock`,
 `LockPersonality`, `RestrictRealtime`, `RestrictSUIDSGID`,
 `SystemCallArchitectures=native` and `RestrictAddressFamilies`. It does not set
 `ProtectKernelTunables`, `ProtectKernelLogs` or `ProtectHostname`: each

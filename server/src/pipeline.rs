@@ -457,50 +457,81 @@ async fn eval_loop(
     cgroups: Arc<Option<CgroupRoot>>,
     mut stopped: watch::Receiver<bool>,
 ) {
+    let mut tasks = JoinSet::new();
+    let mut repositories = HashMap::<tokio::task::Id, String>::new();
     loop {
         tokio::select! {
             _ = stopped.changed() => break,
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-        }
-        let next = run::Entity::find()
-            .filter(run::Column::Status.eq("queued"))
-            .order_by_asc(run::Column::CreatedAt)
-            .one(&state.db)
-            .await;
-        let run = match next {
-            Ok(Some(run)) => run,
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::error!(%error, "loading evaluation queue");
+            Some(done) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                let id = match done {
+                    Ok((id, ())) => id,
+                    Err(error) => {
+                        tracing::error!(%error, "evaluation task stopped");
+                        error.id()
+                    }
+                };
+                repositories.remove(&id);
                 continue;
             }
-        };
-        let active = match EvaluationGuard::new(&state, &run.id) {
-            Ok(active) => active,
-            Err(error) => {
-                tracing::error!(%error, "registering evaluation");
-                break;
-            }
-        };
-        let result = evaluate(&state, &run, cgroups.as_ref().as_ref(), &mut stopped).await;
-        if let Err(error) = result {
-            let persisted = if *stopped.borrow() {
-                tracing::info!(run = %run.id, "evaluation interrupted by shutdown; requeued");
-                requeue_run(&state, &run.id).await
-            } else {
-                tracing::warn!(run = %run.id, %error, "evaluation failed");
-                fail_run(&state, &run.id, &format!("{error:#}")).await
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+        while tasks.len() < state.config.eval.concurrency {
+            let busy = repositories.values().cloned().collect::<Vec<_>>();
+            let next = run::Entity::find()
+                .filter(run::Column::Status.eq("queued"))
+                .filter(run::Column::RepoId.is_not_in(busy))
+                .order_by_asc(run::Column::CreatedAt)
+                .one(&state.db)
+                .await;
+            let run = match next {
+                Ok(Some(run)) => run,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::error!(%error, "loading evaluation queue");
+                    break;
+                }
             };
-            if let Err(error) = persisted {
-                tracing::error!(%error, "persisting evaluation result");
-            }
+            let repository = run.repo_id.clone();
+            let task = tasks.spawn(evaluate_one(
+                state.clone(),
+                cgroups.clone(),
+                run,
+                stopped.clone(),
+            ));
+            repositories.insert(task.id(), repository);
         }
-        if let Err(error) = finish_evaluation(&state, &run.id, active).await {
-            tracing::error!(%error, "cleaning up evaluation");
+    }
+    while tasks.join_next().await.is_some() {}
+}
+
+async fn evaluate_one(
+    state: AppState,
+    cgroups: Arc<Option<CgroupRoot>>,
+    run: run::Model,
+    mut stopped: watch::Receiver<bool>,
+) {
+    let active = match EvaluationGuard::new(&state, &run.id) {
+        Ok(active) => active,
+        Err(error) => {
+            tracing::error!(%error, "registering evaluation");
+            return;
         }
-        if *stopped.borrow() {
-            break;
+    };
+    let result = evaluate(&state, &run, cgroups.as_ref().as_ref(), &mut stopped).await;
+    if let Err(error) = result {
+        let persisted = if *stopped.borrow() {
+            tracing::info!(run = %run.id, "evaluation interrupted by shutdown; requeued");
+            requeue_run(&state, &run.id).await
+        } else {
+            tracing::warn!(run = %run.id, %error, "evaluation failed");
+            fail_run(&state, &run.id, &format!("{error:#}")).await
+        };
+        if let Err(error) = persisted {
+            tracing::error!(%error, "persisting evaluation result");
         }
+    }
+    if let Err(error) = finish_evaluation(&state, &run.id, active).await {
+        tracing::error!(%error, "cleaning up evaluation");
     }
 }
 
