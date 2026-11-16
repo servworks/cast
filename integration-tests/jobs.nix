@@ -188,6 +188,22 @@ in pkgs.testers.runNixOSTest {
     assert after["status"] == "skipped" and "needs broken failed" in after["error"], after
     output = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{broken['id']}/log")
     assert "before-failure" in output, output
+
+    builder.succeed("cd /srv/git/project && git checkout -q -b fork && git rm -q fail && sed -i 's/hello; id -u/exit 99; id -u/' .muros.lua && git commit -qam 'test:untrusted change' && git update-ref refs/pull/9/head HEAD && git checkout -q main && git branch -q -D fork")
+    untrusted = builder.succeed("git -C /srv/git/project rev-parse refs/pull/9/head").strip()
+    opened = api("POST", "repos/test/jobs/triggers", {"kind": "change", "ref": "refs/pull/9/head", "commit": untrusted,
+        "change": {"id": "9", "base_ref": "refs/heads/main"}})
+    assert opened["action"] == "queued", opened
+    run = finished(untrusted, "succeeded")
+    assert run["branch"] == "refs/pull/9/head", run
+    change_jobs = {job["attr"]: job for job in api("GET", f"runs/{run['id']}/jobs")}
+    assert "@job::broken" not in change_jobs, change_jobs
+    assert change_jobs["@job::scripted"]["status"] == "succeeded", change_jobs["@job::scripted"]
+    output = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{change_jobs['@job::greet']['id']}/log")
+    assert "Hello, world!" in output, output
+    events = [event for event in api("GET", "feed?limit=1000")["events"] if event["run"] == run["id"]]
+    assert events and all(event["trusted"] is False for event in events), events
+    assert any(event["kind"] == "run.finished" and event["change"]["id"] == "9" for event in events), events
     print("MUROS_JOBS_OK")
   '';
 }

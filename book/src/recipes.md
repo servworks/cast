@@ -106,7 +106,7 @@ levels. Missing reads are errors. `exists`, `is_file` and `is_dir` return false 
 paths, symlinks, special files and paths below a file.
 
 `muros.context` is read-only and contains `branch`, `commit`, `default_branch`,
-`event`, `tag`, `schedule`, `inputs`,
+`event`, `tag`, `schedule`, `inputs`, `change` (see [changes](integrations.md#changes-and-trust)),
 `is_default_branch` and `changed_files`. Changed paths are compared against the
 commit's **first parent**, including deleted files and both sides of renames.
 A root commit lists every tracked file. This is not a comparison against the last

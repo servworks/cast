@@ -34,6 +34,20 @@ pub struct Event {
     pub schedule: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<muros::recipes::Change>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+}
+
+impl Event {
+    pub fn trusted(&self) -> bool {
+        self.change.as_ref().is_none_or(|change| change.trusted)
+    }
+}
+
+pub async fn trusted(state: &AppState, run: &str) -> Result<bool> {
+    Ok(event(state, run).await?.is_none_or(|event| event.trusted()))
 }
 
 pub struct Candidate {
@@ -239,7 +253,7 @@ pub fn configuration_file(worktree: &std::path::Path) -> Result<bool> {
     }
 }
 
-fn key(repo: &str, branch: &str, kind: &str, tag: Option<&str>, commit: &str) -> String {
+pub(crate) fn key(repo: &str, branch: &str, kind: &str, tag: Option<&str>, commit: &str) -> String {
     format!(
         "{:x}",
         Sha256::digest(
@@ -273,6 +287,8 @@ fn candidate(
             changed_incomplete: !changes.complete,
             schedule: None,
             inputs: BTreeMap::new(),
+            change: None,
+            base_commit: None,
         },
     }
 }
@@ -307,6 +323,8 @@ pub fn scheduled(
             changed_incomplete: false,
             schedule: Some(schedule.into()),
             inputs,
+            change: None,
+            base_commit: None,
         },
     }
 }

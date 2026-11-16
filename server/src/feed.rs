@@ -33,6 +33,18 @@ pub async fn record<C: ConnectionTrait>(
 ) -> Result<i64> {
     data.insert("ref".into(), json!(parent.branch));
     data.insert("commit".into(), json!(parent.commit));
+    let event = database::entities::run_event::Entity::find_by_id(&parent.id)
+        .one(db)
+        .await?
+        .and_then(|row| serde_json::from_value::<crate::rules::Event>(row.context).ok());
+    let change = event.and_then(|event| event.change);
+    data.insert(
+        "trusted".into(),
+        json!(change.as_ref().is_none_or(|change| change.trusted)),
+    );
+    if let Some(change) = change {
+        data.insert("change".into(), json!(change));
+    }
     if db.get_database_backend() == DbBackend::Postgres {
         db.execute_unprepared("LOCK TABLE feed IN EXCLUSIVE MODE")
             .await?;

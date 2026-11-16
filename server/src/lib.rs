@@ -3,6 +3,7 @@ pub mod api;
 pub mod attempts;
 pub mod badge;
 pub mod builders;
+pub mod changes;
 pub mod ci;
 pub mod config;
 pub mod database;

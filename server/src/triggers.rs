@@ -150,9 +150,12 @@ pub async fn admit(state: &AppState, delivery: Delivery<'_>) -> Result<Response,
 #[serde(deny_unknown_fields)]
 struct Trigger {
     kind: String,
-    #[serde(rename = "ref")]
+    #[serde(rename = "ref", default)]
     reference: String,
+    #[serde(default)]
     commit: String,
+    #[serde(default)]
+    change: Option<crate::changes::Request>,
 }
 
 async fn trigger(
@@ -175,6 +178,14 @@ async fn trigger(
     let repository = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if trigger.kind.starts_with("change") {
+        return change(&state, &repository, trigger).await;
+    }
+    if trigger.change.is_some() {
+        return Err(ApiError::BadRequest(
+            "only change triggers carry a change".into(),
+        ));
+    }
     muros::git::validate_object_id(&trigger.commit)
         .map_err(|_| ApiError::BadRequest("invalid commit".into()))?;
     let branch = match (trigger.kind.as_str(), &trigger.reference) {
@@ -189,7 +200,7 @@ async fn trigger(
         }
         (kind, _) => {
             return Err(ApiError::BadRequest(format!(
-                "unsupported trigger kind {kind:?}; use push or tag"
+                "unsupported trigger kind {kind:?}; use push, tag, change or change.closed"
             )));
         }
     };
@@ -215,6 +226,65 @@ async fn trigger(
         },
     )
     .await
+}
+
+async fn change(
+    state: &AppState,
+    repository: &repo::Model,
+    trigger: Trigger,
+) -> Result<Response, ApiError> {
+    let request = trigger
+        .change
+        .ok_or_else(|| ApiError::BadRequest("change triggers need a change".into()))?;
+    let bad = |error: anyhow::Error| ApiError::BadRequest(format!("{error:#}"));
+    match trigger.kind.as_str() {
+        "change.closed" => {
+            let cancelled = crate::changes::close(state, repository, &request.id)
+                .await
+                .map_err(bad)?;
+            Ok(Json(json!({ "cancelled": cancelled })).into_response())
+        }
+        "change" => {
+            request.validate().map_err(bad)?;
+            muros::git::validate_reference(&trigger.reference).map_err(bad)?;
+            muros::git::validate_object_id(&trigger.commit).map_err(bad)?;
+            if !repository.enabled {
+                return Ok(ignored());
+            }
+            let opened = tokio::time::timeout(
+                Duration::from_secs(60),
+                crate::changes::open(
+                    state,
+                    repository,
+                    &trigger.reference,
+                    &trigger.commit,
+                    &request,
+                ),
+            )
+            .await
+            .map_err(|_| ApiError::Unavailable)?
+            .map_err(|error| {
+                tracing::warn!(repo = %repository.id, %error, "change trigger failed");
+                ApiError::BadRequest(format!("{error:#}"))
+            })?;
+            Ok(match opened {
+                crate::changes::Opened::Queued(id) => {
+                    Json(json!({ "run_id": id, "action": "queued" })).into_response()
+                }
+                crate::changes::Opened::Existing(id) => {
+                    Json(json!({ "run_id": id, "action": "existing" })).into_response()
+                }
+                crate::changes::Opened::Stale => (
+                    StatusCode::ACCEPTED,
+                    Json(json!({ "ignored": true, "reason": "the ref no longer points at the commit" })),
+                )
+                    .into_response(),
+            })
+        }
+        kind => Err(ApiError::BadRequest(format!(
+            "unsupported trigger kind {kind:?}; use push, tag, change or change.closed"
+        ))),
+    }
 }
 
 pub async fn process_one(state: &AppState) -> Result<bool> {

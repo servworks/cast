@@ -397,6 +397,7 @@ impl Follower {
         }
         match event["event"].as_str() {
             Some("release") => self.release(target, event).await,
+            Some("comment") => self.comment(target, event).await,
             Some(other) => {
                 tracing::debug!(
                     event = other,
@@ -406,6 +407,31 @@ impl Follower {
             }
             None => Ok(()),
         }
+    }
+
+    async fn comment(&self, target: &Target<'_>, event: &Value) -> Result<()> {
+        let body = event["data"]["body"]
+            .as_str()
+            .context("a comment emit needs data.body")?;
+        ensure!(
+            !body.trim().is_empty() && body.len() <= 64 * 1024,
+            "comment bodies are 1 byte to 64 KiB"
+        );
+        let Some(change) = event["change"]["id"].as_str() else {
+            tracing::debug!(job = %event["job"], "ignoring a comment emit outside a change");
+            return Ok(());
+        };
+        ensure!(
+            change.bytes().all(|byte| byte.is_ascii_digit()),
+            "comments need a numeric change id"
+        );
+        let path = format!(
+            "repos/{}/{}/issues/{change}/comments",
+            target.owner, target.name
+        );
+        self.deliver(target.instance, &path, &json!({ "body": body }))
+            .await?;
+        Ok(())
     }
 
     async fn release(&self, target: &Target<'_>, event: &Value) -> Result<()> {

@@ -1472,3 +1472,147 @@ async fn triggers_are_hints_verified_against_the_repository() -> Result<()> {
     assert_eq!(run::Entity::find().count(&state.db).await?, 1);
     Ok(())
 }
+
+async fn git_in(path: &std::path::Path, args: &[&str]) -> Result<String> {
+    let output = muros::git::Git::default()
+        .command()
+        .arg("-C")
+        .arg(path)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .await?;
+    anyhow::ensure!(output.status.success(), "git {args:?} failed");
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+#[tokio::test]
+async fn change_triggers_decide_trust_from_the_repository() -> Result<()> {
+    use muros_server::database::{
+        self,
+        entities::{feed, run},
+    };
+    let (root, state) = app().await?;
+    let source = root.path().join("source");
+    let main = commit_trigger_source(&source, true).await?;
+    git_in(&source, &["checkout", "-q", "-b", "feature"]).await?;
+    git_in(
+        &source,
+        &["commit", "-q", "--allow-empty", "-m", "test:feature"],
+    )
+    .await?;
+    let feature = git_in(&source, &["rev-parse", "HEAD"]).await?;
+    git_in(&source, &["checkout", "-q", "-b", "fork", "main"]).await?;
+    git_in(
+        &source,
+        &["commit", "-q", "--allow-empty", "-m", "test:from a fork"],
+    )
+    .await?;
+    let fork = git_in(&source, &["rev-parse", "HEAD"]).await?;
+    git_in(&source, &["update-ref", "refs/pull/2/head", &fork]).await?;
+    git_in(&source, &["checkout", "-q", "main"]).await?;
+    git_in(&source, &["branch", "-q", "-D", "fork"]).await?;
+    database::add_repo(&state.db, serde_json::from_value(json!({
+        "url": url::Url::from_directory_path(&source).unwrap().as_str(), "owner":"team", "name":"project"
+    }))?, "fixture").await?;
+    let (token, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            control: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let app = router(state.clone());
+    let send = |body: Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let response = app
+                .oneshot(request(
+                    "POST",
+                    "/api/v1/repos/team/project/triggers",
+                    Some(&token),
+                    body,
+                ))
+                .await?;
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+            Ok::<_, anyhow::Error>((status, body))
+        }
+    };
+    let same = json!({"kind": "change", "ref": "refs/heads/feature", "commit": feature,
+        "change": {"id": "1", "base_ref": "refs/heads/main", "head_ref": "refs/heads/feature", "meta": {"title": "Feature"}}});
+    let (status, body) = send(same.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["action"], "queued");
+    let trusted = run::Entity::find_by_id(body["run_id"].as_str().unwrap())
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(trusted.branch, "feature");
+    let event = muros_server::rules::event(&state, &trusted.id)
+        .await?
+        .unwrap();
+    assert!(event.trusted());
+    assert_eq!(event.change.as_ref().unwrap().meta["title"], "Feature");
+    assert_eq!(event.base_commit.as_deref(), Some(main.as_str()));
+    assert_eq!(send(same).await?.1["action"], "existing");
+    let foreign = json!({"kind": "change", "ref": "refs/pull/2/head", "commit": fork,
+        "change": {"id": "2", "base_ref": "refs/heads/main"}});
+    let (_, body) = send(foreign).await?;
+    let untrusted = run::Entity::find_by_id(body["run_id"].as_str().unwrap())
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(untrusted.branch, "refs/pull/2/head");
+    assert!(!muros_server::rules::trusted(&state, &untrusted.id).await?);
+    let mirror = root.path().join("sources").join(&untrusted.repo_id);
+    assert_eq!(
+        git_in(&mirror, &["rev-parse", "refs/muros/changes/2"]).await?,
+        fork
+    );
+    let stale = json!({"kind": "change", "ref": "refs/pull/2/head", "commit": main,
+        "change": {"id": "2", "base_ref": "refs/heads/main"}});
+    assert_eq!(send(stale).await?.1["ignored"], true);
+    for bad in [
+        json!({"kind": "change", "ref": "refs/pull/3/head", "commit": fork, "change": {"id": "3"}}),
+        json!({"kind": "change", "ref": "refs/pull/3/head", "commit": fork, "change": {"id": "x y", "base_ref": "refs/heads/main"}}),
+        json!({"kind": "change", "ref": "refs/pull/2/head", "commit": fork, "change": {"id": "3", "base_ref": "refs/heads/gone"}}),
+        json!({"kind": "push", "ref": "refs/heads/main", "commit": main, "change": {"id": "3"}}),
+    ] {
+        assert_eq!(send(bad).await?.0, StatusCode::BAD_REQUEST);
+    }
+    let created = feed::Entity::find().all(&state.db).await?;
+    let untrusted_event = created
+        .iter()
+        .find(|event| event.run_id.as_deref() == Some(untrusted.id.as_str()))
+        .unwrap();
+    assert_eq!(untrusted_event.data["trusted"], false);
+    assert_eq!(untrusted_event.data["change"]["id"], "2");
+    let closed = json!({"kind": "change.closed", "change": {"id": "2"}});
+    assert_eq!(send(closed).await?.1["cancelled"], 1);
+    let after = run::Entity::find_by_id(&untrusted.id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(after.status, "cancelled");
+    assert_eq!(
+        run::Entity::find_by_id(&trusted.id)
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .status,
+        "queued"
+    );
+    Ok(())
+}

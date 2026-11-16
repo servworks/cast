@@ -511,3 +511,53 @@ fn schedules_and_inputs_register_and_reach_the_context() -> Result<()> {
     evaluate(root.path(), ".muros.lua", &scheduled, &Limits::default()).config()?;
     Ok(())
 }
+
+#[test]
+fn a_separate_config_root_supplies_lua_while_files_come_from_the_worktree() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let head = tempfile::tempdir()?;
+    std::fs::create_dir_all(base.path().join(".muros/lua/lib"))?;
+    std::fs::write(
+        base.path().join(".muros/lua/lib/helpers.lua"),
+        "return { name = 'from-base' }",
+    )?;
+    std::fs::write(
+        base.path().join(".muros.lua"),
+        r#"local muros = require("muros")
+        local helpers = require("lib.helpers")
+        assert(muros.context.change.trusted == false)
+        if muros.files.exists("marker") then
+            muros.recipe { name = helpers.name }
+        end"#,
+    )?;
+    std::fs::write(
+        head.path().join(".muros.lua"),
+        "local muros = require('muros'); muros.recipe { name = 'from-head' }",
+    )?;
+    std::fs::write(head.path().join("marker"), "head file")?;
+    let mut untrusted = context();
+    untrusted.event = "change".into();
+    untrusted.change = Some(Change {
+        id: "7".into(),
+        base_ref: "refs/heads/main".into(),
+        head_ref: None,
+        trusted: false,
+        meta: Default::default(),
+    });
+    let report = evaluate_with(
+        base.path(),
+        head.path(),
+        ".muros.lua",
+        &untrusted,
+        &Limits::default(),
+    );
+    let config = report.config()?;
+    let names: Vec<_> = config
+        .recipes
+        .unwrap()
+        .into_iter()
+        .map(|recipe| recipe.name)
+        .collect();
+    assert_eq!(names, ["from-base"]);
+    Ok(())
+}

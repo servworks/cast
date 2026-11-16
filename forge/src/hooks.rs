@@ -204,6 +204,9 @@ async fn receive(hooks: &Hooks, request: Request, kind: Kind) -> Response {
         Ok(instance) => instance,
         Err((status, message)) => return error(status, message),
     };
+    if event == "pull_request" {
+        return pull_request(hooks, instance, &body).await;
+    }
     if event != "push" {
         return ignored();
     }
@@ -233,16 +236,98 @@ async fn receive(hooks: &Hooks, request: Request, kind: Kind) -> Response {
     if muros::git::validate_object_id(&push.after).is_err() {
         return error(StatusCode::BAD_REQUEST, "invalid push commit");
     }
-    forward(
-        hooks,
-        instance,
-        &owner,
-        &name,
-        trigger,
-        &push.reference,
-        &push.after,
-    )
-    .await
+    let body = json!({ "kind": trigger, "ref": push.reference, "commit": push.after });
+    forward(hooks, instance, &owner, &name, body).await
+}
+
+#[derive(Deserialize)]
+struct Side {
+    #[serde(rename = "ref")]
+    reference: String,
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    repo: Option<SideRepository>,
+}
+
+#[derive(Deserialize)]
+struct SideRepository {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
+struct PullRequest {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    html_url: String,
+    head: Side,
+    base: Side,
+}
+
+#[derive(Deserialize)]
+struct PullRequestEvent {
+    action: String,
+    number: u64,
+    pull_request: PullRequest,
+    repository: Repository,
+}
+
+async fn pull_request(hooks: &Hooks, instance: &Instance, body: &[u8]) -> Response {
+    let Ok(event) = serde_json::from_slice::<PullRequestEvent>(body) else {
+        return error(StatusCode::BAD_REQUEST, "invalid pull request payload");
+    };
+    let Some((owner, name)) = instance.repository(&event.repository.html_url) else {
+        return ignored();
+    };
+    if !event
+        .repository
+        .full_name
+        .eq_ignore_ascii_case(&format!("{owner}/{name}"))
+    {
+        return error(StatusCode::BAD_REQUEST, "inconsistent repository identity");
+    }
+    let id = event.number.to_string();
+    let request = event.pull_request;
+    let body = match event.action.as_str() {
+        "closed" => json!({ "kind": "change.closed", "change": { "id": id } }),
+        "opened" | "reopened" | "synchronize" | "synchronized" => {
+            if muros::git::validate_object_id(&request.head.sha).is_err() {
+                return error(StatusCode::BAD_REQUEST, "invalid pull request head");
+            }
+            let same_repository = request.head.repo.as_ref().is_some_and(|repo| {
+                repo.full_name
+                    .eq_ignore_ascii_case(&event.repository.full_name)
+            });
+            let mut meta = serde_json::Map::new();
+            for (key, value) in [("title", request.title), ("url", request.html_url)] {
+                let value: String = value
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(1024)
+                    .collect();
+                if !value.is_empty() {
+                    meta.insert(key.into(), json!(value));
+                }
+            }
+            let mut change = json!({
+                "id": id,
+                "base_ref": format!("refs/heads/{}", request.base.reference),
+                "meta": meta,
+            });
+            if same_repository {
+                change["head_ref"] = json!(format!("refs/heads/{}", request.head.reference));
+            }
+            json!({
+                "kind": "change",
+                "ref": format!("refs/pull/{id}/head"),
+                "commit": request.head.sha,
+                "change": change,
+            })
+        }
+        _ => return ignored(),
+    };
+    forward(hooks, instance, &owner, &name, body).await
 }
 
 async fn forward(
@@ -250,9 +335,7 @@ async fn forward(
     instance: &Instance,
     owner: &str,
     name: &str,
-    trigger: &str,
-    reference: &str,
-    commit: &str,
+    body: Value,
 ) -> Response {
     let repositories = match hooks.murosd.repos().await {
         Ok(repositories) => repositories,
@@ -272,7 +355,6 @@ async fn forward(
     if matches.next().is_some() {
         return error(StatusCode::CONFLICT, "several repositories use this remote");
     }
-    let body = json!({ "kind": trigger, "ref": reference, "commit": commit });
     match hooks
         .murosd
         .trigger(&repository.owner, &repository.name, &body)

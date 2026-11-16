@@ -210,6 +210,7 @@ fn sandbox_has_no_network_share_daemon_socket_or_parent_proc() -> Result<()> {
     let input = tempfile::NamedTempFile::new()?;
     let command = recipes::command(
         root.path(),
+        None,
         Path::new(env!("CARGO_BIN_EXE_murosd")),
         input.path(),
     )?;
@@ -238,7 +239,7 @@ fn sandbox_probe(root: &Path, body: &str) -> Result<tokio::process::Command> {
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
     let request = root.join("request");
     std::fs::write(&request, "test request")?;
-    recipes::command(root, &executable, &request)
+    recipes::command(root, None, &executable, &request)
 }
 
 #[tokio::test]

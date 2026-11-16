@@ -46,6 +46,37 @@ repository.
 - Polling keeps working without any integration. A trigger only makes a build
   start sooner.
 
+## Changes and trust
+
+A change is a proposed commit, such as a pull request:
+
+```text
+POST /api/v1/repos/{owner}/{name}/triggers
+{ "kind": "change", "ref": "refs/pull/7/head", "commit": "<sha>",
+  "change": { "id": "7", "base_ref": "refs/heads/main",
+              "head_ref": "refs/heads/feature", "meta": { "title": "…" } } }
+{ "kind": "change.closed", "change": { "id": "7" } }
+```
+
+Muros reads `ref` from the repository itself and answers `{"run_id", "action"}`
+with `queued` or `existing`. If the ref no longer points at `commit`, the answer
+is 202 with `ignored`. `change.closed` cancels the change's active runs.
+
+Muros decides trust itself, and an integration can't raise it:
+
+- **Trusted:** the commit is the head of a branch of the repository, which
+  only someone with push access can arrange. The run is named after that branch
+  (preferring `head_ref`), so secret ref patterns match the branch.
+- **Untrusted:** anything else, such as a pull request from a fork. The plan
+  comes from the base branch's `.muros.lua` and Lua modules, evaluated against
+  the change's files, and Lua `run` functions use the same base configuration
+  on the worker. Untrusted runs get no secrets, publish nothing, and run CI jobs
+  only on workers not marked trusted.
+
+`muros.context.change` is `{ id, base_ref, head_ref, trusted, meta }` for change
+runs, and every feed event carries `trusted` and, for changes, `change`. `meta`
+holds at most 16 short strings, passed through for Lua and integrations.
+
 ## Feed
 
 `GET /api/v1/feed?after=CURSOR&wait=30s` returns events after a cursor. See the

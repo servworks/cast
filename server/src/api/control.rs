@@ -60,19 +60,27 @@ pub(crate) async fn cancel(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     authorize(&state, &identity, &id).await?;
+    if cancel_run(&state, &id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::Conflict)
+    }
+}
+
+pub(crate) async fn cancel_run(state: &AppState, id: &str) -> anyhow::Result<bool> {
     let tx = state.db.begin().await?;
     let changed = run::Entity::update_many()
         .col_expr(run::Column::Status, Expr::value("cancelled"))
         .col_expr(run::Column::FinishedAt, Expr::value(database::now()))
-        .filter(run::Column::Id.eq(&id))
+        .filter(run::Column::Id.eq(id))
         .filter(run::Column::Status.is_in(["queued", "evaluating", "building"]))
         .exec(&tx)
         .await?;
     if changed.rows_affected == 0 {
-        return Err(ApiError::Conflict);
+        return Ok(false);
     }
     let jobs = job::Entity::find()
-        .filter(job::Column::RunId.eq(&id))
+        .filter(job::Column::RunId.eq(id))
         .all(&tx)
         .await?;
     job_runtime::Entity::update_many()
@@ -83,16 +91,16 @@ pub(crate) async fn cancel(
     job::Entity::update_many()
         .col_expr(job::Column::Status, Expr::value("skipped"))
         .col_expr(job::Column::FinishedAt, Expr::value(database::now()))
-        .filter(job::Column::RunId.eq(&id))
+        .filter(job::Column::RunId.eq(id))
         .filter(job::Column::Status.eq("queued"))
         .exec(&tx)
         .await?;
-    crate::feed::record_run(&tx, &id).await?;
+    crate::feed::record_run(&tx, id).await?;
     tx.commit().await?;
     state.feed.notify();
-    scheduler::finish_run(&state, &id).await?;
+    scheduler::finish_run(state, id).await?;
     state.dispatch.notify_one();
-    Ok(StatusCode::NO_CONTENT)
+    Ok(true)
 }
 
 pub(crate) async fn restart(

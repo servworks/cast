@@ -22,11 +22,13 @@ Implemented and covered by unit, integration and NixOS VM tests:
   outputs, encrypted secrets for trusted workers, and `step.emit`;
 - schedules (`muros.schedule`), manual inputs (`muros.input`) and dispatch;
 - the event feed and `muros-forge`: webhooks to triggers, the feed to
-  aggregate and per-job commit statuses, and release emits.
+  aggregate and per-job commit statuses, and release emits;
+- change runs (pull requests) with trust decided by Muros from the ref, base
+  branch configuration for untrusted changes, and pull request triggers and
+  comments in `muros-forge`.
 
-Not implemented yet: pull-request (change) events with trust by ref, job
-caches, `muros exec`, concurrency groups, `cancel = false`, and worker labels
-and resources for jobs.
+Not implemented yet: job caches, `muros exec`, concurrency groups,
+`cancel = false`, and worker labels and resources for jobs.
 
 Passing local tests does not establish a live deployment. Verify a real
 deployment with an actual build before relying on it.

@@ -25,10 +25,13 @@ pub enum Frame {
         artifacts: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lua: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        base: bool,
     },
     Secrets,
     Context,
     Source,
+    Base,
     Input,
     Cancel,
     Log,
@@ -149,6 +152,7 @@ mod tests {
             inputs: Vec::new(),
             artifacts: Vec::new(),
             lua: false,
+            base: false,
         };
         write(&mut client, &spec, b"").await?;
         write(&mut client, &Frame::Log, b"bytes").await?;

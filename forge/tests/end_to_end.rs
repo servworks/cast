@@ -46,6 +46,7 @@ struct Recorded {
     statuses: Arc<Mutex<Vec<(String, Value)>>>,
     releases: Arc<Mutex<Vec<Value>>>,
     assets: Arc<Mutex<Vec<(String, usize)>>>,
+    comments: Arc<Mutex<Vec<(String, Value)>>>,
     failures: Arc<AtomicUsize>,
     failure: Arc<AtomicU16>,
 }
@@ -85,6 +86,15 @@ async fn status(
         .unwrap()
         .push((format!("{owner}/{name}@{commit}"), body));
     StatusCode::CREATED.into_response()
+}
+
+async fn comment(
+    State(forge): State<Recorded>,
+    Path((_, _, id)): Path<(String, String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    forge.comments.lock().unwrap().push((id, body));
+    (StatusCode::CREATED, Json(json!({}))).into_response()
 }
 
 async fn release(State(forge): State<Recorded>, Json(body): Json<Value>) -> Response {
@@ -152,6 +162,8 @@ struct Fixture {
     config: Arc<Config>,
     murosd: Murosd,
     head: String,
+    feature: String,
+    fork: String,
     origin: String,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -249,6 +261,17 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
     git(&work, &["tag", "v1"]).await?;
     git(&work, &["update-server-info"]).await?;
     let head = git(&work, &["rev-parse", "HEAD"]).await?;
+    git(&work, &["checkout", "-q", "-b", "feature"]).await?;
+    git(&work, &["commit", "--allow-empty", "-m", "feature"]).await?;
+    let feature = git(&work, &["rev-parse", "HEAD"]).await?;
+    git(&work, &["checkout", "-q", "-b", "fork", "main"]).await?;
+    git(&work, &["commit", "--allow-empty", "-m", "fork"]).await?;
+    let fork = git(&work, &["rev-parse", "HEAD"]).await?;
+    git(&work, &["update-ref", "refs/pull/5/head", &fork]).await?;
+    git(&work, &["update-ref", "refs/pull/6/head", &feature]).await?;
+    git(&work, &["checkout", "-q", "main"]).await?;
+    git(&work, &["branch", "-q", "-D", "fork"]).await?;
+    git(&work, &["update-server-info"]).await?;
     let forge = Recorded {
         root: work.join(".git"),
         ..Default::default()
@@ -260,6 +283,10 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
             post(status),
         )
         .route("/api/v1/repos/{owner}/{name}/releases", post(release))
+        .route(
+            "/api/v1/repos/{owner}/{name}/issues/{id}/comments",
+            post(comment),
+        )
         .route(
             "/api/v1/repos/{owner}/{name}/releases/{id}/assets",
             post(asset),
@@ -345,6 +372,8 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
         forge,
         config,
         head,
+        feature,
+        fork,
         origin,
         tasks: vec![forge_task, murosd_task],
     })
@@ -605,9 +634,20 @@ async fn release_emits_create_releases_and_upload_job_artifacts() -> Result<()> 
         "data": {"tag": "v1", "body": "notes", "assets": true}}),
     )
     .await?;
-    emit(
-        json!({"job": "publish", "job_id": row.id, "event": "release", "trusted": false,
-        "data": {"tag": "v2"}}),
+    let fork = f.fork.clone();
+    let opened = pull_request(&f, "opened", 5, ("patch", &fork, "someone"));
+    let (_, body) = f.push(Kind::Gitea, "pr", "pull_request", &opened).await?;
+    let untrusted = run::Entity::find_by_id(body["run_id"].as_str().unwrap())
+        .one(&f.state.db)
+        .await?
+        .unwrap();
+    muros_server::feed::append(
+        &f.state,
+        &untrusted,
+        "emit",
+        data(
+            json!({"job": "publish", "job_id": row.id, "event": "release", "data": {"tag": "v2"}}),
+        ),
     )
     .await?;
     emit(json!({"job": "publish", "job_id": row.id, "event": "unknown", "data": {}})).await?;
@@ -622,5 +662,77 @@ async fn release_emits_create_releases_and_upload_job_artifacts() -> Result<()> 
     assert_eq!(assets.len(), 1);
     assert_eq!(assets[0].0, "7:true");
     assert!(assets[0].1 > 4096);
+    Ok(())
+}
+
+fn pull_request(f: &Fixture, action: &str, number: u64, head: (&str, &str, &str)) -> Value {
+    let (reference, sha, owner) = head;
+    json!({
+        "action": action,
+        "number": number,
+        "pull_request": {
+            "title": "A change\nwith a newline",
+            "html_url": format!("{}team/project/pulls/{number}", f.origin),
+            "head": {"ref": reference, "sha": sha, "repo": {"full_name": format!("{owner}/project")}},
+            "base": {"ref": "main", "sha": f.head},
+        },
+        "repository": {"full_name": "team/project", "html_url": format!("{}team/project", f.origin)},
+    })
+}
+
+#[tokio::test]
+async fn pull_requests_become_changes_whose_trust_murosd_decides() -> Result<()> {
+    for kind in [Kind::Gitea, Kind::Github] {
+        let f = fixture(kind).await?;
+        let fork = f.fork.clone();
+        let opened = pull_request(&f, "opened", 5, ("patch", &fork, "someone"));
+        let (status, body) = f.push(kind, "pr-one", "pull_request", &opened).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let untrusted = body["run_id"].as_str().unwrap().to_owned();
+        assert!(!muros_server::rules::trusted(&f.state, &untrusted).await?);
+        let event = muros_server::rules::event(&f.state, &untrusted)
+            .await?
+            .unwrap();
+        let change = event.change.unwrap();
+        assert_eq!(change.id, "5");
+        assert_eq!(change.meta["title"], "A changewith a newline");
+        assert_eq!(event.base_commit.as_deref(), Some(f.head.as_str()));
+        let feature = f.feature.clone();
+        let same = pull_request(&f, "synchronize", 6, ("feature", &feature, "team"));
+        let (_, body) = f.push(kind, "pr-two", "pull_request", &same).await?;
+        let trusted = body["run_id"].as_str().unwrap().to_owned();
+        assert!(muros_server::rules::trusted(&f.state, &trusted).await?);
+        let labelled = pull_request(&f, "labeled", 5, ("patch", &fork, "someone"));
+        assert_eq!(
+            f.push(kind, "pr-three", "pull_request", &labelled).await?.1["ignored"],
+            true
+        );
+        let closed = pull_request(&f, "closed", 5, ("patch", &fork, "someone"));
+        let (_, body) = f.push(kind, "pr-four", "pull_request", &closed).await?;
+        assert_eq!(body["cancelled"], 1);
+        let cancelled = run::Entity::find_by_id(&untrusted)
+            .one(&f.state.db)
+            .await?
+            .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        let parent = run::Entity::find_by_id(&trusted)
+            .one(&f.state.db)
+            .await?
+            .unwrap();
+        muros_server::feed::append(
+            &f.state,
+            &parent,
+            "emit",
+            data(json!({"job": "review", "event": "comment",
+            "data": {"body": "looks fine"}})),
+        )
+        .await?;
+        let mut follower = f.follower()?;
+        while follower.step(Duration::ZERO).await? > 0 {}
+        let comments = f.forge.comments.lock().unwrap().clone();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].0, "6");
+        assert_eq!(comments[0].1["body"], "looks fine");
+    }
     Ok(())
 }

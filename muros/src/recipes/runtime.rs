@@ -47,6 +47,7 @@ pub struct Job {
 }
 
 pub fn load(
+    config_root: &Path,
     worktree: &Path,
     source: &str,
     context: &RunContext,
@@ -55,6 +56,7 @@ pub fn load(
     name: &str,
 ) -> Result<Job> {
     let evaluated = super::evaluate_inner(
+        config_root,
         worktree,
         source,
         context,

@@ -19,6 +19,8 @@ struct Request {
     source: String,
     context: RunContext,
     limits: Limits,
+    #[serde(default)]
+    separate_config: bool,
 }
 
 pub fn worker_entry() -> Option<Result<()>> {
@@ -55,7 +57,13 @@ fn worker(path: &Path) -> Result<()> {
     ] {
         setrlimit(resource, limit, limit)?;
     }
-    let report = muros::recipes::evaluate(
+    let config = if request.separate_config {
+        "/config"
+    } else {
+        "/worktree"
+    };
+    let report = muros::recipes::evaluate_with(
+        Path::new(config),
         Path::new("/worktree"),
         &request.source,
         &request.context,
@@ -70,7 +78,12 @@ fn worker(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn command(worktree: &Path, executable: &Path, request: &Path) -> Result<Command> {
+pub fn command(
+    worktree: &Path,
+    config: Option<&Path>,
+    executable: &Path,
+    request: &Path,
+) -> Result<Command> {
     let worktree = worktree.canonicalize()?;
     let executable = executable.canonicalize()?;
     let request = request.canonicalize()?;
@@ -99,7 +112,14 @@ pub fn command(worktree: &Path, executable: &Path, request: &Path) -> Result<Com
         .arg("/muros-worker")
         .arg("--ro-bind")
         .arg(request)
-        .arg("/request.json")
+        .arg("/request.json");
+    if let Some(config) = config {
+        command
+            .arg("--ro-bind")
+            .arg(config.canonicalize()?)
+            .arg("/config");
+    }
+    command
         .args([
             "--chdir",
             "/worktree",
@@ -120,7 +140,17 @@ pub async fn load(
     limits: Limits,
     executable: &Path,
 ) -> Result<Report> {
-    let Some(source) = muros::recipes::source_name(worktree)? else {
+    load_with(None, worktree, context, limits, executable).await
+}
+
+pub async fn load_with(
+    config: Option<&Path>,
+    worktree: &Path,
+    context: RunContext,
+    limits: Limits,
+    executable: &Path,
+) -> Result<Report> {
+    let Some(source) = muros::recipes::source_name(config.unwrap_or(worktree))? else {
         return Ok(Report {
             plan: Some(muros::repo_config::RepoConfig::default().snapshot()?),
             diagnostics: Vec::new(),
@@ -132,6 +162,7 @@ pub async fn load(
         source: source.into(),
         context,
         limits,
+        separate_config: config.is_some(),
     };
     let bytes = serde_json::to_vec(&request)?;
     ensure!(
@@ -141,7 +172,7 @@ pub async fn load(
     let mut input = tempfile::NamedTempFile::new()?;
     input.write_all(&bytes)?;
     input.flush()?;
-    let mut command = command(worktree, executable, input.path())?;
+    let mut command = command(worktree, config, executable, input.path())?;
     let output = muros::process::output(
         &mut command,
         Duration::from_millis(request.limits.timeout_ms + 1000),

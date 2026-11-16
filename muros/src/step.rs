@@ -152,6 +152,7 @@ async fn run(
         inputs,
         artifacts,
         lua,
+        base,
     } = frame
     else {
         bail!("the first job frame must be a specification");
@@ -182,12 +183,20 @@ async fn run(
     }
     write_secrets(workspace, &secrets)?;
     let source = workspace.join("source");
-    receive(input, &environment, workspace, &source, true).await?;
+    receive(input, &environment, workspace, &source, Frame::Source).await?;
+    let config_root = if base {
+        let root = workspace.join("base");
+        tokio::fs::create_dir_all(&root).await?;
+        receive(input, &environment, workspace, &root, Frame::Base).await?;
+        root
+    } else {
+        source.clone()
+    };
     for name in &inputs {
         crate::repo_config::validate_recipe_name(name)?;
         let target = source.join(".muros/needs").join(name);
         tokio::fs::create_dir_all(&target).await?;
-        receive(input, &environment, workspace, &target, false).await?;
+        receive(input, &environment, workspace, &target, Frame::Input).await?;
     }
     job_protocol::write(
         output,
@@ -200,6 +209,7 @@ async fn run(
         Some(context) => {
             let session = Session {
                 job,
+                config_root,
                 environment: environment.clone(),
                 workspace: workspace.to_owned(),
                 secrets,
@@ -315,6 +325,7 @@ impl Stop {
 
 struct Session {
     job: String,
+    config_root: PathBuf,
     environment: PathBuf,
     workspace: PathBuf,
     secrets: BTreeMap<String, String>,
@@ -519,6 +530,7 @@ async fn lua_job(
     let mut task = tokio::task::spawn_blocking(move || -> Result<()> {
         let source = session.workspace.join("source");
         let loaded = runtime::load(
+            &session.config_root,
             &source,
             &context.source,
             &context.context,
@@ -614,7 +626,7 @@ async fn receive(
     environment: &Path,
     workspace: &Path,
     target: &Path,
-    source: bool,
+    kind: Frame,
 ) -> Result<()> {
     let mut unpack = command(environment, workspace, "exec tar -x -C \"$2\"", &[target]).spawn()?;
     let mut stdin = unpack.stdin.take().context("tar stdin")?;
@@ -623,13 +635,12 @@ async fn receive(
             .await?
             .context("the server closed the session during a transfer")?;
         match frame {
-            Frame::Source | Frame::Input if payload.is_empty() => break,
-            Frame::Source if source => stdin.write_all(&payload).await?,
-            Frame::Input if !source => stdin.write_all(&payload).await?,
             Frame::Cancel => {
                 kill(&unpack);
                 bail!("job cancelled");
             }
+            frame if frame == kind && payload.is_empty() => break,
+            frame if frame == kind => stdin.write_all(&payload).await?,
             other => bail!("unexpected frame during a transfer: {other:?}"),
         }
     }
@@ -757,6 +768,7 @@ mod tests {
             inputs: Vec::new(),
             artifacts: vec!["input.txt".into()],
             lua: lua.is_some(),
+            base: false,
         };
         job_protocol::write(&mut server, &spec, script.as_bytes()).await?;
         let secrets = BTreeMap::from([("TOKEN".to_owned(), "value-of-token".to_owned())]);

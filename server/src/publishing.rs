@@ -127,6 +127,9 @@ pub async fn enqueue(
     {
         return Ok(false);
     }
+    if !crate::rules::trusted(state, &parent.id).await? {
+        return Ok(false);
+    }
     let repo = repo::Entity::find_by_id(&parent.repo_id)
         .one(&state.db)
         .await?

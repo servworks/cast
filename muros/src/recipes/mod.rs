@@ -38,6 +38,18 @@ pub fn native_system() -> String {
     format!("{}-linux", std::env::consts::ARCH)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    pub id: String,
+    pub base_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_ref: Option<String>,
+    pub trusted: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub meta: std::collections::BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunContext {
@@ -52,6 +64,8 @@ pub struct RunContext {
     pub inputs: std::collections::BTreeMap<String, String>,
     pub tag: Option<String>,
     pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<Change>,
 }
 
 impl RunContext {
@@ -139,8 +153,19 @@ pub fn source_name(worktree: &Path) -> Result<Option<&'static str>> {
 }
 
 pub fn evaluate(worktree: &Path, source: &str, context: &RunContext, limits: &Limits) -> Report {
+    evaluate_with(worktree, worktree, source, context, limits)
+}
+
+pub fn evaluate_with(
+    config_root: &Path,
+    worktree: &Path,
+    source: &str,
+    context: &RunContext,
+    limits: &Limits,
+) -> Report {
     let diagnostics = Rc::new(RefCell::new(Vec::new()));
     let result = evaluate_inner(
+        config_root,
         worktree,
         source,
         context,
@@ -178,6 +203,7 @@ struct Evaluated {
 }
 
 fn evaluate_inner(
+    config_root: &Path,
     worktree: &Path,
     source: &str,
     context: &RunContext,
@@ -201,7 +227,8 @@ fn evaluate_inner(
         validate_path(path)?;
     }
     let files = Rc::new(files::Files::new(worktree)?);
-    let text = files.read(source)?;
+    let config_files = Rc::new(files::Files::new(config_root)?);
+    let text = config_files.read(source)?;
     validate_source(&text)?;
     let registered = Rc::new(RefCell::new(IndexMap::<String, Json>::new()));
     let jobs = Rc::new(RefCell::new(IndexMap::<String, Json>::new()));
@@ -426,7 +453,7 @@ fn evaluate_inner(
         module.set(ctx, "files", api)?;
         module.set(ctx, "context", context_table(ctx, context)?)?;
         ctx.set_global("muros", module);
-        let files = files.clone();
+        let files = config_files.clone();
         ctx.set_global(
             "__muros_module",
             native_callback(ctx, move |ctx, _, mut stack| {
@@ -660,7 +687,7 @@ fn context_table<'gc>(
             "is_default_branch":context.branch == context.default_branch,
             "changed_files":context.changed_files, "changed_complete": !context.changed_incomplete,
             "tag":context.tag, "event":context.event, "schedule":context.schedule,
-            "inputs":context.inputs}),
+            "inputs":context.inputs, "change":context.change}),
     );
     if let Value::Table(table) = value {
         table

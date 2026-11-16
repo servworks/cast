@@ -43,6 +43,7 @@ pub(super) async fn load(
     } else {
         crate::rules::settings(state, repository).await?.config
     };
+    let base = tempfile::tempdir_in(&state.config.state.path)?;
     let load = async {
         if parent.config.get("recipes").is_some() {
             capture
@@ -50,7 +51,32 @@ pub(super) async fn load(
                 .await?;
             return RepoConfig::from_snapshot(parent.config.clone());
         }
-        if !crate::rules::configuration_file(worktree)? {
+        let config_root = match &event {
+            Some(event) if !event.trusted() => {
+                let commit = event
+                    .base_commit
+                    .as_ref()
+                    .context("an untrusted change has no base commit")?;
+                let mirror = state.config.state.path.join("sources").join(&repository.id);
+                let local = url::Url::from_directory_path(&mirror)
+                    .map_err(|_| anyhow::anyhow!("invalid mirror path"))?;
+                let tree = base.path().join("base");
+                muros::git::Git::default()
+                    .checkout(local.as_str(), commit, &tree)
+                    .await
+                    .context("checking out the change's base branch")?;
+                capture
+                    .append(
+                        format!("[muros: untrusted change; .muros.lua comes from the base branch at {commit}]\n")
+                            .into_bytes(),
+                    )
+                    .await?;
+                Some(tree)
+            }
+            _ => None,
+        };
+        let config_tree = config_root.as_deref().unwrap_or(worktree);
+        if !crate::rules::configuration_file(config_tree)? {
             let config = RepoConfig::from_snapshot(fallback)?;
             if config.flake_dir == std::path::Path::new(".") {
                 muros::recipes::source_name(worktree)?;
@@ -66,7 +92,8 @@ pub(super) async fn load(
         }
         let context = context(parent, repository, event.as_ref(), worktree).await?;
         store_context(state, &parent.id, &context).await?;
-        let report = crate::recipes::load(
+        let report = crate::recipes::load_with(
+            config_root.as_deref(),
             worktree,
             context,
             state.config.lua.clone(),
@@ -134,6 +161,7 @@ async fn context(
         tag: event.and_then(|event| event.tag.clone()),
         schedule: event.and_then(|event| event.schedule.clone()),
         inputs: event.map(|event| event.inputs.clone()).unwrap_or_default(),
+        change: event.and_then(|event| event.change.clone()),
         event: event
             .map(|event| {
                 if event.manual {
@@ -299,6 +327,8 @@ mod tests {
             changed_incomplete: false,
             schedule: None,
             inputs: Default::default(),
+            change: None,
+            base_commit: None,
         };
         let context = context(&parent, &repository, Some(&manual), tree).await?;
         assert_eq!(context.changed_files, ["README"]);

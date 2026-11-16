@@ -4,7 +4,7 @@ Muros itself knows nothing about Gitea or GitHub. `muros-forge` is a separate
 program, shipped in the same package, that connects them through the generic
 [integration API](integrations.md):
 
-- it receives signed push webhooks and turns them into
+- it receives signed push and pull request webhooks and turns them into
   [triggers](integrations.md#triggers);
 - it follows the [event feed](reference.md#event-feed) and writes commit
   statuses: an aggregate `muros` status per run and `muros/JOB` per CI job;
@@ -88,6 +88,19 @@ of anything that isn't really there.
 Limits: 1 MiB per body read within three seconds, 64 bodies in flight and eight
 deliveries processed at a time; beyond that the answer is 429. Murosd's own
 trigger admission bounds still apply.
+
+## Pull requests
+
+Enable pull request events on the same webhook. `opened`, `reopened` and
+`synchronize` (Gitea: `synchronized`) become `change` triggers for
+`refs/pull/N/head`, with the title and URL as metadata; `closed` becomes
+`change.closed`. A pull request from the same repository names its head
+branch, but Muros still checks the branch itself and decides
+[trust](integrations.md#changes-and-trust). Other actions are ignored.
+
+A job in a pull request run can call
+`step.emit("comment", { body = "..." })`; muros-forge posts it as a comment on
+the pull request when the job succeeds.
 
 ## Commit statuses
 

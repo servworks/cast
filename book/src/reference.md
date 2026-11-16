@@ -154,7 +154,8 @@ hook capacity. Do not interpret HTTP health as a successful remote build.
 - Events are kept for `retention.feed-age` (default 14 days). A cursor older
   than that gets `410 Gone`; resynchronise from `/api/v1/runs` and continue
   from the newest cursor.
-- Every event carries `repo`, `run`, `ref` and `commit`. The kinds are:
+- Every event carries `repo`, `run`, `ref`, `commit` and `trusted`, plus `change`
+  for change runs. The kinds are:
 
   | Kind | When | Extra fields |
   |---|---|---|

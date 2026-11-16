@@ -412,6 +412,37 @@ async fn execute(
     result.map(|_| ())
 }
 
+async fn archive(
+    input: &mut tokio::process::ChildStdin,
+    mirror: &std::path::Path,
+    commit: &str,
+    kind: Frame,
+) -> Result<()> {
+    let mut archive = Command::new("git");
+    archive
+        .arg("-C")
+        .arg(mirror)
+        .args(["archive", "--format=tar", commit])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut archive = archive.spawn()?;
+    let mut stdout = archive.stdout.take().context("git archive stdout")?;
+    let mut chunk = vec![0; SOURCE_CHUNK];
+    loop {
+        let count = stdout.read(&mut chunk).await?;
+        if count == 0 {
+            break;
+        }
+        job_protocol::write(input, &kind, &chunk[..count]).await?;
+    }
+    ensure!(
+        archive.wait().await?.success(),
+        "git archive of {commit} failed"
+    );
+    job_protocol::write(input, &kind, b"").await
+}
+
 async fn session(
     state: &AppState,
     target: &job::Model,
@@ -433,21 +464,31 @@ async fn session(
         .with_context(|| format!("job {name} is absent from the run plan"))?;
     let environment = environment_path(environment)?;
     let step = step_path()?;
+    let event = crate::rules::event(state, &parent.id).await?;
+    let trusted_run = event.as_ref().is_none_or(|event| event.trusted());
+    ensure!(
+        trusted_run || spec.secrets.is_empty(),
+        "secrets are never granted to untrusted changes"
+    );
     let mut binding = None;
     for candidate in crate::workers::bindings(state).await? {
         if !candidate.machine.enabled || !candidate.machine.systems.contains(&spec.system) {
             continue;
         }
-        if !spec.secrets.is_empty()
-            && !crate::secrets::trusted(state, &candidate.machine.name).await?
-        {
+        let trusted_worker = crate::secrets::trusted(state, &candidate.machine.name).await?;
+        if (!spec.secrets.is_empty() && !trusted_worker) || (!trusted_run && trusted_worker) {
             continue;
         }
         binding = Some(candidate);
         break;
     }
     let binding = binding.with_context(|| {
-        if spec.secrets.is_empty() {
+        if !trusted_run {
+            format!(
+                "job {} belongs to an untrusted change, and no untrusted worker for {} is available",
+                spec.name, spec.system
+            )
+        } else if spec.secrets.is_empty() {
             format!("no enabled, execution-verified worker for {}", spec.system)
         } else {
             format!(
@@ -456,6 +497,16 @@ async fn session(
             )
         }
     })?;
+    let base = if trusted_run || !spec.function {
+        None
+    } else {
+        Some(
+            event
+                .as_ref()
+                .and_then(|event| event.base_commit.clone())
+                .context("an untrusted change has no base commit")?,
+        )
+    };
     let secrets = crate::secrets::grant(state, &parent, &spec.secrets, true).await?;
     let mut masker = crate::secrets::Masker::new(&secrets);
     let key = crate::builders::prepare_key(state)
@@ -546,6 +597,7 @@ async fn session(
         inputs: inputs.iter().map(|(name, _)| name.clone()).collect(),
         artifacts: spec.artifacts.clone(),
         lua: spec.function,
+        base: base.is_some(),
     };
     let granted = job_protocol::json_payload(&secrets, "the granted secrets")?;
     let lua = if spec.function {
@@ -565,30 +617,11 @@ async fn session(
         if let Some(lua) = &lua {
             job_protocol::write(&mut input, &Frame::Context, lua).await?;
         }
-        let mut archive = Command::new("git");
-        archive
-            .arg("-C")
-            .arg(&mirror)
-            .args(["archive", "--format=tar", &parent.commit])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut archive = archive.spawn()?;
-        let mut stdout = archive.stdout.take().context("git archive stdout")?;
-        let mut chunk = vec![0; SOURCE_CHUNK];
-        loop {
-            let count = stdout.read(&mut chunk).await?;
-            if count == 0 {
-                break;
-            }
-            job_protocol::write(&mut input, &Frame::Source, &chunk[..count]).await?;
+        archive(&mut input, &mirror, &parent.commit, Frame::Source).await?;
+        if let Some(base) = &base {
+            archive(&mut input, &mirror, base, Frame::Base).await?;
         }
-        ensure!(
-            archive.wait().await?.success(),
-            "git archive of {} failed",
-            parent.commit
-        );
-        job_protocol::write(&mut input, &Frame::Source, b"").await?;
+        let mut chunk = vec![0; SOURCE_CHUNK];
         for (_, path) in &inputs {
             let mut file = tokio::fs::File::open(path).await?;
             loop {

@@ -135,6 +135,44 @@ impl Git {
         parse_heads(&output)
     }
 
+    pub async fn fetch_reference(
+        &self,
+        url: &str,
+        name: &str,
+        directory: &Path,
+        local: &str,
+    ) -> Result<()> {
+        validate_reference(name)?;
+        validate_reference(local)?;
+        self.run(self.command().arg("-C").arg(directory).args([
+            "fetch",
+            "--quiet",
+            "--force",
+            "--no-tags",
+            "--",
+            url,
+            &format!("+{name}:{local}"),
+        ]))
+        .await?;
+        Ok(())
+    }
+
+    pub async fn reference(&self, url: &str, name: &str) -> Result<Option<String>> {
+        validate_reference(name)?;
+        let output = self
+            .run(self.command().args(["ls-remote", "--", url, name]))
+            .await?;
+        for line in output.lines() {
+            if let Some((object, reference)) = line.split_once('\t')
+                && reference == name
+            {
+                validate_object_id(object)?;
+                return Ok(Some(object.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn references(&self, url: &str) -> Result<References> {
         let output = self
             .run(
@@ -338,6 +376,23 @@ pub fn validate_object_id(value: &str) -> Result<()> {
     ensure!(
         matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid git object ID"
+    );
+    Ok(())
+}
+
+pub fn validate_reference(name: &str) -> Result<()> {
+    ensure!(
+        name.starts_with("refs/")
+            && name.len() <= 512
+            && !name
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+            && !name.contains("@{")
+            && !name.ends_with(".lock")
+            && !name
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c)),
+        "invalid git reference {name:?}"
     );
     Ok(())
 }
