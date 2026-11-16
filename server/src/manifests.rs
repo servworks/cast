@@ -30,13 +30,16 @@ pub(crate) fn flake_directory(worktree: &Path, flake_dir: &Path) -> Result<std::
 }
 
 pub fn input_locks(worktree: &Path, config: &RepoConfig) -> Result<Value> {
-    let plans = match &config.recipes {
+    let mut plans: Vec<(Option<String>, RepoConfig)> = match &config.recipes {
         Some(recipes) => recipes
             .iter()
             .map(|r| (Some(r.name.clone()), r.config()))
             .collect(),
         None => vec![(None, config.clone())],
     };
+    if config.recipes.is_some() && config.jobs.as_ref().is_some_and(|jobs| !jobs.is_empty()) {
+        plans.push((None, crate::pipeline::jobs::root(config)));
+    }
     let root = worktree.canonicalize()?;
     let mut locks = Vec::new();
     for (recipe, plan) in plans {
