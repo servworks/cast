@@ -1,4 +1,5 @@
 pub mod entities;
+mod frozen;
 pub mod migrations;
 
 use anyhow::Result;
@@ -102,6 +103,38 @@ mod tests {
         migrations::Migrator::down(&db, None).await?;
         migrations::Migrator::up(&db, None).await?;
         assert!(find_repo(&db, "team", "project").await?.is_none());
+        Ok(())
+    }
+
+    async fn schema(db: &DatabaseConnection) -> Result<Vec<(String, String, Option<String>)>> {
+        let rows = db
+            .query_all(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT type, name, sql FROM sqlite_schema \
+                 WHERE name NOT LIKE 'sqlite_%' AND name != 'seaql_migrations' ORDER BY type, name",
+            ))
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get("", "type")?,
+                    row.try_get("", "name")?,
+                    row.try_get("", "sql")?,
+                ))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_migration_rolls_back_and_reapplies_to_the_same_schema() -> Result<()> {
+        use sea_orm_migration::MigratorTrait;
+        let fresh = schema(&connect("sqlite::memory:").await?).await?;
+        for migration in migrations::Migrator::migrations() {
+            let db = connect("sqlite::memory:").await?;
+            migrations::rollback_before(&db, migration.name()).await?;
+            migrations::Migrator::up(&db, None).await?;
+            assert_eq!(schema(&db).await?, fresh, "{}", migration.name());
+        }
         Ok(())
     }
 

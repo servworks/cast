@@ -1,0 +1,153 @@
+-- index attempt_job_lookup
+CREATE INDEX "attempt_job_lookup" ON "build_attempt" ("job_id");
+
+-- index builder_name_unique
+CREATE UNIQUE INDEX "builder_name_unique" ON "builder" ("name");
+
+-- index capability_builder_system_unique
+CREATE UNIQUE INDEX "capability_builder_system_unique" ON "worker_capability" ("builder_id", "system");
+
+-- index forge_status_due
+CREATE INDEX "forge_status_due" ON "forge_status" ("status", "next_attempt_at");
+
+-- index forge_status_run_lookup
+CREATE INDEX "forge_status_run_lookup" ON "forge_status" ("run_id");
+
+-- index hook_delivery_due
+CREATE INDEX "hook_delivery_due" ON "hook_delivery" ("status", "next_attempt_at");
+
+-- index hook_delivery_received
+CREATE INDEX "hook_delivery_received" ON "hook_delivery" ("received_at");
+
+-- index job_attr_unique
+CREATE UNIQUE INDEX "job_attr_unique" ON "job" ("run_id", "attr");
+
+-- index job_status_lookup
+CREATE INDEX "job_status_lookup" ON "job" ("status");
+
+-- index manifest_run_lookup
+CREATE INDEX "manifest_run_lookup" ON "run_manifest" ("run_id");
+
+-- index observation_attempt_sequence
+CREATE UNIQUE INDEX "observation_attempt_sequence" ON "build_observation" ("attempt_id", "sequence");
+
+-- index oidc_login_browser
+CREATE INDEX "oidc_login_browser" ON "oidc_login" ("browser_hash");
+
+-- index oidc_login_expiry
+CREATE INDEX "oidc_login_expiry" ON "oidc_login" ("expires_at");
+
+-- index publish_due_lookup
+CREATE INDEX "publish_due_lookup" ON "publish_queue" ("status", "next_attempt_at");
+
+-- index publish_job_lookup
+CREATE INDEX "publish_job_lookup" ON "publish_queue" ("job_id");
+
+-- index repo_name_unique
+CREATE UNIQUE INDEX "repo_name_unique" ON "repo" ("owner", "name");
+
+-- index run_commit_lookup
+CREATE INDEX "run_commit_lookup" ON "run" ("repo_id", "branch", "commit");
+
+-- index run_event_unique
+CREATE UNIQUE INDEX "run_event_unique" ON "run_event" ("key");
+
+-- index run_status_lookup
+CREATE INDEX "run_status_lookup" ON "run" ("status");
+
+-- index run_tree_lookup
+CREATE INDEX "run_tree_lookup" ON "run" ("repo_id", "tree_hash");
+
+-- index system_unique
+CREATE UNIQUE INDEX "system_unique" ON "system_map" ("system");
+
+-- index web_session_expiry
+CREATE INDEX "web_session_expiry" ON "web_session" ("expires_at");
+
+-- table build_attempt
+CREATE TABLE "build_attempt" ( "id" varchar NOT NULL PRIMARY KEY, "job_id" varchar NOT NULL, "log_id" varchar NOT NULL, "ordinal" integer NOT NULL, "mode" varchar NOT NULL, "status" varchar NOT NULL, "started_at" bigint NOT NULL, "finished_at" bigint, "dispatch" json_text NOT NULL, "observations_complete" boolean NOT NULL, "error" varchar, FOREIGN KEY ("job_id") REFERENCES "job" ("id") ON DELETE CASCADE );
+
+-- table build_observation
+CREATE TABLE "build_observation" ( "id" varchar NOT NULL PRIMARY KEY, "attempt_id" varchar NOT NULL, "sequence" bigint NOT NULL, "observed_at" bigint NOT NULL, "kind" varchar NOT NULL, "derivation" varchar NOT NULL, "endpoint" varchar, "authorized" boolean NOT NULL, "evidence" json_text NOT NULL, FOREIGN KEY ("attempt_id") REFERENCES "build_attempt" ("id") ON DELETE CASCADE );
+
+-- table builder
+CREATE TABLE "builder" ( "id" varchar NOT NULL PRIMARY KEY, "name" varchar NOT NULL, "address" varchar NOT NULL, "user" varchar NOT NULL, "jobs" integer NOT NULL, "speed" integer NOT NULL, "features" json_text NOT NULL, "host_key" varchar NOT NULL, "enabled" boolean NOT NULL, "last_check" bigint, "last_error" varchar );
+
+-- table forge_cooldown
+CREATE TABLE "forge_cooldown" ( "id" varchar NOT NULL PRIMARY KEY, "until" bigint NOT NULL );
+
+-- table forge_status
+CREATE TABLE "forge_status" ( "id" varchar NOT NULL PRIMARY KEY, "provider" varchar NOT NULL, "binding" varchar NOT NULL, "throttle_key" varchar NOT NULL, "repo_id" varchar NOT NULL, "repo_url" varchar NOT NULL, "run_id" varchar NOT NULL, "owner" varchar NOT NULL, "name" varchar NOT NULL, "commit" varchar NOT NULL, "payload" json_text NOT NULL, "generation" bigint NOT NULL, "acknowledged" bigint NOT NULL, "status" varchar NOT NULL, "attempts" integer NOT NULL, "next_attempt_at" bigint NOT NULL, "updated_at" bigint NOT NULL, "last_error" varchar, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE, FOREIGN KEY ("run_id") REFERENCES "run" ("id") ON DELETE CASCADE );
+
+-- table hook_delivery
+CREATE TABLE "hook_delivery" ( "id" varchar NOT NULL PRIMARY KEY, "provider" varchar NOT NULL, "body_hash" varchar NOT NULL, "repo_id" varchar NOT NULL, "repo_url" varchar NOT NULL, "branch" varchar NOT NULL, "commit" varchar NOT NULL, "status" varchar NOT NULL, "attempts" integer NOT NULL, "next_attempt_at" bigint NOT NULL, "received_at" bigint NOT NULL, "last_error" varchar );
+
+-- table job
+CREATE TABLE "job" ( "id" varchar NOT NULL PRIMARY KEY, "run_id" varchar NOT NULL, "attr" varchar NOT NULL, "system" varchar NOT NULL, "drv_path" varchar NOT NULL, "outputs" json_text NOT NULL, "cache_status" varchar NOT NULL, "status" varchar NOT NULL, "builder" varchar, "started_at" bigint, "finished_at" bigint, "log_id" varchar, "error" varchar, "attempts" integer NOT NULL, FOREIGN KEY ("run_id") REFERENCES "run" ("id") ON DELETE CASCADE, FOREIGN KEY ("log_id") REFERENCES "log" ("id") ON DELETE SET NULL );
+
+-- table job_eval
+CREATE TABLE "job_eval" ( "id" varchar NOT NULL PRIMARY KEY, "warnings" json_text NOT NULL, "raw" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "job" ("id") ON DELETE CASCADE );
+
+-- table job_restart
+CREATE TABLE "job_restart" ( "id" varchar NOT NULL PRIMARY KEY, FOREIGN KEY ("id") REFERENCES "job" ("id") ON DELETE CASCADE );
+
+-- table job_reuse
+CREATE TABLE "job_reuse" ( "id" varchar NOT NULL PRIMARY KEY, "source_run_id" varchar NOT NULL, "source_job_id" varchar NOT NULL, "source_log_id" varchar, "source_finished_at" bigint NOT NULL, "source_error" varchar, FOREIGN KEY ("id") REFERENCES "job" ("id") ON DELETE CASCADE );
+
+-- table job_runtime
+CREATE TABLE "job_runtime" ( "id" varchar NOT NULL PRIMARY KEY, "ordinal" bigint NOT NULL, "cancel_requested" boolean NOT NULL, FOREIGN KEY ("id") REFERENCES "job" ("id") ON DELETE CASCADE );
+
+-- table log
+CREATE TABLE "log" ( "id" varchar NOT NULL PRIMARY KEY, "path" varchar NOT NULL, "size" bigint NOT NULL, "truncated" boolean NOT NULL );
+
+-- table oidc_login
+CREATE TABLE "oidc_login" ( "id" varchar NOT NULL PRIMARY KEY, "browser_hash" varchar NOT NULL, "nonce" varchar NOT NULL, "verifier" varchar NOT NULL, "provider" varchar NOT NULL, "expires_at" bigint NOT NULL, "previous_session_id" varchar );
+
+-- table pin_generation
+CREATE TABLE "pin_generation" ( "id" varchar NOT NULL PRIMARY KEY, "run_created_at" bigint NOT NULL, "queued_at" bigint NOT NULL, "publication_id" varchar NOT NULL );
+
+-- table publish_payload
+CREATE TABLE "publish_payload" ( "id" varchar NOT NULL PRIMARY KEY, "snapshot" json_text NOT NULL, "created_at" bigint NOT NULL, "post_index" integer NOT NULL, FOREIGN KEY ("id") REFERENCES "publish_queue" ("id") ON DELETE CASCADE );
+
+-- table publish_queue
+CREATE TABLE "publish_queue" ( "id" varchar NOT NULL PRIMARY KEY, "job_id" varchar NOT NULL, "target_cache" varchar NOT NULL, "pin_name" varchar, "attempts" integer NOT NULL, "last_error" varchar, "next_attempt_at" bigint NOT NULL, "status" varchar NOT NULL );
+
+-- table repo
+CREATE TABLE "repo" ( "id" varchar NOT NULL PRIMARY KEY, "forge" varchar NOT NULL, "url" varchar NOT NULL, "owner" varchar NOT NULL, "name" varchar NOT NULL, "default_branch" varchar NOT NULL, "enabled" boolean NOT NULL, "poll_interval" bigint NOT NULL, "credentials_ref" varchar, "added_by" varchar NOT NULL, "created_at" bigint NOT NULL );
+
+-- table repo_settings
+CREATE TABLE "repo_settings" ( "id" varchar NOT NULL PRIMARY KEY, "config" json_text NOT NULL, "resolved" json_text, "source" varchar NOT NULL, "source_head" varchar, "source_url" varchar NOT NULL, "refs" json_text NOT NULL, "observed" json_text NOT NULL, "error" varchar, "decision" varchar NOT NULL, FOREIGN KEY ("id") REFERENCES "repo" ("id") ON DELETE CASCADE );
+
+-- table root_record
+CREATE TABLE "root_record" ( "id" varchar NOT NULL PRIMARY KEY, "run_created_at" bigint NOT NULL, "job_id" varchar NOT NULL );
+
+-- table root_snapshot
+CREATE TABLE "root_snapshot" ( "id" varchar NOT NULL PRIMARY KEY, "generation" varchar NOT NULL, "outputs" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "root_record" ("id") ON DELETE CASCADE );
+
+-- table run
+CREATE TABLE "run" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar NOT NULL, "branch" varchar NOT NULL, "commit" varchar NOT NULL, "tree_hash" varchar, "status" varchar NOT NULL, "created_at" bigint NOT NULL, "started_at" bigint, "finished_at" bigint, "eval_log_id" varchar, "config" json_text NOT NULL, "error" varchar, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE, FOREIGN KEY ("eval_log_id") REFERENCES "log" ("id") ON DELETE SET NULL );
+
+-- table run_event
+CREATE TABLE "run_event" ( "id" varchar NOT NULL PRIMARY KEY, "key" varchar NOT NULL, "context" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "run" ("id") ON DELETE CASCADE );
+
+-- table run_manifest
+CREATE TABLE "run_manifest" ( "id" varchar NOT NULL PRIMARY KEY, "run_id" varchar NOT NULL, "created_at" bigint NOT NULL, "content" json_text NOT NULL, FOREIGN KEY ("run_id") REFERENCES "run" ("id") ON DELETE CASCADE );
+
+-- table run_policy
+CREATE TABLE "run_policy" ( "id" varchar NOT NULL PRIMARY KEY, "reuse_failures" boolean NOT NULL, FOREIGN KEY ("id") REFERENCES "run" ("id") ON DELETE CASCADE );
+
+-- table setting
+CREATE TABLE "setting" ( "id" varchar NOT NULL PRIMARY KEY, "value" varchar NOT NULL );
+
+-- table system_map
+CREATE TABLE "system_map" ( "id" varchar NOT NULL PRIMARY KEY, "system" varchar NOT NULL, "builder_name" varchar NOT NULL, FOREIGN KEY ("builder_name") REFERENCES "builder" ("name") ON DELETE CASCADE ON UPDATE CASCADE );
+
+-- table token
+CREATE TABLE "token" ( "id" varchar NOT NULL PRIMARY KEY, "name" varchar NOT NULL, "subject" varchar NOT NULL, "scopes" json_text NOT NULL, "expiry" bigint NOT NULL, "issued_by" varchar NOT NULL, "revoked" boolean NOT NULL );
+
+-- table web_session
+CREATE TABLE "web_session" ( "id" varchar NOT NULL PRIMARY KEY, "subject" varchar NOT NULL, "name" varchar NOT NULL, "admin" boolean NOT NULL, "csrf" varchar NOT NULL, "provider" varchar NOT NULL, "expires_at" bigint NOT NULL );
+
+-- table worker_capability
+CREATE TABLE "worker_capability" ( "id" varchar NOT NULL PRIMARY KEY, "builder_id" varchar NOT NULL, "system" varchar NOT NULL, "generation" varchar NOT NULL, "fingerprint" varchar NOT NULL, "request" json_text NOT NULL, "status" varchar NOT NULL, "requested_at" bigint NOT NULL, "verified_at" bigint, "proof" json_text NOT NULL, "error" varchar, FOREIGN KEY ("builder_id") REFERENCES "builder" ("id") ON DELETE CASCADE );
+

@@ -1,13 +1,7 @@
-use sea_orm::{ConnectionTrait, EntityTrait, Schema, TransactionTrait};
+use sea_orm::{ConnectionTrait, TransactionTrait};
 use sea_orm_migration::prelude::*;
 
-use super::entities::{
-    build_attempt, build_observation, builder, forge_cooldown, forge_status, hook_delivery, job,
-    job_eval, job_restart, job_reuse, job_runtime, log, oidc_login, pin_generation,
-    publish_payload, publish_queue, repo, repo_settings, root_record, root_snapshot, run,
-    run_event, run_manifest, run_policy, setting, system_map, token, web_session,
-    worker_capability,
-};
+use super::frozen;
 
 pub struct Migrator;
 
@@ -58,23 +52,19 @@ impl MigrationName for BuildAttempts {
 #[async_trait::async_trait]
 impl MigrationTrait for BuildAttempts {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        let mut attempts = schema.create_table_from_entity(build_attempt::Entity);
+        let mut attempts = frozen::build_attempt();
         attempts.foreign_key(
             ForeignKey::create()
-                .from(build_attempt::Entity, build_attempt::Column::JobId)
-                .to(job::Entity, job::Column::Id)
+                .from(Alias::new("build_attempt"), Alias::new("job_id"))
+                .to(Alias::new("job"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(attempts).await?;
-        let mut observations = schema.create_table_from_entity(build_observation::Entity);
+        let mut observations = frozen::build_observation();
         observations.foreign_key(
             ForeignKey::create()
-                .from(
-                    build_observation::Entity,
-                    build_observation::Column::AttemptId,
-                )
-                .to(build_attempt::Entity, build_attempt::Column::Id)
+                .from(Alias::new("build_observation"), Alias::new("attempt_id"))
+                .to(Alias::new("build_attempt"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(observations).await?;
@@ -82,8 +72,8 @@ impl MigrationTrait for BuildAttempts {
             .create_index(
                 Index::create()
                     .name("attempt_job_lookup")
-                    .table(build_attempt::Entity)
-                    .col(build_attempt::Column::JobId)
+                    .table(Alias::new("build_attempt"))
+                    .col(Alias::new("job_id"))
                     .to_owned(),
             )
             .await?;
@@ -91,9 +81,9 @@ impl MigrationTrait for BuildAttempts {
             .create_index(
                 Index::create()
                     .name("observation_attempt_sequence")
-                    .table(build_observation::Entity)
-                    .col(build_observation::Column::AttemptId)
-                    .col(build_observation::Column::Sequence)
+                    .table(Alias::new("build_observation"))
+                    .col(Alias::new("attempt_id"))
+                    .col(Alias::new("sequence"))
                     .unique()
                     .to_owned(),
             )
@@ -101,10 +91,14 @@ impl MigrationTrait for BuildAttempts {
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(build_observation::Entity).to_owned())
+            .drop_table(
+                Table::drop()
+                    .table(Alias::new("build_observation"))
+                    .to_owned(),
+            )
             .await?;
         manager
-            .drop_table(Table::drop().table(build_attempt::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("build_attempt")).to_owned())
             .await
     }
 }
@@ -118,15 +112,11 @@ impl MigrationName for WorkerCapabilities {
 #[async_trait::async_trait]
 impl MigrationTrait for WorkerCapabilities {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        let mut table = schema.create_table_from_entity(worker_capability::Entity);
+        let mut table = frozen::worker_capability();
         table.foreign_key(
             ForeignKey::create()
-                .from(
-                    worker_capability::Entity,
-                    worker_capability::Column::BuilderId,
-                )
-                .to(builder::Entity, builder::Column::Id)
+                .from(Alias::new("worker_capability"), Alias::new("builder_id"))
+                .to(Alias::new("builder"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(table).await?;
@@ -134,9 +124,9 @@ impl MigrationTrait for WorkerCapabilities {
             .create_index(
                 Index::create()
                     .name("capability_builder_system_unique")
-                    .table(worker_capability::Entity)
-                    .col(worker_capability::Column::BuilderId)
-                    .col(worker_capability::Column::System)
+                    .table(Alias::new("worker_capability"))
+                    .col(Alias::new("builder_id"))
+                    .col(Alias::new("system"))
                     .unique()
                     .to_owned(),
             )
@@ -144,7 +134,11 @@ impl MigrationTrait for WorkerCapabilities {
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(worker_capability::Entity).to_owned())
+            .drop_table(
+                Table::drop()
+                    .table(Alias::new("worker_capability"))
+                    .to_owned(),
+            )
             .await
     }
 }
@@ -158,12 +152,11 @@ impl MigrationName for BuildManifests {
 #[async_trait::async_trait]
 impl MigrationTrait for BuildManifests {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        let mut table = schema.create_table_from_entity(run_manifest::Entity);
+        let mut table = frozen::run_manifest();
         table.foreign_key(
             ForeignKey::create()
-                .from(run_manifest::Entity, run_manifest::Column::RunId)
-                .to(run::Entity, run::Column::Id)
+                .from(Alias::new("run_manifest"), Alias::new("run_id"))
+                .to(Alias::new("run"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(table).await?;
@@ -171,15 +164,15 @@ impl MigrationTrait for BuildManifests {
             .create_index(
                 Index::create()
                     .name("manifest_run_lookup")
-                    .table(run_manifest::Entity)
-                    .col(run_manifest::Column::RunId)
+                    .table(Alias::new("run_manifest"))
+                    .col(Alias::new("run_id"))
                     .to_owned(),
             )
             .await
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(run_manifest::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("run_manifest")).to_owned())
             .await
     }
 }
@@ -193,18 +186,9 @@ impl MigrationName for RepositoryRules {
 #[async_trait::async_trait]
 impl MigrationTrait for RepositoryRules {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
         for (mut table, name, parent) in [
-            (
-                schema.create_table_from_entity(repo_settings::Entity),
-                "repo_settings",
-                "repo",
-            ),
-            (
-                schema.create_table_from_entity(run_event::Entity),
-                "run_event",
-                "run",
-            ),
+            (frozen::repo_settings(), "repo_settings", "repo"),
+            (frozen::run_event(), "run_event", "run"),
         ] {
             table.foreign_key(
                 ForeignKey::create()
@@ -218,8 +202,8 @@ impl MigrationTrait for RepositoryRules {
             .create_index(
                 Index::create()
                     .name("run_event_unique")
-                    .table(run_event::Entity)
-                    .col(run_event::Column::Key)
+                    .table(Alias::new("run_event"))
+                    .col(Alias::new("key"))
                     .unique()
                     .to_owned(),
             )
@@ -228,7 +212,7 @@ impl MigrationTrait for RepositoryRules {
             .drop_index(
                 Index::drop()
                     .name("run_commit_unique")
-                    .table(run::Entity)
+                    .table(Alias::new("run"))
                     .to_owned(),
             )
             .await?;
@@ -236,10 +220,10 @@ impl MigrationTrait for RepositoryRules {
             .create_index(
                 Index::create()
                     .name("run_commit_lookup")
-                    .table(run::Entity)
-                    .col(run::Column::RepoId)
-                    .col(run::Column::Branch)
-                    .col(run::Column::Commit)
+                    .table(Alias::new("run"))
+                    .col(Alias::new("repo_id"))
+                    .col(Alias::new("branch"))
+                    .col(Alias::new("commit"))
                     .to_owned(),
             )
             .await?;
@@ -247,16 +231,16 @@ impl MigrationTrait for RepositoryRules {
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(run_event::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("run_event")).to_owned())
             .await?;
         manager
-            .drop_table(Table::drop().table(repo_settings::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("repo_settings")).to_owned())
             .await?;
         manager
             .drop_index(
                 Index::drop()
                     .name("run_commit_lookup")
-                    .table(run::Entity)
+                    .table(Alias::new("run"))
                     .to_owned(),
             )
             .await?;
@@ -264,10 +248,10 @@ impl MigrationTrait for RepositoryRules {
             .create_index(
                 Index::create()
                     .name("run_commit_unique")
-                    .table(run::Entity)
-                    .col(run::Column::RepoId)
-                    .col(run::Column::Branch)
-                    .col(run::Column::Commit)
+                    .table(Alias::new("run"))
+                    .col(Alias::new("repo_id"))
+                    .col(Alias::new("branch"))
+                    .col(Alias::new("commit"))
                     .unique()
                     .to_owned(),
             )
@@ -285,31 +269,28 @@ impl MigrationName for ForgeStatuses {
 #[async_trait::async_trait]
 impl MigrationTrait for ForgeStatuses {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        let mut statuses = schema.create_table_from_entity(forge_status::Entity);
+        let mut statuses = frozen::forge_status();
         for (name, column, table) in [
-            ("forge_status_repo", forge_status::Column::RepoId, "repo"),
-            ("forge_status_run", forge_status::Column::RunId, "run"),
+            ("forge_status_repo", Alias::new("repo_id"), "repo"),
+            ("forge_status_run", Alias::new("run_id"), "run"),
         ] {
             statuses.foreign_key(
                 ForeignKey::create()
                     .name(name)
-                    .from(forge_status::Entity, column)
+                    .from(Alias::new("forge_status"), column)
                     .to(Alias::new(table), Alias::new("id"))
                     .on_delete(ForeignKeyAction::Cascade),
             );
         }
         manager.create_table(statuses).await?;
-        manager
-            .create_table(schema.create_table_from_entity(forge_cooldown::Entity))
-            .await?;
+        manager.create_table(frozen::forge_cooldown()).await?;
         manager
             .create_index(
                 Index::create()
                     .name("forge_status_due")
-                    .table(forge_status::Entity)
-                    .col(forge_status::Column::Status)
-                    .col(forge_status::Column::NextAttemptAt)
+                    .table(Alias::new("forge_status"))
+                    .col(Alias::new("status"))
+                    .col(Alias::new("next_attempt_at"))
                     .to_owned(),
             )
             .await?;
@@ -317,8 +298,8 @@ impl MigrationTrait for ForgeStatuses {
             .create_index(
                 Index::create()
                     .name("forge_status_run_lookup")
-                    .table(forge_status::Entity)
-                    .col(forge_status::Column::RunId)
+                    .table(Alias::new("forge_status"))
+                    .col(Alias::new("run_id"))
                     .to_owned(),
             )
             .await?;
@@ -326,10 +307,10 @@ impl MigrationTrait for ForgeStatuses {
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(forge_status::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("forge_status")).to_owned())
             .await?;
         manager
-            .drop_table(Table::drop().table(forge_cooldown::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("forge_cooldown")).to_owned())
             .await
     }
 }
@@ -343,17 +324,14 @@ impl MigrationName for ForgeDeliveries {
 #[async_trait::async_trait]
 impl MigrationTrait for ForgeDeliveries {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        manager
-            .create_table(schema.create_table_from_entity(hook_delivery::Entity))
-            .await?;
+        manager.create_table(frozen::hook_delivery()).await?;
         manager
             .create_index(
                 Index::create()
                     .name("hook_delivery_due")
-                    .table(hook_delivery::Entity)
-                    .col(hook_delivery::Column::Status)
-                    .col(hook_delivery::Column::NextAttemptAt)
+                    .table(Alias::new("hook_delivery"))
+                    .col(Alias::new("status"))
+                    .col(Alias::new("next_attempt_at"))
                     .to_owned(),
             )
             .await?;
@@ -361,8 +339,8 @@ impl MigrationTrait for ForgeDeliveries {
             .create_index(
                 Index::create()
                     .name("hook_delivery_received")
-                    .table(hook_delivery::Entity)
-                    .col(hook_delivery::Column::ReceivedAt)
+                    .table(Alias::new("hook_delivery"))
+                    .col(Alias::new("received_at"))
                     .to_owned(),
             )
             .await?;
@@ -370,7 +348,7 @@ impl MigrationTrait for ForgeDeliveries {
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(hook_delivery::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("hook_delivery")).to_owned())
             .await
     }
 }
@@ -384,19 +362,16 @@ impl MigrationName for OidcLogins {
 #[async_trait::async_trait]
 impl MigrationTrait for OidcLogins {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        manager
-            .create_table(schema.create_table_from_entity(oidc_login::Entity))
-            .await?;
+        manager.create_table(frozen::oidc_login()).await?;
         for (name, column) in [
-            ("oidc_login_expiry", oidc_login::Column::ExpiresAt),
-            ("oidc_login_browser", oidc_login::Column::BrowserHash),
+            ("oidc_login_expiry", Alias::new("expires_at")),
+            ("oidc_login_browser", Alias::new("browser_hash")),
         ] {
             manager
                 .create_index(
                     Index::create()
                         .name(name)
-                        .table(oidc_login::Entity)
+                        .table(Alias::new("oidc_login"))
                         .col(column)
                         .to_owned(),
                 )
@@ -406,7 +381,7 @@ impl MigrationTrait for OidcLogins {
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(oidc_login::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("oidc_login")).to_owned())
             .await
     }
 }
@@ -420,23 +395,20 @@ impl MigrationName for WebSessions {
 #[async_trait::async_trait]
 impl MigrationTrait for WebSessions {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        manager
-            .create_table(schema.create_table_from_entity(web_session::Entity))
-            .await?;
+        manager.create_table(frozen::web_session()).await?;
         manager
             .create_index(
                 Index::create()
                     .name("web_session_expiry")
-                    .table(web_session::Entity)
-                    .col(web_session::Column::ExpiresAt)
+                    .table(Alias::new("web_session"))
+                    .col(Alias::new("expires_at"))
                     .to_owned(),
             )
             .await
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(web_session::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("web_session")).to_owned())
             .await
     }
 }
@@ -450,32 +422,31 @@ impl MigrationName for ResultReuse {
 #[async_trait::async_trait]
 impl MigrationTrait for ResultReuse {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        let mut policy = schema.create_table_from_entity(run_policy::Entity);
+        let mut policy = frozen::run_policy();
         policy.foreign_key(
             ForeignKey::create()
                 .name("run_policy_fk")
-                .from(run_policy::Entity, run_policy::Column::Id)
-                .to(run::Entity, run::Column::Id)
+                .from(Alias::new("run_policy"), Alias::new("id"))
+                .to(Alias::new("run"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(policy).await?;
-        let mut reuse = schema.create_table_from_entity(job_reuse::Entity);
+        let mut reuse = frozen::job_reuse();
         reuse.foreign_key(
             ForeignKey::create()
                 .name("job_reuse_fk")
-                .from(job_reuse::Entity, job_reuse::Column::Id)
-                .to(job::Entity, job::Column::Id)
+                .from(Alias::new("job_reuse"), Alias::new("id"))
+                .to(Alias::new("job"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(reuse).await
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(job_reuse::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("job_reuse")).to_owned())
             .await?;
         manager
-            .drop_table(Table::drop().table(run_policy::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("run_policy")).to_owned())
             .await
     }
 }
@@ -489,20 +460,19 @@ impl MigrationName for RootSnapshots {
 #[async_trait::async_trait]
 impl MigrationTrait for RootSnapshots {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        let mut table = schema.create_table_from_entity(root_snapshot::Entity);
+        let mut table = frozen::root_snapshot();
         table.foreign_key(
             ForeignKey::create()
                 .name("root_snapshot_fk")
-                .from(root_snapshot::Entity, root_snapshot::Column::Id)
-                .to(root_record::Entity, root_record::Column::Id)
+                .from(Alias::new("root_snapshot"), Alias::new("id"))
+                .to(Alias::new("root_record"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(table).await
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(root_snapshot::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("root_snapshot")).to_owned())
             .await
     }
 }
@@ -519,7 +489,6 @@ impl MigrationTrait for PublishSnapshots {
         let transaction = manager.get_connection().begin().await?;
         let manager = SchemaManager::new(&transaction);
         let connection = manager.get_connection();
-        let schema = Schema::new(connection.get_database_backend());
         manager
             .rename_table(
                 Table::rename()
@@ -530,11 +499,13 @@ impl MigrationTrait for PublishSnapshots {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_table(schema.create_table_from_entity(publish_queue::Entity))
-            .await?;
+        manager.create_table(frozen::publish_queue()).await?;
         connection
-            .execute_unprepared("INSERT INTO publish_queue SELECT * FROM publish_queue_legacy")
+            .execute_unprepared(
+                "INSERT INTO publish_queue (id, job_id, target_cache, pin_name, attempts, \
+                 last_error, next_attempt_at, status) SELECT id, job_id, target_cache, pin_name, \
+                 attempts, last_error, next_attempt_at, status FROM publish_queue_legacy",
+            )
             .await?;
         manager
             .drop_table(
@@ -546,37 +517,39 @@ impl MigrationTrait for PublishSnapshots {
         for index in [
             Index::create()
                 .name("publish_job_lookup")
-                .table(publish_queue::Entity)
-                .col(publish_queue::Column::JobId)
+                .table(Alias::new("publish_queue"))
+                .col(Alias::new("job_id"))
                 .to_owned(),
             Index::create()
                 .name("publish_due_lookup")
-                .table(publish_queue::Entity)
-                .col(publish_queue::Column::Status)
-                .col(publish_queue::Column::NextAttemptAt)
+                .table(Alias::new("publish_queue"))
+                .col(Alias::new("status"))
+                .col(Alias::new("next_attempt_at"))
                 .to_owned(),
         ] {
             manager.create_index(index).await?;
         }
-        let mut payload = schema.create_table_from_entity(publish_payload::Entity);
+        let mut payload = frozen::publish_payload();
         payload.foreign_key(
             ForeignKey::create()
                 .name("publish_payload_fk")
-                .from(publish_payload::Entity, publish_payload::Column::Id)
-                .to(publish_queue::Entity, publish_queue::Column::Id)
+                .from(Alias::new("publish_payload"), Alias::new("id"))
+                .to(Alias::new("publish_queue"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(payload).await?;
-        manager
-            .create_table(schema.create_table_from_entity(pin_generation::Entity))
-            .await?;
+        manager.create_table(frozen::pin_generation()).await?;
         transaction.commit().await
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let transaction = manager.get_connection().begin().await?;
         let manager = SchemaManager::new(&transaction);
-        if publish_queue::Entity::find()
-            .one(manager.get_connection())
+        let connection = manager.get_connection();
+        if connection
+            .query_one(sea_orm::Statement::from_string(
+                connection.get_database_backend(),
+                "SELECT 1 FROM publish_queue LIMIT 1",
+            ))
             .await?
             .is_some()
         {
@@ -585,21 +558,24 @@ impl MigrationTrait for PublishSnapshots {
             ));
         }
         manager
-            .drop_table(Table::drop().table(pin_generation::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("pin_generation")).to_owned())
             .await?;
         manager
-            .drop_table(Table::drop().table(publish_payload::Entity).to_owned())
+            .drop_table(
+                Table::drop()
+                    .table(Alias::new("publish_payload"))
+                    .to_owned(),
+            )
             .await?;
         manager
-            .drop_table(Table::drop().table(publish_queue::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("publish_queue")).to_owned())
             .await?;
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        let mut queue = schema.create_table_from_entity(publish_queue::Entity);
+        let mut queue = frozen::publish_queue();
         queue.foreign_key(
             ForeignKey::create()
                 .name("publish_job_fk")
-                .from(publish_queue::Entity, publish_queue::Column::JobId)
-                .to(job::Entity, job::Column::Id)
+                .from(Alias::new("publish_queue"), Alias::new("job_id"))
+                .to(Alias::new("job"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(queue).await?;
@@ -607,8 +583,8 @@ impl MigrationTrait for PublishSnapshots {
             .create_index(
                 Index::create()
                     .name("publish_job_unique")
-                    .table(publish_queue::Entity)
-                    .col(publish_queue::Column::JobId)
+                    .table(Alias::new("publish_queue"))
+                    .col(Alias::new("job_id"))
                     .unique()
                     .to_owned(),
             )
@@ -617,9 +593,9 @@ impl MigrationTrait for PublishSnapshots {
             .create_index(
                 Index::create()
                     .name("publish_due_lookup")
-                    .table(publish_queue::Entity)
-                    .col(publish_queue::Column::Status)
-                    .col(publish_queue::Column::NextAttemptAt)
+                    .table(Alias::new("publish_queue"))
+                    .col(Alias::new("status"))
+                    .col(Alias::new("next_attempt_at"))
                     .to_owned(),
             )
             .await?;
@@ -636,20 +612,19 @@ impl MigrationName for JobRestart {
 #[async_trait::async_trait]
 impl MigrationTrait for JobRestart {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        let mut table = schema.create_table_from_entity(job_restart::Entity);
+        let mut table = frozen::job_restart();
         table.foreign_key(
             ForeignKey::create()
                 .name("job_restart_fk")
-                .from(job_restart::Entity, job_restart::Column::Id)
-                .to(job::Entity, job::Column::Id)
+                .from(Alias::new("job_restart"), Alias::new("id"))
+                .to(Alias::new("job"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(table).await
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(job_restart::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("job_restart")).to_owned())
             .await
     }
 }
@@ -663,26 +638,23 @@ impl MigrationName for BuildRuntime {
 #[async_trait::async_trait]
 impl MigrationTrait for BuildRuntime {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        let mut table = schema.create_table_from_entity(job_runtime::Entity);
+        let mut table = frozen::job_runtime();
         table.foreign_key(
             ForeignKey::create()
                 .name("job_runtime_fk")
-                .from(job_runtime::Entity, job_runtime::Column::Id)
-                .to(job::Entity, job::Column::Id)
+                .from(Alias::new("job_runtime"), Alias::new("id"))
+                .to(Alias::new("job"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(table).await?;
-        manager
-            .create_table(schema.create_table_from_entity(root_record::Entity))
-            .await
+        manager.create_table(frozen::root_record()).await
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(root_record::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("root_record")).to_owned())
             .await?;
         manager
-            .drop_table(Table::drop().table(job_runtime::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("job_runtime")).to_owned())
             .await
     }
 }
@@ -698,13 +670,12 @@ impl MigrationName for EvalMetadata {
 #[async_trait::async_trait]
 impl MigrationTrait for EvalMetadata {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
-        let mut table = schema.create_table_from_entity(job_eval::Entity);
+        let mut table = frozen::job_eval();
         table.foreign_key(
             ForeignKey::create()
                 .name("job_eval_fk")
-                .from(job_eval::Entity, job_eval::Column::Id)
-                .to(job::Entity, job::Column::Id)
+                .from(Alias::new("job_eval"), Alias::new("id"))
+                .to(Alias::new("job"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(table).await
@@ -712,7 +683,7 @@ impl MigrationTrait for EvalMetadata {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(job_eval::Entity).to_owned())
+            .drop_table(Table::drop().table(Alias::new("job_eval")).to_owned())
             .await
     }
 }
@@ -726,12 +697,9 @@ impl MigrationName for Initial {
 #[async_trait::async_trait]
 impl MigrationTrait for Initial {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = Schema::new(manager.get_connection().get_database_backend());
         macro_rules! create {
             ($module:ident) => {
-                manager
-                    .create_table(schema.create_table_from_entity($module::Entity))
-                    .await?;
+                manager.create_table(frozen::$module()).await?;
             };
         }
         create!(repo);
@@ -739,35 +707,35 @@ impl MigrationTrait for Initial {
         create!(builder);
         create!(token);
         create!(setting);
-        let mut runs = schema.create_table_from_entity(run::Entity);
+        let mut runs = frozen::run();
         runs.foreign_key(
             ForeignKey::create()
                 .name("run_repo_fk")
-                .from(run::Entity, run::Column::RepoId)
-                .to(repo::Entity, repo::Column::Id)
+                .from(Alias::new("run"), Alias::new("repo_id"))
+                .to(Alias::new("repo"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         runs.foreign_key(
             ForeignKey::create()
                 .name("run_log_fk")
-                .from(run::Entity, run::Column::EvalLogId)
-                .to(log::Entity, log::Column::Id)
+                .from(Alias::new("run"), Alias::new("eval_log_id"))
+                .to(Alias::new("log"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::SetNull),
         );
         manager.create_table(runs).await?;
-        let mut jobs = schema.create_table_from_entity(job::Entity);
+        let mut jobs = frozen::job();
         jobs.foreign_key(
             ForeignKey::create()
                 .name("job_run_fk")
-                .from(job::Entity, job::Column::RunId)
-                .to(run::Entity, run::Column::Id)
+                .from(Alias::new("job"), Alias::new("run_id"))
+                .to(Alias::new("run"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         jobs.foreign_key(
             ForeignKey::create()
                 .name("job_log_fk")
-                .from(job::Entity, job::Column::LogId)
-                .to(log::Entity, log::Column::Id)
+                .from(Alias::new("job"), Alias::new("log_id"))
+                .to(Alias::new("log"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::SetNull),
         );
         manager.create_table(jobs).await?;
@@ -775,87 +743,87 @@ impl MigrationTrait for Initial {
             .create_index(
                 Index::create()
                     .name("builder_name_unique")
-                    .table(builder::Entity)
-                    .col(builder::Column::Name)
+                    .table(Alias::new("builder"))
+                    .col(Alias::new("name"))
                     .unique()
                     .to_owned(),
             )
             .await?;
-        let mut systems = schema.create_table_from_entity(system_map::Entity);
+        let mut systems = frozen::system_map();
         systems.foreign_key(
             ForeignKey::create()
                 .name("system_builder_fk")
-                .from(system_map::Entity, system_map::Column::BuilderName)
-                .to(builder::Entity, builder::Column::Name)
+                .from(Alias::new("system_map"), Alias::new("builder_name"))
+                .to(Alias::new("builder"), Alias::new("name"))
                 .on_delete(ForeignKeyAction::Cascade)
                 .on_update(ForeignKeyAction::Cascade),
         );
         manager.create_table(systems).await?;
-        let mut queue = schema.create_table_from_entity(publish_queue::Entity);
+        let mut queue = frozen::publish_queue();
         queue.foreign_key(
             ForeignKey::create()
                 .name("publish_job_fk")
-                .from(publish_queue::Entity, publish_queue::Column::JobId)
-                .to(job::Entity, job::Column::Id)
+                .from(Alias::new("publish_queue"), Alias::new("job_id"))
+                .to(Alias::new("job"), Alias::new("id"))
                 .on_delete(ForeignKeyAction::Cascade),
         );
         manager.create_table(queue).await?;
         for index in [
             Index::create()
                 .name("repo_name_unique")
-                .table(repo::Entity)
-                .col(repo::Column::Owner)
-                .col(repo::Column::Name)
+                .table(Alias::new("repo"))
+                .col(Alias::new("owner"))
+                .col(Alias::new("name"))
                 .unique()
                 .to_owned(),
             Index::create()
                 .name("run_commit_unique")
-                .table(run::Entity)
-                .col(run::Column::RepoId)
-                .col(run::Column::Branch)
-                .col(run::Column::Commit)
+                .table(Alias::new("run"))
+                .col(Alias::new("repo_id"))
+                .col(Alias::new("branch"))
+                .col(Alias::new("commit"))
                 .unique()
                 .to_owned(),
             Index::create()
                 .name("run_tree_lookup")
-                .table(run::Entity)
-                .col(run::Column::RepoId)
-                .col(run::Column::TreeHash)
+                .table(Alias::new("run"))
+                .col(Alias::new("repo_id"))
+                .col(Alias::new("tree_hash"))
                 .to_owned(),
             Index::create()
                 .name("run_status_lookup")
-                .table(run::Entity)
-                .col(run::Column::Status)
+                .table(Alias::new("run"))
+                .col(Alias::new("status"))
                 .to_owned(),
             Index::create()
                 .name("job_attr_unique")
-                .table(job::Entity)
-                .col(job::Column::RunId)
-                .col(job::Column::Attr)
+                .table(Alias::new("job"))
+                .col(Alias::new("run_id"))
+                .col(Alias::new("attr"))
                 .unique()
                 .to_owned(),
             Index::create()
                 .name("job_status_lookup")
-                .table(job::Entity)
-                .col(job::Column::Status)
+                .table(Alias::new("job"))
+                .col(Alias::new("status"))
                 .to_owned(),
             Index::create()
                 .name("system_unique")
-                .table(system_map::Entity)
-                .col(system_map::Column::System)
+                .table(Alias::new("system_map"))
+                .col(Alias::new("system"))
                 .unique()
                 .to_owned(),
             Index::create()
                 .name("publish_job_unique")
-                .table(publish_queue::Entity)
-                .col(publish_queue::Column::JobId)
+                .table(Alias::new("publish_queue"))
+                .col(Alias::new("job_id"))
                 .unique()
                 .to_owned(),
             Index::create()
                 .name("publish_due_lookup")
-                .table(publish_queue::Entity)
-                .col(publish_queue::Column::Status)
-                .col(publish_queue::Column::NextAttemptAt)
+                .table(Alias::new("publish_queue"))
+                .col(Alias::new("status"))
+                .col(Alias::new("next_attempt_at"))
                 .to_owned(),
         ] {
             manager.create_index(index).await?;
