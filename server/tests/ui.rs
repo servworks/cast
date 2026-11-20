@@ -710,3 +710,36 @@ async fn declared_inputs_offer_a_run_form_that_rejects_unknown_fields() -> Resul
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     Ok(())
 }
+
+#[tokio::test]
+async fn interrupted_jobs_offer_restart_while_their_run_is_open() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let mut parent: run::ActiveModel = run::Entity::find_by_id("run")
+        .one(&fixture.state.db)
+        .await?
+        .unwrap()
+        .into();
+    parent.status = Set("building".into());
+    parent.finished_at = Set(None);
+    parent.update(&fixture.state.db).await?;
+    let (cookie, _) = fixture.session().await?;
+    let headers = [
+        ("x-user", "alice"),
+        ("x-groups", "admin"),
+        ("cookie", cookie.as_str()),
+    ];
+    let form = "/actions/jobs/job/restart";
+    let page = body(fixture.request("GET", "/runs/run", &headers, &[]).await?).await?;
+    assert!(!page.contains(form), "{page}");
+    let mut row: job::ActiveModel = job::Entity::find_by_id("job")
+        .one(&fixture.state.db)
+        .await?
+        .unwrap()
+        .into();
+    row.attr = Set("@job::deploy".into());
+    row.status = Set("interrupted".into());
+    row.update(&fixture.state.db).await?;
+    let page = body(fixture.request("GET", "/runs/run", &headers, &[]).await?).await?;
+    assert!(page.contains(form), "{page}");
+    Ok(())
+}

@@ -98,6 +98,16 @@ async fn execute(args: Args) -> Result<u8> {
         Command::Repo { command } => repo(&api, command).await?,
         Command::Run { command } => return runs::execute(&api, command).await,
         Command::Job {
+            command: JobCommand::Restart { id },
+        } => {
+            api.request(
+                Method::POST,
+                &format!("jobs/{}/restart", component(&id)?),
+                None,
+            )
+            .await?
+        }
+        Command::Job {
             command: JobCommand::Artifact { id, output },
         } => {
             use std::io::Write;

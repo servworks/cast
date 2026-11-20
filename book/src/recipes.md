@@ -207,8 +207,9 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   run, for jobs with effects such as deployments. An explicit cancel still
   stops it. If the server stops while such a job runs, it ends `interrupted`
   instead of being run again, and its run stays pending until someone checks
-  the effects and restarts the job (`POST /api/v1/jobs/{id}/restart`). Other
-  jobs interrupted by a stop are simply queued again.
+  the effects and restarts the job with "Restart job" on the run page or
+  `muros job restart JOB_ID`. Other jobs interrupted by a stop are simply
+  queued again.
 - `cache = { key = "cargo-" .. muros.files.hash("Cargo.lock"), paths = { "target", "~/.cargo/registry" } }`
   keeps directories between runs on the same worker. Paths are relative to the
   checkout, or to the job's home with `~/`. Before the job, the cache with that

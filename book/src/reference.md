@@ -27,6 +27,7 @@ muros run list [OWNER/NAME] [--branch BRANCH] [--all]
 muros run show|watch|restart|cancel RUN_ID
 muros run manifests RUN_ID
 muros job artifact JOB_ID [--output FILE]
+muros job restart JOB_ID
 muros job attempts JOB_ID
 muros job observations ATTEMPT_ID [--after SEQUENCE] [--limit 1000]
 muros log JOB_ID [--follow]

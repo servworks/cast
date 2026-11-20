@@ -159,6 +159,10 @@ pub enum JobCommand {
         #[arg(long, short, help = "Write to this file instead of stdout")]
         output: Option<PathBuf>,
     },
+    #[command(about = "Requeue one job of a finished run, or an interrupted CI job")]
+    Restart {
+        id: String,
+    },
     Attempts {
         id: String,
     },
