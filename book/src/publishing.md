@@ -38,11 +38,12 @@ named outputs and independent GC roots, attempts, backoff and sanitized errors.
 Restart resumes pending work. Job API responses expose the publication state.
 
 Transient failures (connection errors, timeouts, 5xx, 408 and 429 responses,
-uncertain upstream answers) retry with backoff up to `publish.max-attempts`
-(default 10, about 1.8 hours). Permanent failures stop at once: other 4xx
-responses, a NAR over 95 MB without `publish.direct-endpoint`, an output set
-without a primary `out`, a missing token, an invalid cache or pin name, and a
-post-build command that exits non-zero. Either way the publication becomes
+uncertain upstream answers, and a post-build command that exits non-zero) retry
+with backoff up to `publish.max-attempts` (default 10, about 1.8 hours), so a
+post-build command can wait for an outside condition by failing until it
+holds. Permanent failures stop at once: other 4xx responses, a NAR over 95 MB
+without `publish.direct-endpoint`, an output set without a primary `out`, a
+missing token, and an invalid cache or pin name. Either way the publication becomes
 `failed`, the job fails with `publication failed: …`, its roots are released and
 the run finishes; the previous pin stays. An administrator can retry a failed
 publication with **Retry publication** on the run page or

@@ -738,12 +738,11 @@ async fn command(
     let output = muros::process::output(&mut command, Duration::from_secs(3600), 1024 * 1024)
         .await
         .with_context(|| format!("post-build command {index}"))?;
-    if !output.status.success() {
-        return Err(muros::publish::permanent(anyhow::anyhow!(
-            "post-build command {index} exited with {}",
-            output.status
-        )));
-    }
+    ensure!(
+        output.status.success(),
+        "post-build command {index} exited with {}",
+        output.status
+    );
     Ok(())
 }
 

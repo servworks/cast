@@ -249,12 +249,29 @@ async fn post_commands_resume_from_checkpoint_with_immutable_context() -> Result
     let (queued, _, _) = handoff(&state, &parent, &target).await?;
     let (stop, stopped) = watch::channel(false);
     let worker = tokio::spawn(run_loop(state.clone(), stopped));
-    let failed = wait_for(&state, &queued.id, |row| row.last_error.is_some()).await?;
+    let waiting = wait_for(&state, &queued.id, |row| row.last_error.is_some()).await?;
     stop.send(true)?;
     worker.await?;
-    assert!(!failed.last_error.unwrap().contains("private-diagnostic"));
-    assert_eq!(failed.status, "failed");
-    assert_eq!(failed.attempts, 1);
+    assert!(!waiting.last_error.unwrap().contains("private-diagnostic"));
+    assert_eq!(
+        (waiting.status.as_str(), waiting.attempts),
+        ("post-build", 1)
+    );
+    assert!(waiting.next_attempt_at > database::now());
+    let mut config = (*state.config).clone();
+    config.publish.max_attempts = 1;
+    state.db.close().await?;
+    let state = AppState::new(config).await?;
+    publish_queue::Entity::update_many()
+        .col_expr(publish_queue::Column::NextAttemptAt, Expr::value(0))
+        .exec(&state.db)
+        .await?;
+    let (stop, stopped) = watch::channel(false);
+    let worker = tokio::spawn(run_loop(state.clone(), stopped));
+    let failed = wait_for(&state, &queued.id, |row| row.status == "failed").await?;
+    stop.send(true)?;
+    worker.await?;
+    assert_eq!(failed.attempts, 2);
     let job = job::Entity::find_by_id(&target.id)
         .one(&state.db)
         .await?
