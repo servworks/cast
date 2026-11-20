@@ -182,7 +182,7 @@ make.recipe { name = "test-pipeline", desc = "repository-to-remote-build, logs, 
 make.recipe { name = "test-lua-vm", desc = "Lua conditions, multiple remote recipes, restart, failure and recovery VM",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.recipes", "--no-link") end }
 
-make.recipe { name = "test-retry", desc = "real cache transport failures and exactly one retry VM test",
+make.recipe { name = "test-retry", desc = "a cached output that fails to download is fetched again or built on a worker",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.retry", "--no-link") end }
 
 make.recipe { name = "test-reuse", desc = "failed-result reuse, provenance, manual retry and available-output precedence VM test",
