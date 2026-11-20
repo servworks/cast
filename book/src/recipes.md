@@ -179,10 +179,14 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   run.
 - `artifacts = { "dist/**", "report.xml" }` lists bash glob patterns, relative to
   the checkout. After a successful run the matching files are stored on the
-  server as one tar archive, at most 2 GiB, downloadable from
-  `GET /api/v1/jobs/{id}/artifact`. Jobs that `need` this job find it unpacked
-  under `.muros/needs/NAME/` in their checkout. Artifacts are deleted with
-  their run by [retention](administration.md#retention).
+  server as an artifact named after the job. A Lua job can add more artifacts
+  with [`step.artifact`](#run-functions). Each artifact is a tar archive,
+  listed by `GET /api/v1/jobs/{id}/artifacts` and `muros artifact list JOB_ID`,
+  downloaded from `GET /api/v1/jobs/{id}/artifacts/NAME`, `muros artifact get`
+  or the run page. Jobs that `need` this job find its files unpacked under
+  `.muros/needs/JOB/`, and a named artifact under `.muros/needs/JOB/NAME/`.
+  Sizes are capped by [`[artifacts]`](administration.md#retention), and
+  artifacts are deleted after `retention.artifact-age` (default 30 days).
 - `secrets = { "DEPLOY_KEY" }` names secrets the job may read. Lua only ever
   sees the names. A granted secret is exported as an environment variable and
   written to `$MUROS_SECRETS/NAME` (mode 0600). A job with secrets runs only on
@@ -265,10 +269,10 @@ muros.job {
 | `env` | A table of variables applied to every later command. |
 | `context` | A read-only copy of `muros.context`. |
 | `workspace` | The checkout's path. |
-| `needs.NAME` | `{ status, outputs, artifacts }` for each entry in `needs`. `artifacts` is the path of the job's unpacked artifacts, if any. |
+| `needs.NAME` | `{ status, outputs, artifacts }` for each entry in `needs`. `artifacts` is the directory where the job's artifacts were unpacked, if it has any. |
 | `inputs.RECIPE` | Output paths of a needed recipe, such as `step.inputs.static.out`, copied to the worker. A recipe with several derivations maps each attribute to its outputs. |
 | `set(key, value)` | Stores a string output, at most 64 KiB in all, that dependents read through `step.needs.NAME.outputs`. |
-| `artifact(name, patterns)` | Adds the matching files under `NAME/` in the job's artifact archive. |
+| `artifact(name, patterns)` | Stores the matching files as artifact `name`, which dependents find under `.muros/needs/JOB/NAME/`. A job has at most 32 named artifacts, and the job's own name is reserved for its declared `artifacts`. |
 | `secret(name)`, `secret_file(name)` | A granted secret's value, or the path of its 0600 file. |
 | `emit(event, data)` | Publishes a message to the [event feed](reference.md#event-feed) when the job succeeds. `event` matches `[a-z0-9.-]{1,64}`, `data` is a table of at most 64 KiB, and a job may emit 100 messages. Data containing a granted secret's value is rejected. |
 
@@ -301,7 +305,7 @@ needs no server:
 The checkout includes uncommitted and untracked files that git doesn't
 ignore. `--secret NAME=VALUE` or `NAME=@FILE` supplies a secret. `step.emit`
 messages are printed instead of being published. If the job has artifacts,
-they are saved to `.muros-exec/JOB.tar`.
+they are saved to `.muros-exec/JOB/NAME.tar`.
 
 ## Schedules and inputs
 

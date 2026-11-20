@@ -23,6 +23,7 @@ pub struct Report {
     pub logs: usize,
     pub directories: usize,
     pub feed: u64,
+    pub artifacts: usize,
 }
 
 pub struct Candidate {
@@ -213,6 +214,7 @@ pub async fn collect(state: &AppState, dry_run: bool) -> Result<Report> {
     if !dry_run {
         report.feed = crate::feed::expire(state, config.feed_age).await?;
     }
+    report.artifacts = expire_artifacts(state, config.artifact_age, dry_run).await?;
     if !dry_run {
         delete_runs(state, &runs).await?;
     }
@@ -266,6 +268,51 @@ pub async fn collect(state: &AppState, dry_run: bool) -> Result<Report> {
     Ok(report)
 }
 
+/// Deletes the artifact archives of runs that finished before `age`, keeping job outputs.
+async fn expire_artifacts(state: &AppState, age: Duration, dry_run: bool) -> Result<usize> {
+    if age.is_zero() {
+        return Ok(0);
+    }
+    let cutoff = database::now().saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
+    let mut runs = Vec::new();
+    match tokio::fs::read_dir(state.config.state.path.join("artifacts")).await {
+        Ok(mut entries) => {
+            while let Some(entry) = entries.next_entry().await? {
+                runs.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    }
+    let mut removed = 0;
+    for chunk in runs.chunks(BATCH) {
+        let expired: Vec<String> = run::Entity::find()
+            .select_only()
+            .column(run::Column::Id)
+            .filter(run::Column::Id.is_in(chunk.iter().cloned()))
+            .filter(run::Column::FinishedAt.lt(cutoff))
+            .into_tuple()
+            .all(&state.db)
+            .await?;
+        for id in expired {
+            let Ok(mut entries) =
+                tokio::fs::read_dir(crate::ci::artifacts_directory(state, &id)).await
+            else {
+                continue;
+            };
+            while let Some(entry) = entries.next_entry().await? {
+                if entry.file_type().await?.is_dir() {
+                    removed += 1;
+                    if !dry_run {
+                        remove(&entry.path()).await;
+                    }
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
 async fn remove(path: &Path) {
     match tokio::fs::remove_dir_all(path).await {
         Ok(()) => {}
@@ -282,8 +329,8 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
             _ = stopped.changed() => break,
             _ = tick.tick() => {
                 match collect(&state, false).await {
-                    Ok(report) if report.runs + report.logs + report.directories > 0 || report.feed > 0 => {
-                        tracing::info!(runs = report.runs, logs = report.logs, directories = report.directories, feed = report.feed, "retention pass");
+                    Ok(report) if report.runs + report.logs + report.directories + report.artifacts > 0 || report.feed > 0 => {
+                        tracing::info!(runs = report.runs, logs = report.logs, directories = report.directories, feed = report.feed, artifacts = report.artifacts, "retention pass");
                     }
                     Ok(_) => {}
                     Err(error) => tracing::error!(%error, "retention pass failed"),
@@ -423,11 +470,19 @@ mod tests {
         }
         .insert(&state.db)
         .await?;
+        let archive = crate::ci::artifact_file(&state, &runs[1], "build", "build");
+        std::fs::create_dir_all(archive.parent().unwrap())?;
+        std::fs::write(&archive, b"tar")?;
+        let outputs = crate::ci::outputs_path(&state, &runs[1], "build");
+        std::fs::write(&outputs, b"{}")?;
         let preview = collect(&state, true).await?;
         assert_eq!((preview.runs, preview.logs, preview.directories), (1, 1, 1));
+        assert_eq!(preview.artifacts, 1);
         assert!(deleted_log.exists() && restarted_log.exists() && stray.exists());
+        assert!(archive.exists());
         let report = collect(&state, false).await?;
         assert_eq!((report.runs, report.logs, report.directories), (1, 2, 1));
+        assert!(!archive.exists() && outputs.exists());
         assert!(
             run::Entity::find_by_id(&runs[0])
                 .one(&state.db)

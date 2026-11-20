@@ -57,6 +57,7 @@ let
         step.emit("release", { tag = "v1", commit = step.context.commit })
       end,
     }
+    muros.job { name = "bundled", needs = { "scripted" }, run = "test \"$(cat .muros/needs/scripted/bundle/marker)\" = from-repository" }
     if muros.files.exists("fail") then
       muros.job { name = "broken", packages = { "hello" }, run = "echo before-failure; exit 3" }
       muros.job { name = "after", needs = { "broken" }, run = "echo should-not-run" }
@@ -181,7 +182,8 @@ in pkgs.testers.runNixOSTest {
     assert by_name["@job::cleanup"]["status"] == "succeeded", by_name["@job::cleanup"]
     assert by_name["@job::notify"]["status"] == "unneeded", by_name["@job::notify"]
     assert by_name["@job::flaky"]["status"] == "failed", by_name["@job::flaky"]
-    server.succeed(f"curl -fsS -o /tmp/greet.tar http://127.0.0.1:8090/api/v1/jobs/{greet['id']}/artifact")
+    assert [item["name"] for item in api("GET", f"jobs/{greet['id']}/artifacts")] == ["greet"]
+    server.succeed(f"curl -fsS -o /tmp/greet.tar http://127.0.0.1:8090/api/v1/jobs/{greet['id']}/artifacts/greet")
     server.succeed("tar -xOf /tmp/greet.tar out/greeting.txt | grep artifact-content")
     report = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{by_name['@job::report']['id']}/log")
     def job_log(job):
@@ -202,12 +204,14 @@ in pkgs.testers.runNixOSTest {
     assert scripted["status"] == "succeeded", scripted
     output = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{scripted['id']}/log")
     assert "[muros: begin hello]" in output and "Hello, world!" in output, output
-    server.succeed(f"curl -fsS -o /tmp/scripted.tar http://127.0.0.1:8090/api/v1/jobs/{scripted['id']}/artifact")
-    server.succeed("tar -xOf /tmp/scripted.tar bundle/marker | grep from-repository")
+    server.succeed(f"curl -fsS -o /tmp/scripted.tar http://127.0.0.1:8090/api/v1/jobs/{scripted['id']}/artifacts/bundle")
+    server.succeed("tar -xOf /tmp/scripted.tar marker | grep from-repository")
+    assert by_name["@job::bundled"]["status"] == "succeeded", by_name["@job::bundled"]
     feed = api("GET", "feed")["events"]
     emitted = [event for event in feed if event["kind"] == "emit"]
     assert len(emitted) == 1 and emitted[0]["job"] == "scripted", feed
     assert emitted[0]["event"] == "release" and emitted[0]["data"] == {"tag": "v1", "commit": head}, emitted
+    assert [item["name"] for item in emitted[0]["artifacts"]] == ["bundle"], emitted
 
     builder.succeed("cd /srv/git/project && touch fail && git add fail && git commit -m 'test:failing job'")
     failing = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()

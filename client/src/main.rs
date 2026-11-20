@@ -9,7 +9,10 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use cli::{Args, BuilderCommand, Command, JobCommand, RepoCommand, SecretCommand, SystemCommand};
+use cli::{
+    Args, ArtifactCommand, BuilderCommand, Command, JobCommand, RepoCommand, SecretCommand,
+    SystemCommand,
+};
 use config::{Config, Server};
 use http::{Api, component, print_json, repo_path};
 use muros::api::{AddRepo, Forge};
@@ -107,11 +110,21 @@ async fn execute(args: Args) -> Result<u8> {
             )
             .await?
         }
-        Command::Job {
-            command: JobCommand::Artifact { id, output },
+        Command::Artifact {
+            command: ArtifactCommand::List { job },
+        } => {
+            api.request(
+                Method::GET,
+                &format!("jobs/{}/artifacts", component(&job)?),
+                None,
+            )
+            .await?
+        }
+        Command::Artifact {
+            command: ArtifactCommand::Get { job, name, output },
         } => {
             use std::io::Write;
-            let path = format!("jobs/{}/artifact", component(&id)?);
+            let path = format!("jobs/{}/artifacts/{}", component(&job)?, component(&name)?);
             let mut response = api
                 .response(reqwest::Method::GET, &path, &[], None, true)
                 .await?;

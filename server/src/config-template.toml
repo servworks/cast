@@ -46,6 +46,11 @@ post-build = [] # argv arrays, executed after publishing
 # orphans = true       # delete logs no run, job or attempt refers to
 # interval = "1h"
 # feed-age = "14d"    # event feed entries older than this are deleted
+# artifact-age = "30d" # CI job artifacts of runs finished this long ago are deleted; "0s" keeps them
+
+[artifacts]
+# max-size = "2GiB"      # one artifact of a CI job
+# max-run-size = "10GiB" # all artifacts of one run
 
 [secrets]
 # key-file = "/run/credentials/murosd.service/secrets-key" # 32 bytes, hex or base64; enables job secrets

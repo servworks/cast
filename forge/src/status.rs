@@ -142,6 +142,36 @@ struct Target<'a> {
     name: String,
 }
 
+/// The artifact names a release emit attaches: all with `assets = true`, or the listed ones.
+fn assets(event: &Value) -> Result<Vec<String>> {
+    let available: Vec<&str> = event["artifacts"]
+        .as_array()
+        .map(|artifacts| {
+            artifacts
+                .iter()
+                .filter_map(|a| a["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    match &event["data"]["assets"] {
+        Value::Null | Value::Bool(false) => Ok(Vec::new()),
+        Value::Bool(true) => Ok(available.into_iter().map(str::to_owned).collect()),
+        Value::Array(wanted) => wanted
+            .iter()
+            .map(|name| {
+                let name = name.as_str().context("data.assets lists artifact names")?;
+                ensure!(
+                    available.contains(&name),
+                    "release asset {name} is not an artifact of job {}",
+                    text(event, "job")
+                );
+                Ok(name.to_owned())
+            })
+            .collect(),
+        _ => anyhow::bail!("data.assets must be true or a list of artifact names"),
+    }
+}
+
 fn text(event: &Value, key: &str) -> String {
     event[key].as_str().unwrap_or_default().to_owned()
 }
@@ -451,18 +481,22 @@ impl Follower {
             "draft": data["draft"].as_bool().unwrap_or(false),
             "prerelease": data["prerelease"].as_bool().unwrap_or(false),
         });
+        let assets = assets(event)?;
         let path = format!("repos/{}/{}/releases", target.owner, target.name);
         let created = self.deliver(target.instance, &path, &body).await?;
-        if data["assets"] != json!(true) {
+        if assets.is_empty() {
             return Ok(());
         }
         let job = text(event, "job_id");
         ensure!(!job.is_empty(), "the emit has no job_id for its assets");
         let directory = tempfile::tempdir()?;
-        let archive = directory.path().join("artifact.tar");
-        let size = self.murosd.artifact(&job, &archive).await?;
-        let file = format!("{}.tar", text(event, "job"));
-        self.upload(target, &created, &archive, size, &file).await
+        for name in assets {
+            let archive = directory.path().join(muros::artifacts::file_name(&name));
+            let size = self.murosd.artifact(&job, &name, &archive).await?;
+            let file = muros::artifacts::file_name(&name);
+            self.upload(target, &created, &archive, size, &file).await?;
+        }
+        Ok(())
     }
 
     async fn upload(

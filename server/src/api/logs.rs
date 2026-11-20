@@ -1,7 +1,7 @@
 use std::{convert::Infallible, path::Path};
 
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
     extract::{Path as ApiPath, State},
     http::header,
@@ -31,7 +31,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/jobs/{id}/log/stream", get(stream))
         .route("/api/v1/runs/{id}/log", get(eval_whole))
         .route("/api/v1/runs/{id}/log/stream", get(eval_stream))
-        .route("/api/v1/jobs/{id}/artifact", get(artifact))
+        .route("/api/v1/jobs/{id}/artifacts", get(artifacts))
+        .route("/api/v1/jobs/{id}/artifacts/{name}", get(artifact))
 }
 
 async fn record(state: &AppState, id: String, eval: bool) -> Result<log::Model, ApiError> {
@@ -185,18 +186,39 @@ async fn stream_record(
         .into_response())
 }
 
-async fn artifact(
-    State(state): State<AppState>,
-    identity: Identity,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Response, ApiError> {
-    let permit = permit(&state, &identity)?;
+async fn ci_job(state: &AppState, id: String) -> Result<(job::Model, String), ApiError> {
     let row = job::Entity::find_by_id(id)
         .one(&state.db)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let name = crate::ci::job_name(&row.attr).ok_or(ApiError::NotFound)?;
-    let path = crate::ci::artifact_path(&state, &row.run_id, name);
+    let name = crate::ci::job_name(&row.attr)
+        .ok_or(ApiError::NotFound)?
+        .to_owned();
+    Ok((row, name))
+}
+
+async fn artifacts(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<Vec<muros::artifacts::Artifact>>, ApiError> {
+    let (row, job) = ci_job(&state, id).await?;
+    Ok(Json(crate::ci::artifact_index(&state, &row.run_id, &job)))
+}
+
+async fn artifact(
+    State(state): State<AppState>,
+    identity: Identity,
+    ApiPath((id, name)): ApiPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    let (row, job) = ci_job(&state, id).await?;
+    if !crate::ci::artifact_index(&state, &row.run_id, &job)
+        .iter()
+        .any(|artifact| artifact.name == name)
+    {
+        return Err(ApiError::NotFound);
+    }
+    let permit = permit(&state, &identity)?;
+    let path = crate::ci::artifact_file(&state, &row.run_id, &job, &name);
     let mut file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| ApiError::NotFound)?;

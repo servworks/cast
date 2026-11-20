@@ -256,9 +256,9 @@ in pkgs.testers.runNixOSTest {
         server.wait_until_succeeds("curl -fsS " + base + "repos/fixture/project/releases/tags/v1.0.0 | jq -e '.assets | length == 1'", timeout=120)
         release = request(base, "GET", "repos/fixture/project/releases/tags/v1.0.0")
         assert release["body"] == "released by muros", release
-        assert release["assets"][0]["name"] == "publish.tar", release
-        server.succeed("curl -fsSL -o /tmp/publish.tar " + shlex.quote(release["assets"][0]["browser_download_url"]))
-        server.succeed("tar -xOf /tmp/publish.tar dist/dist/app | grep release-payload")
+        assert release["assets"][0]["name"] == "dist.tar", release
+        server.succeed("curl -fsSL -o /tmp/dist.tar " + shlex.quote(release["assets"][0]["browser_download_url"]))
+        server.succeed("tar -xOf /tmp/dist.tar dist/app | grep release-payload")
         statuses = request(base, "GET", "repos/fixture/project/statuses/" + commit)
         assert any(item["context"] == "muros/publish" and item["status"] == "success" for item in statuses), statuses
     print("MUROS_GITEA_FORGE_OK")

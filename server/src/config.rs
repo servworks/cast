@@ -28,6 +28,7 @@ pub struct Config {
     pub retention: Retention,
     pub ui: Ui,
     pub secrets: Secrets,
+    pub artifacts: Artifacts,
 }
 
 impl Default for Config {
@@ -50,6 +51,7 @@ impl Default for Config {
             retention: Retention::default(),
             ui: Ui::default(),
             secrets: Secrets::default(),
+            artifacts: Artifacts::default(),
         }
     }
 }
@@ -84,6 +86,8 @@ pub struct Retention {
     pub interval: Duration,
     #[serde(with = "humantime_serde")]
     pub feed_age: Duration,
+    #[serde(with = "humantime_serde")]
+    pub artifact_age: Duration,
 }
 impl Default for Retention {
     fn default() -> Self {
@@ -93,8 +97,54 @@ impl Default for Retention {
             orphans: true,
             interval: Duration::from_secs(3600),
             feed_age: Duration::from_secs(14 * 86400),
+            artifact_age: Duration::from_secs(30 * 86400),
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Artifacts {
+    pub max_size: String,
+    pub max_run_size: String,
+}
+impl Default for Artifacts {
+    fn default() -> Self {
+        Self {
+            max_size: "2GiB".into(),
+            max_run_size: "10GiB".into(),
+        }
+    }
+}
+impl Artifacts {
+    pub fn max_bytes(&self) -> Result<u64> {
+        bytes(&self.max_size).context("artifacts.max-size")
+    }
+
+    pub fn max_run_bytes(&self) -> Result<u64> {
+        bytes(&self.max_run_size).context("artifacts.max-run-size")
+    }
+}
+
+/// Parses a size such as `512KiB`, `64MiB` or `2GiB`; a bare number is bytes.
+pub fn bytes(text: &str) -> Result<u64> {
+    let text = text.trim();
+    let (number, scale) = [
+        ("TiB", 1u64 << 40),
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1 << 10),
+        ("B", 1),
+    ]
+    .into_iter()
+    .find_map(|(suffix, scale)| Some((text.strip_suffix(suffix)?, scale)))
+    .unwrap_or((text, 1));
+    number
+        .trim()
+        .parse::<u64>()
+        .with_context(|| format!("invalid size {text:?}"))?
+        .checked_mul(scale)
+        .context("size overflow")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -510,25 +560,15 @@ impl Config {
             );
         }
         self.log_cap_bytes()?;
+        ensure!(
+            self.artifacts.max_bytes()? >= 1024 && self.artifacts.max_run_bytes()? >= 1024,
+            "artifact limits must be at least 1 KiB"
+        );
         Ok(())
     }
 
     pub fn log_cap_bytes(&self) -> Result<u64> {
-        let cap = self.build.log_cap.trim();
-        let (number, scale) = if let Some(n) = cap.strip_suffix("MiB") {
-            (n, 1024 * 1024)
-        } else if let Some(n) = cap.strip_suffix("KiB") {
-            (n, 1024)
-        } else if let Some(n) = cap.strip_suffix('B') {
-            (n, 1)
-        } else {
-            (cap, 1)
-        };
-        let bytes = number
-            .trim()
-            .parse::<u64>()?
-            .checked_mul(scale)
-            .context("log cap overflow")?;
+        let bytes = bytes(&self.build.log_cap).context("build.log-cap")?;
         ensure!(bytes >= 1024, "log cap must be at least 1 KiB");
         Ok(bytes)
     }
@@ -577,6 +617,27 @@ mod tests {
         assert_eq!(config.build.timeout, Duration::from_secs(10800));
         assert_eq!(config.log_cap_bytes()?, 64 * 1024 * 1024);
         assert_eq!(config.auth.oidc.unwrap().admin_value, "admin");
+        assert_eq!(config.artifacts.max_bytes()?, 2 << 30);
+        assert_eq!(config.artifacts.max_run_bytes()?, 10 << 30);
+        assert_eq!(
+            config.retention.artifact_age,
+            Duration::from_secs(30 * 86400)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sizes_take_binary_suffixes() -> Result<()> {
+        assert_eq!(bytes("512")?, 512);
+        assert_eq!(bytes("1 KiB")?, 1024);
+        assert_eq!(bytes("3MiB")?, 3 << 20);
+        assert_eq!(bytes("2GiB")?, 2 << 30);
+        assert_eq!(bytes("1TiB")?, 1 << 40);
+        for bad in ["", "GiB", "1.5GiB", "-1", "1GB", "99999999999TiB"] {
+            assert!(bytes(bad).is_err(), "{bad}");
+        }
+        let config: Config = toml::from_str("[artifacts]\nmax-size = '512B'")?;
+        assert!(config.validate().is_err());
         Ok(())
     }
 

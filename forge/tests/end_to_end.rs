@@ -108,12 +108,17 @@ async fn asset(
     body: Bytes,
 ) -> Response {
     let text = String::from_utf8_lossy(&body);
-    let named = text.contains("filename=\"publish.tar\"");
+    let file = text
+        .split("filename=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_default()
+        .to_owned();
     forge
         .assets
         .lock()
         .unwrap()
-        .push((format!("{id}:{named}"), body.len()));
+        .push((format!("{id}:{file}"), body.len()));
     (StatusCode::CREATED, Json(json!({}))).into_response()
 }
 
@@ -625,13 +630,29 @@ async fn release_emits_create_releases_and_upload_job_artifacts() -> Result<()> 
     }
     .insert(&f.state.db)
     .await?;
-    let archive = muros_server::ci::artifact_path(&f.state, &parent.id, "publish");
-    std::fs::create_dir_all(archive.parent().unwrap())?;
-    std::fs::write(&archive, vec![7u8; 4096])?;
+    let mut stored = Vec::new();
+    for name in ["publish", "dist"] {
+        let archive = muros_server::ci::artifact_file(&f.state, &parent.id, "publish", name);
+        std::fs::create_dir_all(archive.parent().unwrap())?;
+        std::fs::write(&archive, vec![7u8; 4096])?;
+        stored.push(json!({"name": name, "size": 4096}));
+    }
+    let index = muros_server::ci::job_artifacts(&f.state, &parent.id, "publish").join("index.json");
+    std::fs::write(index, serde_json::to_vec(&stored)?)?;
     let emit = |fields: Value| muros_server::feed::append(&f.state, &parent, "emit", data(fields));
     emit(
-        json!({"job": "publish", "job_id": row.id, "event": "release",
+        json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": stored,
         "data": {"tag": "v1", "body": "notes", "assets": true}}),
+    )
+    .await?;
+    emit(
+        json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": stored,
+        "data": {"tag": "v3", "assets": ["dist"]}}),
+    )
+    .await?;
+    emit(
+        json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": stored,
+        "data": {"tag": "v4", "assets": ["missing"]}}),
     )
     .await?;
     let fork = f.fork.clone();
@@ -654,14 +675,17 @@ async fn release_emits_create_releases_and_upload_job_artifacts() -> Result<()> 
     let mut follower = f.follower()?;
     while follower.step(Duration::ZERO).await? > 0 {}
     let releases = f.forge.releases.lock().unwrap().clone();
-    assert_eq!(releases.len(), 1, "{releases:?}");
-    assert_eq!(releases[0]["tag_name"], "v1");
+    let tags: Vec<_> = releases
+        .iter()
+        .map(|release| &release["tag_name"])
+        .collect();
+    assert_eq!(tags, ["v1", "v3"], "{releases:?}");
     assert_eq!(releases[0]["body"], "notes");
     assert_eq!(releases[0]["target_commitish"], f.head);
     let assets = f.forge.assets.lock().unwrap().clone();
-    assert_eq!(assets.len(), 1);
-    assert_eq!(assets[0].0, "7:true");
-    assert!(assets[0].1 > 4096);
+    let names: Vec<_> = assets.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["7:publish.tar", "7:dist.tar", "7:dist.tar"]);
+    assert!(assets.iter().all(|(_, size)| *size > 4096));
     Ok(())
 }
 

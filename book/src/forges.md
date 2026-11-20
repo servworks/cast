@@ -9,7 +9,7 @@ program, shipped in the same package, that connects them through the generic
 - it follows the [event feed](reference.md#event-feed) and writes commit
   statuses: an aggregate `muros` status per run and `muros/JOB` per CI job;
 - it acts on `release` [emits](integrations.md#emits): it creates a release
-  and can upload the job's artifact archive to it.
+  and can attach the job's artifacts to it.
 
 Polling keeps working without it. Your own service can replace it, using the
 same API.
@@ -133,9 +133,10 @@ step.emit("release", { tag = "v1.2.0", body = "notes", assets = true })
 ```
 
 and succeeds makes muros-forge create release `v1.2.0` at the run's commit.
-`name`, `draft` and `prerelease` are optional. With `assets = true`, the job's
-artifact archive is uploaded as `JOB.tar`. Emits from untrusted runs are
-refused, and other emit kinds are ignored.
+`name`, `draft` and `prerelease` are optional. With `assets = true`, each of
+the job's artifacts is attached as `NAME.tar`; `assets = { "dist" }` attaches
+only the listed ones, and an unknown name prevents the release. Emits from
+untrusted runs are refused, and other emit kinds are ignored.
 
 ## Badges
 

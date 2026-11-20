@@ -191,15 +191,6 @@ fn program(kind: &str, value: Json) -> Result<Program> {
     }
 }
 
-fn artifact_name(name: &str) -> Result<()> {
-    crate::repo_config::validate_recipe_name(name)?;
-    ensure!(
-        !name.starts_with(['.', '-']),
-        "artifact names must not start with . or -"
-    );
-    Ok(())
-}
-
 fn patterns(value: Json) -> Result<Vec<String>> {
     let patterns = match value {
         Json::String(pattern) => vec![pattern],
@@ -329,7 +320,7 @@ pub fn run(job: Job, step: Step, host: Rc<dyn Host>) -> Result<()> {
             "artifact",
             native_callback(ctx, move |ctx, _, mut stack| {
                 let (name, list) = stack.consume::<(String, Value)>(ctx)?;
-                artifact_name(&name).map_err(fail)?;
+                crate::artifacts::validate_name(&name).map_err(fail)?;
                 let list = patterns(value::to_json(ctx, list).map_err(fail)?).map_err(fail)?;
                 artifacts.artifact(&name, &list).map_err(fail)?;
                 stack.clear();

@@ -8,7 +8,7 @@ use axum::{
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
 use serde::Deserialize;
 
-use super::{Error, elapsed, render, time};
+use super::{Error, elapsed, render, size, time};
 use crate::{
     AppState,
     access::Identity,
@@ -168,6 +168,12 @@ struct JobRow {
     warnings: String,
     publications: Vec<publish_queue::Model>,
     source: Option<job_reuse::Model>,
+    artifacts: Vec<ArtifactLink>,
+}
+
+struct ArtifactLink {
+    name: String,
+    size: String,
 }
 
 #[derive(Template)]
@@ -239,6 +245,15 @@ pub async fn run(
                 .unwrap_or_default(),
             publications: publications.remove(&job.id).unwrap_or_default(),
             source: sources.remove(&job.id),
+            artifacts: crate::ci::job_name(&job.attr)
+                .map(|name| crate::ci::artifact_index(&state, &job.run_id, name))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|artifact| ArtifactLink {
+                    size: size(artifact.size),
+                    name: artifact.name,
+                })
+                .collect(),
             job,
         })
         .collect();

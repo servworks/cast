@@ -20,7 +20,7 @@ pub enum Frame {
         environment: String,
         timeout_seconds: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        inputs: Vec<String>,
+        inputs: Vec<Input>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         artifacts: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -43,11 +43,34 @@ pub enum Frame {
     Emit {
         event: String,
     },
-    Artifact,
+    Artifact {
+        name: String,
+    },
     Result {
         code: Option<i32>,
         error: Option<String>,
     },
+}
+
+/// One artifact of a needed job; `artifact` is `None` for the job's declared files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    pub job: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+}
+
+impl Input {
+    pub fn directory(&self) -> Result<std::path::PathBuf> {
+        crate::repo_config::validate_recipe_name(&self.job)?;
+        let mut path = std::path::Path::new(".muros/needs").join(&self.job);
+        if let Some(name) = &self.artifact {
+            crate::artifacts::validate_name(name)?;
+            path.push(name);
+        }
+        Ok(path)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -26,7 +26,8 @@ muros builder probe-jobs NAME
 muros run list [OWNER/NAME] [--branch BRANCH] [--all]
 muros run show|watch|restart|cancel RUN_ID
 muros run manifests RUN_ID
-muros job artifact JOB_ID [--output FILE]
+muros artifact list JOB_ID
+muros artifact get JOB_ID NAME [--output FILE]
 muros job restart JOB_ID
 muros job attempts JOB_ID
 muros job observations ATTEMPT_ID [--after SEQUENCE] [--limit 1000]
@@ -99,7 +100,8 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/publications/{id}/retry` | POST requeue a failed publication |
 | `/jobs/{id}/log`, `/runs/{id}/log` | GET raw build/evaluation logs, streamed frame by frame |
 | `/jobs/{id}/log/stream`, `/runs/{id}/log/stream` | GET SSE build/evaluation logs |
-| `/jobs/{id}/artifact` | GET a CI job's artifact archive |
+| `/jobs/{id}/artifacts` | GET a CI job's artifacts: `name` and `size` |
+| `/jobs/{id}/artifacts/{name}` | GET one artifact as a tar archive |
 | `/repos/{owner}/{name}/dispatch` | POST start a default-branch run with `muros.input` values (control) |
 | `/repos/{owner}/{name}/triggers` | POST a push or tag hint from an [integration](integrations.md) (control) |
 | `/repos/{owner}/{name}/caches` | GET, PUT the caches a repository may publish to (admin) |
@@ -176,7 +178,9 @@ hook capacity. Do not interpret HTTP health as a successful remote build.
   | `job.started` | a CI job was handed to a worker | `job`, `job_id`, `worker` |
   | `job.finished` | a CI job ended | `job`, `job_id`, `status`, `error` |
   | `run.finished` | the run ended | `status` (`succeeded`, `failed`, `cancelled`), `error` |
-  | `emit` | a job that called `step.emit` succeeded | `job`, `event`, `data` |
+  | `emit` | a job that called `step.emit` succeeded | `job`, `job_id`, `event`, `data`, `artifacts` |
 
 - `emit` events come from [`step.emit`](recipes.md#run-functions). Muros
   doesn't interpret them; an integration acts on the kinds it knows.
+  `artifacts` lists the job's stored artifacts (`name`, `size`); download one
+  from `/api/v1/jobs/{job_id}/artifacts/{name}`.

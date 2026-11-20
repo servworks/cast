@@ -743,3 +743,56 @@ async fn interrupted_jobs_offer_restart_while_their_run_is_open() -> Result<()> 
     assert!(page.contains(form), "{page}");
     Ok(())
 }
+
+#[tokio::test]
+async fn ci_jobs_list_link_and_serve_named_artifacts() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let mut row: job::ActiveModel = job::Entity::find_by_id("job")
+        .one(&fixture.state.db)
+        .await?
+        .unwrap()
+        .into();
+    row.attr = Set("@job::deploy".into());
+    row.update(&fixture.state.db).await?;
+    let missing = fixture
+        .request("GET", "/api/v1/jobs/job/artifacts", &[], &[])
+        .await?;
+    assert_eq!(body(missing).await?, "[]");
+    let archive = muros_server::ci::artifact_file(&fixture.state, "run", "deploy", "dist");
+    let directory = archive.parent().unwrap();
+    std::fs::create_dir_all(directory)?;
+    std::fs::write(&archive, vec![7u8; 2048])?;
+    std::fs::write(
+        directory.join("index.json"),
+        r#"[{"name":"dist","size":2048},{"name":"gone","size":1}]"#,
+    )?;
+    let listed: serde_json::Value = serde_json::from_str(
+        &body(
+            fixture
+                .request("GET", "/api/v1/jobs/job/artifacts", &[], &[])
+                .await?,
+        )
+        .await?,
+    )?;
+    assert_eq!(listed, json!([{"name": "dist", "size": 2048}]));
+    let download = fixture
+        .request("GET", "/api/v1/jobs/job/artifacts/dist", &[], &[])
+        .await?;
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        download.headers()["content-disposition"],
+        "attachment; filename=\"dist.tar\""
+    );
+    assert_eq!(body(download).await?.len(), 2048);
+    for name in ["gone", "index", "..", "deploy"] {
+        let path = format!("/api/v1/jobs/job/artifacts/{name}");
+        let response = fixture.request("GET", &path, &[], &[]).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{name}");
+    }
+    let page = body(fixture.request("GET", "/runs/run", &[], &[]).await?).await?;
+    assert!(
+        page.contains("href=\"/api/v1/jobs/job/artifacts/dist\" download>dist</a> (2.0 KiB)"),
+        "{page}"
+    );
+    Ok(())
+}

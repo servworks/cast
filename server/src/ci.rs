@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use muros::{
+    artifacts::Artifact,
     job_protocol::{self, Frame, LuaJob, Need},
     jobs::JobSpec,
     repo_config::RepoConfig,
@@ -29,14 +30,154 @@ use crate::{
 };
 
 const SOURCE_CHUNK: usize = 512 * 1024;
-const ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const INDEX: &str = "index.json";
 
 pub fn artifacts_directory(state: &AppState, run: &str) -> PathBuf {
     state.config.state.path.join("artifacts").join(run)
 }
 
-pub fn artifact_path(state: &AppState, run: &str, job: &str) -> PathBuf {
-    artifacts_directory(state, run).join(format!("{job}.tar"))
+pub fn job_artifacts(state: &AppState, run: &str, job: &str) -> PathBuf {
+    artifacts_directory(state, run).join(job)
+}
+
+pub fn artifact_file(state: &AppState, run: &str, job: &str, name: &str) -> PathBuf {
+    job_artifacts(state, run, job).join(muros::artifacts::file_name(name))
+}
+
+/// The stored artifacts of a job whose files still exist; empty when there are none.
+pub fn artifact_index(state: &AppState, run: &str, job: &str) -> Vec<Artifact> {
+    let directory = job_artifacts(state, run, job);
+    std::fs::read(directory.join(INDEX))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<Artifact>>(&bytes).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|artifact| {
+            directory
+                .join(muros::artifacts::file_name(&artifact.name))
+                .is_file()
+        })
+        .collect()
+}
+
+fn write_index(directory: &std::path::Path, artifacts: &[Artifact]) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::Write::write_all(&mut file, &serde_json::to_vec(artifacts)?)?;
+    file.persist(directory.join(INDEX))?;
+    Ok(())
+}
+
+fn run_artifact_bytes(state: &AppState, run: &str, except: &str) -> u64 {
+    let Ok(entries) = std::fs::read_dir(artifacts_directory(state, run)) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir() && entry.file_name() != except)
+        .map(|entry| {
+            artifact_index(state, run, &entry.file_name().to_string_lossy())
+                .iter()
+                .map(|artifact| artifact.size)
+                .sum::<u64>()
+        })
+        .sum()
+}
+
+struct Upload {
+    name: String,
+    file: tempfile::NamedTempFile,
+    size: u64,
+}
+
+struct Uploads {
+    run: String,
+    job: String,
+    directory: PathBuf,
+    stored: Vec<Artifact>,
+    current: Option<Upload>,
+    others: u64,
+}
+
+impl Uploads {
+    fn new(state: &AppState, run: &str, job: &str) -> Result<Self> {
+        let directory = job_artifacts(state, run, job);
+        match std::fs::remove_dir_all(&directory) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        Ok(Self {
+            run: run.into(),
+            job: job.into(),
+            directory,
+            stored: Vec::new(),
+            current: None,
+            others: 0,
+        })
+    }
+
+    /// Appends a chunk; an empty chunk stores the artifact and returns it.
+    fn chunk(&mut self, state: &AppState, name: String, bytes: &[u8]) -> Result<Option<Artifact>> {
+        use std::io::Write;
+        ensure!(
+            self.current
+                .as_ref()
+                .is_none_or(|upload| upload.name == name),
+            "artifact {name} interleaves with another upload"
+        );
+        if bytes.is_empty() {
+            let upload = self
+                .current
+                .take()
+                .with_context(|| format!("artifact {name} is empty"))?;
+            upload
+                .file
+                .persist(self.directory.join(muros::artifacts::file_name(&name)))?;
+            let artifact = Artifact {
+                name,
+                size: upload.size,
+            };
+            self.stored.push(artifact.clone());
+            write_index(&self.directory, &self.stored)?;
+            return Ok(Some(artifact));
+        }
+        if self.current.is_none() {
+            if name != self.job {
+                muros::artifacts::validate_name(&name)?;
+            }
+            ensure!(
+                !self.stored.iter().any(|artifact| artifact.name == name),
+                "artifact {name} was uploaded twice"
+            );
+            ensure!(
+                self.stored.len() <= muros::artifacts::COUNT,
+                "a job may store at most {} artifacts",
+                muros::artifacts::COUNT + 1
+            );
+            std::fs::create_dir_all(&self.directory)?;
+            self.others = run_artifact_bytes(state, &self.run, &self.job);
+            self.current = Some(Upload {
+                name: name.clone(),
+                file: tempfile::NamedTempFile::new_in(&self.directory)?,
+                size: 0,
+            });
+        }
+        let limits = &state.config.artifacts;
+        let upload = self.current.as_mut().expect("artifact upload");
+        upload.size += bytes.len() as u64;
+        ensure!(
+            upload.size <= limits.max_bytes()?,
+            "artifact {name} exceeds artifacts.max-size ({})",
+            limits.max_size
+        );
+        let stored: u64 = self.stored.iter().map(|artifact| artifact.size).sum();
+        ensure!(
+            self.others + stored + upload.size <= limits.max_run_bytes()?,
+            "the run's artifacts exceed artifacts.max-run-size ({})",
+            limits.max_run_size
+        );
+        upload.file.write_all(bytes)?;
+        Ok(None)
+    }
 }
 
 struct Stop {
@@ -1034,18 +1175,28 @@ async fn session(
             .await;
         bytes
     });
-    let inputs: Vec<(String, PathBuf)> = spec
+    let inputs: Vec<(job_protocol::Input, PathBuf)> = spec
         .needs
         .iter()
-        .map(|need| (need.clone(), artifact_path(state, &parent.id, need)))
-        .filter(|(_, path)| path.is_file())
+        .flat_map(|need| {
+            artifact_index(state, &parent.id, need)
+                .into_iter()
+                .map(|artifact| {
+                    let path = artifact_file(state, &parent.id, need, &artifact.name);
+                    let input = job_protocol::Input {
+                        job: need.clone(),
+                        artifact: (artifact.name != *need).then_some(artifact.name),
+                    };
+                    (input, path)
+                })
+        })
         .collect();
     let spec_frame = Frame::Spec {
         version: job_protocol::VERSION,
         job: spec.name.clone(),
         environment: environment.clone(),
         timeout_seconds: spec.timeout_seconds,
-        inputs: inputs.iter().map(|(name, _)| name.clone()).collect(),
+        inputs: inputs.iter().map(|(input, _)| input.clone()).collect(),
         artifacts: spec.artifacts.clone(),
         lua: spec.function,
         base: base.is_some(),
@@ -1087,9 +1238,7 @@ async fn session(
         }
         Ok::<_, anyhow::Error>(input)
     };
-    let target = artifact_path(state, &parent.id, &spec.name);
-    let _ = tokio::fs::remove_file(&target).await;
-    let mut upload: Option<(tempfile::NamedTempFile, u64)> = None;
+    let mut uploads = Uploads::new(state, &parent.id, &spec.name)?;
     let mut outputs = BTreeMap::<String, String>::new();
     let mut output_bytes = 0;
     let mut emits = Vec::<(String, serde_json::Value)>::new();
@@ -1124,22 +1273,11 @@ async fn session(
                     let data: serde_json::Value = serde_json::from_slice(&data).context("emit data is not JSON")?;
                     emits.push((event, data));
                 }
-                Some((Frame::Artifact, bytes)) if bytes.is_empty() => {
-                    let (file, size) = upload.take().context("empty artifact")?;
-                    file.persist(&target)?;
-                    capture.append(format!("[muros: stored a {size}-byte artifact]\n").into_bytes()).await?;
-                }
-                Some((Frame::Artifact, bytes)) => {
-                    use std::io::Write;
-                    if upload.is_none() {
-                        let directory = target.parent().context("artifact directory")?;
-                        tokio::fs::create_dir_all(directory).await?;
-                        upload = Some((tempfile::NamedTempFile::new_in(directory)?, 0));
+                Some((Frame::Artifact { name }, bytes)) => {
+                    if let Some(artifact) = uploads.chunk(state, name, &bytes)? {
+                        let note = format!("[muros: stored artifact {} ({} bytes)]\n", artifact.name, artifact.size);
+                        capture.append(note.into_bytes()).await?;
                     }
-                    let (file, size) = upload.as_mut().expect("artifact upload");
-                    *size += bytes.len() as u64;
-                    ensure!(*size <= ARTIFACT_BYTES, "the artifact exceeds {ARTIFACT_BYTES} bytes");
-                    file.write_all(&bytes)?;
                 }
                 Some((Frame::Result { code, error }, _)) => {
                     let rest = masker.finish();
@@ -1180,6 +1318,7 @@ async fn session(
             fields.insert("job_id".into(), serde_json::json!(job_id));
             fields.insert("event".into(), serde_json::json!(event));
             fields.insert("data".into(), data);
+            fields.insert("artifacts".into(), serde_json::to_value(&uploads.stored)?);
             crate::feed::append(state, &parent, "emit", fields).await?;
         }
     }

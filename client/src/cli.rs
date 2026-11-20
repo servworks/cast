@@ -40,6 +40,11 @@ pub enum Command {
         #[command(subcommand)]
         command: JobCommand,
     },
+    #[command(about = "List or download a CI job's artifacts")]
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactCommand,
+    },
     Log {
         id: String,
         #[arg(long)]
@@ -153,12 +158,6 @@ pub enum RunCommand {
 
 #[derive(Subcommand)]
 pub enum JobCommand {
-    #[command(about = "Download a CI job's artifact archive")]
-    Artifact {
-        id: String,
-        #[arg(long, short, help = "Write to this file instead of stdout")]
-        output: Option<PathBuf>,
-    },
     #[command(about = "Requeue one job of a finished run, or an interrupted CI job")]
     Restart {
         id: String,
@@ -172,6 +171,19 @@ pub enum JobCommand {
         after: i64,
         #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=1000))]
         limit: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ArtifactCommand {
+    #[command(about = "List a job's artifacts")]
+    List { job: String },
+    #[command(about = "Download one artifact as a tar archive")]
+    Get {
+        job: String,
+        name: String,
+        #[arg(long, short, help = "Write to this file instead of stdout")]
+        output: Option<PathBuf>,
     },
 }
 

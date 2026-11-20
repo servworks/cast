@@ -1,4 +1,5 @@
 pub mod api;
+pub mod artifacts;
 pub mod build;
 pub mod builder;
 pub mod cgroup;

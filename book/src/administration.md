@@ -114,6 +114,13 @@ An hourly pass deletes history so the database and `state/logs` stay bounded.
   A log is only removed once it is sealed, so live logs are safe.
 - `feed-age` (default `14d`): [event feed](reference.md#event-feed) entries
   older than this are deleted, except the newest one, so cursors keep working.
+- `artifact-age` (default `30d`): the artifacts of CI jobs in runs that
+  finished longer ago are deleted, even when the run itself is kept. Job
+  outputs stay. `0s` keeps artifacts as long as their run.
+
+`[artifacts]` bounds what jobs store: `max-size` (default `2GiB`) per artifact
+and `max-run-size` (default `10GiB`) for all artifacts of one run. A job that
+exceeds either fails.
 
 `murosadm gc --dry-run` prints what a pass would delete; `murosadm gc` runs one.
 

@@ -89,5 +89,5 @@ and deduplicates by `seq`, because delivery is at least once.
 A job calls `step.emit("release", { tag = "v1.2.0" })`. When the job succeeds,
 the message appears in the feed as an `emit` event with the job's name. The
 integration decides what `release` means and does it with its own credentials.
-Artifacts named in the data can be downloaded with
-`GET /api/v1/jobs/{job_id}/artifact`.
+The event lists the job's artifacts in `artifacts`; download one with
+`GET /api/v1/jobs/{job_id}/artifacts/{name}`.

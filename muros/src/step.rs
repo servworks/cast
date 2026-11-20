@@ -223,9 +223,8 @@ async fn run(
     } else {
         source.clone()
     };
-    for name in &inputs {
-        crate::repo_config::validate_recipe_name(name)?;
-        let target = source.join(".muros/needs").join(name);
+    for needed in &inputs {
+        let target = source.join(needed.directory()?);
         tokio::fs::create_dir_all(&target).await?;
         receive(input, &environment, workspace, &target, Frame::Input).await?;
     }
@@ -242,7 +241,7 @@ async fn run(
     let code = match context {
         Some(context) => {
             let session = Session {
-                job,
+                job: job.clone(),
                 config_root,
                 environment: environment.clone(),
                 workspace: workspace.to_owned(),
@@ -270,18 +269,8 @@ async fn run(
     {
         save(output, caches, cache, &environment, workspace).await?;
     }
-    let staged = workspace.join("upload");
-    let has_staged = std::fs::read_dir(&staged)?.next().is_some();
-    if code == Some(0) && (!artifacts.is_empty() || has_staged) {
-        upload(
-            output,
-            &environment,
-            workspace,
-            &source,
-            &artifacts,
-            &staged,
-        )
-        .await?;
+    if code == Some(0) {
+        upload(output, &environment, workspace, &job, &artifacts).await?;
     }
     Ok(code)
 }
@@ -517,6 +506,7 @@ struct Session {
 }
 
 struct Worker {
+    job: String,
     environment: PathBuf,
     workspace: PathBuf,
     secrets: BTreeMap<String, String>,
@@ -681,7 +671,18 @@ impl runtime::Host for Worker {
     }
 
     fn artifact(&self, name: &str, patterns: &[String]) -> Result<()> {
-        let target = self.workspace.join("upload").join(name);
+        crate::artifacts::validate_name(name)?;
+        ensure!(
+            name != self.job,
+            "step.artifact {name}: the job's own name is reserved for its declared artifacts"
+        );
+        let upload = self.workspace.join("upload");
+        let target = upload.join(name);
+        ensure!(
+            target.is_dir() || std::fs::read_dir(&upload)?.count() < crate::artifacts::COUNT,
+            "a job may create at most {} named artifacts",
+            crate::artifacts::COUNT
+        );
         std::fs::create_dir_all(&target)?;
         let mut args = vec![target.to_string_lossy().into_owned()];
         args.extend(patterns.iter().cloned());
@@ -751,6 +752,7 @@ async fn lua_job(
                 .into_owned(),
         };
         let host = Rc::new(Worker {
+            job: session.job,
             environment: session.environment,
             workspace: session.workspace,
             secrets: session.secrets,
@@ -851,26 +853,51 @@ pub fn validate_pattern(pattern: &str) -> Result<()> {
     Ok(())
 }
 
-const ARCHIVE: &str = "shopt -s globstar nullglob; cd \"$2\"; args=(-C \"$2\"); count=0; \
-for pattern in \"${@:4}\"; do for file in $pattern; do args+=(\"--add-file=$file\"); count=$((count + 1)); done; done; \
-if [ $# -ge 4 ] && [ $count -eq 0 ]; then echo 'no files match the artifact patterns' >&2; exit 1; fi; \
-cd \"$3\"; staged=(*); if [ ${#staged[@]} -gt 0 ]; then args+=(-C \"$3\"); for entry in \"${staged[@]}\"; do args+=(\"--add-file=$entry\"); done; fi; \
+const DECLARED: &str = "shopt -s globstar nullglob; cd \"$2\"; args=(); \
+for pattern in \"${@:3}\"; do for file in $pattern; do args+=(\"--add-file=$file\"); done; done; \
+if [ ${#args[@]} -eq 0 ]; then echo 'no files match the artifact patterns' >&2; exit 1; fi; \
 exec tar -c \"${args[@]}\"";
+
+const STAGED: &str = "shopt -s dotglob nullglob; cd \"$2\"; args=(); \
+for entry in *; do args+=(\"--add-file=$entry\"); done; exec tar -c -T /dev/null \"${args[@]}\"";
 
 async fn upload(
     output: &mut (impl AsyncWrite + Unpin),
     environment: &Path,
     workspace: &Path,
-    source: &Path,
+    job: &str,
     patterns: &[String],
-    staged: &Path,
 ) -> Result<()> {
-    for pattern in patterns {
-        validate_pattern(pattern)?;
+    if !patterns.is_empty() {
+        for pattern in patterns {
+            validate_pattern(pattern)?;
+        }
+        let source = workspace.join("source");
+        let mut args: Vec<&Path> = vec![&source];
+        args.extend(patterns.iter().map(Path::new));
+        stream(output, environment, workspace, job, DECLARED, &args).await?;
     }
-    let mut args: Vec<&Path> = vec![source, staged];
-    args.extend(patterns.iter().map(Path::new));
-    let mut archive = command(environment, workspace, ARCHIVE, &args).spawn()?;
+    let mut staged: Vec<_> = std::fs::read_dir(workspace.join("upload"))?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<_>>()?;
+    staged.sort();
+    for name in staged {
+        let directory = workspace.join("upload").join(&name);
+        stream(output, environment, workspace, &name, STAGED, &[&directory]).await?;
+    }
+    Ok(())
+}
+
+async fn stream(
+    output: &mut (impl AsyncWrite + Unpin),
+    environment: &Path,
+    workspace: &Path,
+    name: &str,
+    script: &str,
+    args: &[&Path],
+) -> Result<()> {
+    let frame = Frame::Artifact { name: name.into() };
+    let mut archive = command(environment, workspace, script, args).spawn()?;
     drop(archive.stdin.take());
     let mut stdout = archive.stdout.take().context("artifact stdout")?;
     let mut chunk = vec![0; job_protocol::PAYLOAD_LIMIT];
@@ -879,15 +906,15 @@ async fn upload(
         if count == 0 {
             break;
         }
-        job_protocol::write(output, &Frame::Artifact, &chunk[..count]).await?;
+        job_protocol::write(output, &frame, &chunk[..count]).await?;
     }
     let finished = archive.wait_with_output().await?;
     ensure!(
         finished.status.success(),
-        "collecting artifacts failed: {}",
+        "collecting artifact {name} failed: {}",
         String::from_utf8_lossy(&finished.stderr)
     );
-    job_protocol::write(output, &Frame::Artifact, b"").await
+    job_protocol::write(output, &frame, b"").await
 }
 
 #[cfg(test)]
@@ -904,7 +931,7 @@ mod tests {
     struct Ran {
         logs: Vec<u8>,
         result: Frame,
-        artifact: Vec<u8>,
+        artifacts: BTreeMap<String, Vec<u8>>,
         outputs: Vec<(String, String)>,
         emits: Vec<(String, Json)>,
     }
@@ -987,7 +1014,7 @@ mod tests {
         let mut ran = Ran {
             logs: Vec::new(),
             result: Frame::Cancel,
-            artifact: Vec::new(),
+            artifacts: BTreeMap::new(),
             outputs: Vec::new(),
             emits: Vec::new(),
         };
@@ -995,7 +1022,7 @@ mod tests {
             let (frame, payload) = job_protocol::read(&mut server).await?.context("closed")?;
             match frame {
                 Frame::Log => ran.logs.extend(payload),
-                Frame::Artifact => ran.artifact.extend(payload),
+                Frame::Artifact { name } => ran.artifacts.entry(name).or_default().extend(payload),
                 Frame::Output { key } => ran.outputs.push((key, String::from_utf8(payload)?)),
                 Frame::Emit { event } => ran.emits.push((event, serde_json::from_slice(&payload)?)),
                 result @ Frame::Result { .. } => {
@@ -1038,9 +1065,10 @@ mod tests {
                 error: None
             }
         );
-        assert_eq!(listing(&ran.artifact)?, ["input.txt"]);
+        assert_eq!(ran.artifacts.len(), 1);
+        assert_eq!(listing(&ran.artifacts["test"])?, ["input.txt"]);
         let ran = session("false; echo unreachable", 30, &[], None).await?;
-        assert!(ran.artifact.is_empty());
+        assert!(ran.artifacts.is_empty());
         assert_eq!(
             ran.result,
             Frame::Result {
@@ -1148,10 +1176,9 @@ muros.job {
             ran.emits,
             [("release".to_owned(), serde_json::json!({"tag": "v1"}))]
         );
-        assert_eq!(
-            listing(&ran.artifact)?,
-            ["dist/", "dist/input.txt", "input.txt"]
-        );
+        assert_eq!(ran.artifacts.keys().collect::<Vec<_>>(), ["dist", "test"]);
+        assert_eq!(listing(&ran.artifacts["test"])?, ["input.txt"]);
+        assert_eq!(listing(&ran.artifacts["dist"])?, ["input.txt"]);
 
         let files = [(".muros.lua", LUA), ("fail", "")];
         let ran = session("", 30, &files, Some(planned(&files)?)).await?;
@@ -1165,7 +1192,7 @@ muros.job {
             error.contains(".muros.lua:") && error.contains("step.sh exited with code 1"),
             "{error}"
         );
-        assert!(ran.artifact.is_empty());
+        assert!(ran.artifacts.is_empty());
 
         let mut changed = planned(&files)?;
         changed.digest = "0".repeat(64);

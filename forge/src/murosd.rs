@@ -114,9 +114,10 @@ impl Murosd {
         }
     }
 
-    pub async fn artifact(&self, job: &str, target: &std::path::Path) -> Result<u64> {
+    pub async fn artifact(&self, job: &str, name: &str, target: &std::path::Path) -> Result<u64> {
         use tokio::io::AsyncWriteExt;
-        let path = format!("jobs/{job}/artifact");
+        muros::repo_config::validate_recipe_name(name)?;
+        let path = format!("jobs/{job}/artifacts/{name}");
         let mut response = self
             .request(reqwest::Method::GET, &path)
             .await?

@@ -323,7 +323,7 @@ job lifecycle events, and `step.emit` lets a job ask the integration to act.
 `muros-forge`, shipped in the same package and as `services.muros-forge`, is
 the reference integration: signed Gitea/GitHub push webhooks become triggers,
 the feed becomes an aggregate `muros` commit status plus `muros/JOB` per CI
-job, and `release` emits create releases with the job's artifact archive. See
+job, and `release` emits create releases with the job's artifacts. See
 [Forges](book/src/forges.md). Polling needs no integration at all.
 
 `GET /badge/{owner}/{name}.svg` returns the latest default-branch build state;

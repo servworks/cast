@@ -273,10 +273,12 @@ async fn source(root: &Path) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+type Finished = (Need, Vec<(String, PathBuf)>);
+
 struct Ran {
     code: Option<i32>,
     outputs: BTreeMap<String, String>,
-    artifact: Option<PathBuf>,
+    artifacts: Vec<(String, PathBuf)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,7 +287,7 @@ async fn run_job(
     environment: &str,
     context: &RunContext,
     tree: &[u8],
-    needs: &BTreeMap<String, (Need, Option<PathBuf>)>,
+    needs: &BTreeMap<String, Finished>,
     recipes: &BTreeMap<String, Value>,
     secrets: &BTreeMap<String, String>,
     scratch: &Path,
@@ -295,10 +297,19 @@ async fn run_job(
     let mut child = step_command(workspace.path(), sandbox)?.spawn()?;
     let mut input = child.stdin.take().context("step stdin")?;
     let mut output = child.stdout.take().context("step stdout")?;
-    let inputs: Vec<(&String, &PathBuf)> = job
+    let inputs: Vec<(job_protocol::Input, &PathBuf)> = job
         .needs
         .iter()
-        .filter_map(|name| Some((name, needs.get(name)?.1.as_ref()?)))
+        .filter_map(|need| Some((need, &needs.get(need)?.1)))
+        .flat_map(|(need, artifacts)| {
+            artifacts.iter().map(move |(name, path)| {
+                let input = job_protocol::Input {
+                    job: need.clone(),
+                    artifact: (name != need).then(|| name.clone()),
+                };
+                (input, path)
+            })
+        })
         .collect();
     let granted: BTreeMap<_, _> = job
         .secrets
@@ -315,7 +326,7 @@ async fn run_job(
         job: job.name.clone(),
         environment: environment.into(),
         timeout_seconds: job.timeout_seconds,
-        inputs: inputs.iter().map(|(name, _)| (*name).clone()).collect(),
+        inputs: inputs.iter().map(|(input, _)| input.clone()).collect(),
         artifacts: job.artifacts.clone(),
         lua: job.function,
         base: false,
@@ -365,8 +376,9 @@ async fn run_job(
         job_protocol::write(&mut input, &Frame::Input, b"").await?;
     }
     let mut outputs = BTreeMap::new();
-    let mut artifact: Option<(PathBuf, tokio::fs::File)> = None;
-    let mut stored = None;
+    let mut artifact: Option<(String, PathBuf, tokio::fs::File)> = None;
+    let mut stored = Vec::new();
+    let directory = scratch.join(&job.name);
     let mut stdout = tokio::io::stdout();
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
@@ -384,15 +396,24 @@ async fn run_job(
                     let data: Value = serde_json::from_slice(&data)?;
                     eprintln!("[muros: emit {event} {data}]");
                 }
-                (Frame::Artifact, bytes) if bytes.is_empty() => {
-                    stored = artifact.take().map(|(path, _)| path);
+                (Frame::Artifact { name }, bytes) if bytes.is_empty() => {
+                    let (current, path, mut file) = artifact.take().context("empty artifact")?;
+                    ensure!(current == name, "artifact {name} interleaves with {current}");
+                    file.flush().await?;
+                    stored.push((name, path));
                 }
-                (Frame::Artifact, bytes) => {
+                (Frame::Artifact { name }, bytes) => {
                     if artifact.is_none() {
-                        let path = scratch.join(format!("{}.tar", job.name));
-                        artifact = Some((path.clone(), tokio::fs::File::create(&path).await?));
+                        if name != job.name {
+                            muros::artifacts::validate_name(&name)?;
+                        }
+                        tokio::fs::create_dir_all(&directory).await?;
+                        let path = directory.join(muros::artifacts::file_name(&name));
+                        artifact = Some((name.clone(), path.clone(), tokio::fs::File::create(&path).await?));
                     }
-                    artifact.as_mut().expect("artifact file").1.write_all(&bytes).await?;
+                    let (current, _, file) = artifact.as_mut().expect("artifact file");
+                    ensure!(*current == name, "artifact {name} interleaves with {current}");
+                    file.write_all(&bytes).await?;
                 }
                 (Frame::Result { code, error }, _) => {
                     if let Some(error) = error {
@@ -412,7 +433,7 @@ async fn run_job(
     Ok(Ran {
         code,
         outputs,
-        artifact: stored,
+        artifacts: stored,
     })
 }
 
@@ -427,7 +448,7 @@ pub async fn exec(options: Options) -> Result<u8> {
     let config = report.config()?;
     let jobs = config.jobs.clone().unwrap_or_default();
     let (ordered, recipe_needs) = order(&jobs, &options.job, options.only)?;
-    let mut finished: BTreeMap<String, (Need, Option<PathBuf>)> = BTreeMap::new();
+    let mut finished: BTreeMap<String, Finished> = BTreeMap::new();
     let mut recipes = BTreeMap::<String, Value>::new();
     for name in recipe_needs {
         let built = recipe(&root, &config, &name).await?;
@@ -446,7 +467,7 @@ pub async fn exec(options: Options) -> Result<u8> {
                     status: status.into(),
                     outputs: BTreeMap::new(),
                 },
-                None,
+                Vec::new(),
             ),
         );
     }
@@ -484,7 +505,7 @@ pub async fn exec(options: Options) -> Result<u8> {
                         status: status.into(),
                         outputs: BTreeMap::new(),
                     },
-                    None,
+                    Vec::new(),
                 ),
             );
             if status == "skipped" && job.name == options.job {
@@ -521,21 +542,20 @@ pub async fn exec(options: Options) -> Result<u8> {
                     status: status.into(),
                     outputs: ran.outputs,
                 },
-                ran.artifact,
+                ran.artifacts,
             ),
         );
     }
-    if let Some((_, Some(path))) = finished.get(&options.job) {
-        let target = root
-            .join(".muros-exec")
-            .join(format!("{}.tar", options.job));
-        std::fs::create_dir_all(target.parent().context("artifact directory")?)?;
-        std::fs::copy(path, &target)?;
-        eprintln!(
-            "[muros: artifacts of {} saved to {}]",
-            options.job,
-            target.display()
-        );
+    let target = root.join(".muros-exec").join(&options.job);
+    for (name, path) in finished
+        .get(&options.job)
+        .map(|(_, artifacts)| artifacts.as_slice())
+        .unwrap_or_default()
+    {
+        std::fs::create_dir_all(&target)?;
+        let saved = target.join(muros::artifacts::file_name(name));
+        std::fs::copy(path, &saved)?;
+        eprintln!("[muros: artifact {name} saved to {}]", saved.display());
     }
     Ok(result)
 }
