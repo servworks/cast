@@ -1113,7 +1113,7 @@ mod tests {
 
     #[tokio::test]
     async fn jobs_run_in_their_environment_and_report_exit_codes() -> Result<()> {
-        let ran = session("cat input.txt; echo \" $GREETING\"; echo oops >&2; test \"$TOKEN\" = value-of-token; test \"$(cat \"$MUROS_SECRETS/TOKEN\")\" = value-of-token; test \"$(stat -c %a \"$MUROS_SECRETS/TOKEN\")\" = 600", 30, &[], None).await?;
+        let ran = session("printf '%s %s\\n' \"$(cat input.txt)\" \"$GREETING\"; echo oops >&2; test \"$TOKEN\" = value-of-token; test \"$(cat \"$MUROS_SECRETS/TOKEN\")\" = value-of-token; test \"$(stat -c %a \"$MUROS_SECRETS/TOKEN\")\" = 600", 30, &[], None).await?;
         let text = String::from_utf8(ran.logs)?;
         assert!(
             text.contains("from-source from-env") && text.contains("oops"),
