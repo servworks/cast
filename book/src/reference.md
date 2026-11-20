@@ -111,7 +111,8 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/feed` | GET events after a cursor; see [the event feed](#event-feed) |
 | `/builders` | GET, POST create/replace |
 | `/builders/{name}` | DELETE |
-| `/builders/{name}/policy` | GET, PUT `{trusted, labels}`; only trusted workers receive secrets (admin) |
+| `/builders/{name}/policy` | GET `{trusted, labels, slots, job_probe}`, PUT `{trusted, labels, slots}`; only trusted workers receive secrets (admin) |
+| `/builders/{name}/job-probe` | POST run the job probe now and return its result (admin) |
 | `/builders/{name}/check`, `/builders/{name}/hostkey` | POST check/candidate |
 | `/builders/{name}/inspect` | POST read-only worker profile and host resource inspection (admin) |
 | `/builders/{name}/capabilities` | GET declared/verified capabilities (admin) |
