@@ -1,10 +1,10 @@
 { pkgs, limitBytes, maxAgeSeconds }:
 pkgs.writeShellApplication {
-  name = "muros-job-caches";
+  name = "muros-worker-caches";
   runtimeInputs = [ pkgs.coreutils pkgs.findutils pkgs.jq ];
   text = ''
-    root=''${MUROS_JOB_CACHES:-/var/cache/private/muros}
-    report=''${MUROS_JOB_CACHES_REPORT:-/var/lib/muros-job-caches/report.json}
+    root=''${MUROS_WORKER_CACHES:-/var/cache/private/muros}
+    report=''${MUROS_WORKER_CACHES_REPORT:-/var/lib/muros-worker-caches/report.json}
     limit=''${1:-${toString limitBytes}}
     age=''${2:-${toString maxAgeSeconds}}
     now=$(date +%s)

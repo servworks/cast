@@ -250,7 +250,7 @@ in pkgs.testers.runNixOSTest {
     scope = builder.succeed("ls /var/cache/private/muros").split()[0]
     entries = f"/var/cache/private/muros/{scope}"
     builder.succeed(f"mkdir -p {entries}/aged {entries}/huge && touch -d '20 days ago' {entries}/aged && truncate -s 200M {entries}/huge/blob && touch -d '1 day ago' {entries}/huge")
-    builder.succeed("systemctl start muros-job-caches.service")
+    builder.succeed("systemctl start muros-worker-caches.service")
     builder.succeed(f"test ! -e {entries}/aged && test ! -e {entries}/huge && ls -d {entries}/deps-*")
     inspected = api("POST", "builders/remote/inspect")
     caches = inspected["caches"]
