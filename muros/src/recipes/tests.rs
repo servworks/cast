@@ -304,7 +304,8 @@ fn path_escape_symlinks_and_file_bounds() -> Result<()> {
             "typed {path}"
         );
     }
-    assert!(files.glob("**")?.is_empty());
+    assert_eq!(files.glob("**")?, ["plain"]);
+    assert_eq!(files.glob("**")?, ["plain"]);
     std::fs::write(root.path().join("huge"), vec![b'x'; files::FILE_LIMIT + 1])?;
     assert!(files.read("huge").is_err());
     std::fs::write(root.path().join("binary"), [255])?;

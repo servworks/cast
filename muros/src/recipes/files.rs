@@ -171,7 +171,15 @@ impl Files {
         let pattern = glob::Pattern::new(pattern)?;
         let mut entries = Vec::new();
         let mut visited = 0;
-        Self::walk(self.root.try_clone()?, "", 0, &mut visited, &mut entries)?;
+        let fresh = openat(
+            Some(self.root.as_raw_fd()),
+            ".",
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        // Takes ownership of a second root descriptor with its own read position.
+        let root = unsafe { File::from_raw_fd(fresh) };
+        Self::walk(root, "", 0, &mut visited, &mut entries)?;
         entries.retain(|path| {
             pattern.matches_with(
                 path,
