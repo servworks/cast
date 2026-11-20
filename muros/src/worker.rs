@@ -81,6 +81,22 @@ impl WorkerProfile {
 pub struct WorkerInspection {
     pub profile: WorkerProfile,
     pub inventory: WorkerInventory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caches: Option<CacheReport>,
+}
+
+/// The job cache eviction pass a worker last ran; evicted counts cover that pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheReport {
+    pub schema_version: u32,
+    pub checked_at: i64,
+    pub bytes: u64,
+    pub entries: u64,
+    pub limit_bytes: u64,
+    pub max_age_seconds: u64,
+    pub evicted_entries: u64,
+    pub evicted_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +146,16 @@ impl WorkerInspection {
             ensure!(
                 inventory.memory_available_bytes.is_none(),
                 "worker memory total is missing"
+            );
+        }
+        if let Some(caches) = &self.caches {
+            ensure!(
+                caches.schema_version == 1,
+                "unsupported worker cache report schema"
+            );
+            ensure!(
+                caches.checked_at >= 0 && caches.entries <= 10_000_000,
+                "invalid worker cache report"
             );
         }
         Ok(())
@@ -236,6 +262,18 @@ mod tests {
                 "{key}"
             );
         }
+        let mut cached = serde_json::to_value(&report)?;
+        cached["caches"] = serde_json::json!({"schema_version": 1, "checked_at": 1, "bytes": 10,
+            "entries": 2, "limit_bytes": 100, "max_age_seconds": 60,
+            "evicted_entries": 1, "evicted_bytes": 5});
+        let parsed: WorkerInspection = serde_json::from_value(cached.clone())?;
+        parsed.validate()?;
+        assert_eq!(parsed.caches.as_ref().map(|caches| caches.entries), Some(2));
+        cached["caches"]["schema_version"] = serde_json::json!(2);
+        let unsupported: WorkerInspection = serde_json::from_value(cached.clone())?;
+        assert!(unsupported.validate().is_err());
+        cached["caches"]["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<WorkerInspection>(cached).is_err());
         report.inventory.memory_total_bytes = None;
         report.inventory.memory_available_bytes = None;
         report.inventory.kernel_os = "Unknown".into();

@@ -72,7 +72,7 @@ in pkgs.testers.runNixOSTest {
   nodes = {
     builder = { ... }: {
       imports = [ (import ./worker-node.nix { inherit keys; }) ];
-      services.muros-worker.jobs.enable = true;
+      services.muros-worker.jobs = { enable = true; cacheSize = "100M"; };
       nix.settings = { experimental-features = [ "nix-command" ]; substituters = pkgs.lib.mkForce [ ]; max-jobs = 2; };
       services.openssh.hostKeys = [ { type = "ed25519"; path = "/etc/ssh/test_host_key"; } ];
       systemd.tmpfiles.rules = [ "C /etc/ssh/test_host_key 0600 root root - ${keys.snakeOilEd25519PrivateKey}" ];
@@ -247,6 +247,14 @@ in pkgs.testers.runNixOSTest {
     events = [event for event in api("GET", "feed?limit=1000")["events"] if event["run"] == run["id"]]
     assert events and all(event["trusted"] is False for event in events), events
     assert any(event["kind"] == "run.finished" and event["change"]["id"] == "9" for event in events), events
+    scope = builder.succeed("ls /var/cache/private/muros").split()[0]
+    entries = f"/var/cache/private/muros/{scope}"
+    builder.succeed(f"mkdir -p {entries}/aged {entries}/huge && touch -d '20 days ago' {entries}/aged && truncate -s 200M {entries}/huge/blob && touch -d '1 day ago' {entries}/huge")
+    builder.succeed("systemctl start muros-job-caches.service")
+    builder.succeed(f"test ! -e {entries}/aged && test ! -e {entries}/huge && ls -d {entries}/deps-*")
+    inspected = api("POST", "builders/remote/inspect")
+    caches = inspected["caches"]
+    assert caches["evicted_entries"] == 2 and caches["entries"] >= 1 and caches["limit_bytes"] == 100 * 1024 * 1024, inspected
     print("MUROS_JOBS_OK")
   '';
 }

@@ -64,7 +64,7 @@ async fn inspect(
     Ok(Json(match inspection {
         Ok(report) => json!({
             "inspection_status": "available", "observed_at": crate::database::now(),
-            "profile": report.profile, "inventory": report.inventory,
+            "profile": report.profile, "inventory": report.inventory, "caches": report.caches,
             "reported_system": report.inventory.reported_system(),
             "resource_scope": "host-visible snapshot, not a build allocation",
         }),

@@ -9,6 +9,14 @@ let
     jobTasksMax = cfg.jobs.tasksMax;
     jobFeatures = cfg.jobs.features;
   };
+  scaled = units: text:
+    let parts = builtins.match "([0-9]+)([a-zA-Z]*)" text;
+    in lib.toInt (builtins.head parts) * units.${builtins.elemAt parts 1};
+  caches = import ./job-caches.nix {
+    inherit pkgs;
+    limitBytes = scaled { "" = 1; K = 1024; M = 1048576; G = 1073741824; T = 1099511627776; } cfg.jobs.cacheSize;
+    maxAgeSeconds = scaled { s = 1; min = 60; h = 3600; d = 86400; w = 604800; } cfg.jobs.cacheAge;
+  };
 in {
   options.services.muros-worker = {
     enable = lib.mkEnableOption "the restricted Muros SSH worker session";
@@ -23,7 +31,8 @@ in {
       memoryMax = lib.mkOption { type = lib.types.str; default = "8G"; description = "MemoryMax for each job unit."; };
       tasksMax = lib.mkOption { type = lib.types.ints.positive; default = 4096; description = "TasksMax for each job unit."; };
       features = lib.mkOption { type = lib.types.listOf (lib.types.enum [ "kvm" "userns" ]); default = [ ]; description = "Sandbox relaxations jobs may request with features; also add them as worker labels."; };
-      cacheAge = lib.mkOption { type = lib.types.str; default = "14d"; description = "Job caches unused for this long are deleted by systemd-tmpfiles."; };
+      cacheAge = lib.mkOption { type = lib.types.strMatching "[0-9]+(s|min|h|d|w)"; default = "14d"; description = "Job cache entries unused for this long are deleted."; };
+      cacheSize = lib.mkOption { type = lib.types.strMatching "[0-9]+[KMGT]?"; default = "50G"; description = "Total size of job caches; the least recently used entries are deleted beyond it."; };
     };
   };
   config = lib.mkIf cfg.enable {
@@ -55,7 +64,15 @@ in {
     '';
     boot.binfmt.emulatedSystems = cfg.emulatedSystems;
     security.polkit.enable = lib.mkIf cfg.jobs.enable true;
-    systemd.tmpfiles.rules = lib.mkIf cfg.jobs.enable [ "d /var/cache/private 0700 root root -" "d /var/cache/private/muros 0755 root root ${cfg.jobs.cacheAge}" ];
+    systemd.tmpfiles.rules = lib.mkIf cfg.jobs.enable [ "d /var/cache/private 0700 root root -" "d /var/cache/private/muros 0755 root root -" ];
+    systemd.services.muros-job-caches = lib.mkIf cfg.jobs.enable {
+      description = "Evict old and least recently used Muros job caches";
+      serviceConfig = { Type = "oneshot"; ExecStart = "${caches}/bin/muros-job-caches"; StateDirectory = "muros-job-caches"; StateDirectoryMode = "0755"; };
+    };
+    systemd.timers.muros-job-caches = lib.mkIf cfg.jobs.enable {
+      wantedBy = [ "timers.target" ];
+      timerConfig = { OnBootSec = "5min"; OnUnitActiveSec = "10min"; };
+    };
     security.polkit.extraConfig = lib.mkIf cfg.jobs.enable ''
       polkit.addRule(function(action, subject) {
         if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "${cfg.user}") {

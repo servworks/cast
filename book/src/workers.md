@@ -47,9 +47,12 @@ Jobs wait while every suitable worker is busy.
 Jobs also respect the worker's policy: `--trusted` workers receive secrets and
 never run untrusted changes, `--label` values must cover a job's `labels` and
 `features`, and `jobs.features` lists the sandbox relaxations (`kvm`, `userns`)
-the operator allows. `jobs.cacheAge` (default `14d`) expires
-[job caches](recipes.md#jobs). Jobs run only for the worker's own system;
-emulated job systems are not supported.
+the operator allows. Every ten minutes the worker deletes [job
+caches](recipes.md#jobs) unused for `jobs.cacheAge` (default `14d`), then the
+least recently used ones until all fit in `jobs.cacheSize` (default `50G`).
+`muros builder inspect NAME` shows the result of the last pass under `caches`:
+its size, entries, limits and what it evicted. Jobs run only for the worker's
+own system; emulated job systems are not supported.
 
 Activation is a separate administrator operation. The dedicated account defaults
 to `muros-worker`; register that username in Muros. No emulator is installed by

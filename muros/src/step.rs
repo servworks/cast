@@ -382,10 +382,21 @@ async fn restore(
     let Some((directory, origin)) = found else {
         return note(output, format!("no cache {} yet", cache.key)).await;
     };
+    if caches
+        .own
+        .as_ref()
+        .is_some_and(|own| directory.starts_with(own))
+    {
+        let _ = std::fs::File::open(&directory)
+            .and_then(|opened| opened.set_modified(std::time::SystemTime::now()));
+    }
     for (stored, target) in cache_paths(cache, workspace) {
         let source = directory.join(stored);
-        if source.exists() {
-            copy(environment, workspace, &source, &target).await?;
+        if source.exists()
+            && let Err(error) = copy(environment, workspace, &source, &target).await
+        {
+            let text = format!("cache {} was not restored: {error:#}", cache.key);
+            return note(output, text).await;
         }
     }
     note(
@@ -1313,7 +1324,7 @@ muros.job {
             &[],
             None,
             Some(cache.clone()),
-            writable,
+            writable.clone(),
         )
         .await?;
         let text = String::from_utf8(ran.logs)?;
@@ -1326,6 +1337,11 @@ muros.job {
             "{text}"
         );
         assert!(text.contains("restored cache deps from this ref"), "{text}");
+        let entry = own.path().join("deps");
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        std::fs::File::open(&entry)?.set_modified(old)?;
+        cached("exit 1", 30, &[], None, Some(cache.clone()), writable).await?;
+        assert!(std::fs::metadata(&entry)?.modified()? > old + Duration::from_secs(86400));
         let readonly = Caches {
             own: None,
             fallback: Some(default.path().into()),

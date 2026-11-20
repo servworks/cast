@@ -221,8 +221,10 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   key is restored from this ref's caches, or else from the default branch's.
   After a successful job it is saved to this ref's caches only, so a branch can
   never change what the default branch reads. Untrusted changes read but never
-  write. Each ref keeps its 8 newest keys of at most 8 GiB, and caches unused
-  for `services.muros-worker.jobs.cacheAge` (default 14 days) are deleted.
+  write. Each ref keeps its 8 newest keys of at most 8 GiB. Workers delete
+  caches unused for `jobs.cacheAge` (default 14 days) and the least recently
+  used beyond `jobs.cacheSize` (default 50G); see [workers](workers.md). A cache
+  deleted while a job restores it is skipped, not fatal.
   `muros.files.hash(pattern, ...)` gives a digest of the matching files for
   such keys.
 
