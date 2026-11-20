@@ -77,6 +77,9 @@ pub fn command(drv: &str, settings: &BuildSettings, substitute_only: bool) -> Re
             "extra-platforms",
             "",
         ]);
+    if !substitute_only {
+        command.arg("--fallback");
+    }
     if !settings.extra_substituters.is_empty() {
         command.args([
             "--option",
@@ -302,6 +305,7 @@ mod tests {
                     }
                 ]));
             assert_eq!(args.last().unwrap(), &format!("{DRV}^*"));
+            assert_eq!(args.iter().any(|arg| arg == "--fallback"), !substitute_only);
         }
         assert!(command("/tmp/test.drv", &settings(), false).is_err());
         Ok(())

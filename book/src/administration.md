@@ -76,7 +76,9 @@ the queue and are evaluated again, and builds it interrupts record an
 rather than red. A job interrupted three times fails instead of looping.
 `build.shutdown-grace` (default `0s`) lets running builds finish before a stop
 kills them; keep it below the unit's `TimeoutStopSec`. Eligible transport failures receive one build retry;
-ordinary failed derivations do not. Publication and forge delivery retry from
+ordinary failed derivations do not. A cached output that cannot be downloaded
+gets one more attempt that tries the cache again and otherwise builds it on a
+worker. Publication and forge delivery retry from
 their durable queues independently.
 
 ## Job secrets
