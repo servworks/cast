@@ -275,12 +275,12 @@ in pkgs.testers.runNixOSTest {
     upload_count = len([e for e in events() if e["kind"] == "upload"])
     origin.succeed("cd /srv/git/project; cp ${upstreamOnly} flake.nix; cp ${upstreamPin} .muros.lua; git add .; git commit -m 'test:upstream-only pin'")
     revision = origin.succeed("git -C /srv/git/project rev-parse HEAD").strip()
-    pending, _ = wait_run(revision, "building")
-    server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{pending['id']}/jobs | jq -e 'any(.[].publications[]; (.last_error // \"\") | contains(\"409\"))'", timeout=90)
+    _, jobs = wait_run(revision, "failed")
+    publications = [item for job in jobs for item in job["publications"]]
+    assert publications and all(item["status"] == "failed" and "409" in (item["last_error"] or "") for item in publications), jobs
+    assert all(job["error"].startswith("publication failed:") for job in jobs if job["publications"]), jobs
     assert len([e for e in events() if e["kind"] == "upload"]) == upload_count
     assert set(pins()) == {pin_name} and pins()[pin_name]["storePath"] == final_pin
-    api("POST", f"runs/{pending['id']}/cancel")
-    server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{pending['id']}/jobs | jq -e 'all(.[].publications[]; .status == \"cancelled\")'", timeout=15)
     server.wait_until_succeeds("test -z \"$(find /nix/var/nix/gcroots/per-user/muros/publish -type l)\"")
   '';
 }
