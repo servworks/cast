@@ -11,7 +11,8 @@ let
       || pkgs.lib.hasSuffix ".css" path
       || pkgs.lib.hasSuffix ".svg" path
       || pkgs.lib.hasSuffix ".js" path
-      || pkgs.lib.hasSuffix ".lua" path;
+      || pkgs.lib.hasSuffix ".lua" path
+      || pkgs.lib.hasSuffix ".sql" path;
   };
   common = {
     inherit src;
