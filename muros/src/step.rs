@@ -853,10 +853,40 @@ pub fn validate_pattern(pattern: &str) -> Result<()> {
     Ok(())
 }
 
-const DECLARED: &str = "shopt -s globstar nullglob; cd \"$2\"; args=(); \
-for pattern in \"${@:3}\"; do for file in $pattern; do args+=(\"--add-file=$file\"); done; done; \
-if [ ${#args[@]} -eq 0 ]; then echo 'no files match the artifact patterns' >&2; exit 1; fi; \
-exec tar -c \"${args[@]}\"";
+const MATCHES: &str = "shopt -s globstar nullglob; cd \"$2\"; \
+for pattern in \"${@:3}\"; do for file in $pattern; do printf '%s\\0' \"$file\"; done; done";
+
+const LISTED: &str = "cd \"$2\"; exec tar -c --verbatim-files-from --null -T \"$3\"";
+
+/// Keeps each matched path once, dropping paths inside a matched directory.
+fn declared(source: &Path, matched: &[u8]) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut names: Vec<&[u8]> = matched
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.strip_suffix(b"/").unwrap_or(name))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut directories = std::collections::HashSet::new();
+    let mut list = Vec::new();
+    for name in names {
+        let path = Path::new(std::ffi::OsStr::from_bytes(name));
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|parent| directories.contains(parent))
+        {
+            continue;
+        }
+        if std::fs::symlink_metadata(source.join(path)).is_ok_and(|metadata| metadata.is_dir()) {
+            directories.insert(path);
+        }
+        list.extend_from_slice(name);
+        list.push(0);
+    }
+    list
+}
 
 const STAGED: &str = "shopt -s dotglob nullglob; cd \"$2\"; args=(); \
 for entry in *; do args+=(\"--add-file=$entry\"); done; exec tar -c -T /dev/null \"${args[@]}\"";
@@ -875,7 +905,27 @@ async fn upload(
         let source = workspace.join("source");
         let mut args: Vec<&Path> = vec![&source];
         args.extend(patterns.iter().map(Path::new));
-        stream(output, environment, workspace, job, DECLARED, &args).await?;
+        let mut expand = command(environment, workspace, MATCHES, &args).spawn()?;
+        drop(expand.stdin.take());
+        let matched = expand.wait_with_output().await?;
+        ensure!(
+            matched.status.success(),
+            "expanding the artifact patterns failed: {}",
+            String::from_utf8_lossy(&matched.stderr)
+        );
+        let list = declared(&source, &matched.stdout);
+        ensure!(!list.is_empty(), "no files match the artifact patterns");
+        let listed = workspace.join("tmp").join("artifact-files");
+        tokio::fs::write(&listed, list).await?;
+        stream(
+            output,
+            environment,
+            workspace,
+            job,
+            LISTED,
+            &[&source, &listed],
+        )
+        .await?;
     }
     let mut staged: Vec<_> = std::fs::read_dir(workspace.join("upload"))?
         .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
@@ -1297,6 +1347,40 @@ muros.job {
         assert_eq!(
             std::fs::read_to_string(default.path().join("deps/source/target/marker"))?,
             "from-default"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn declared_patterns_archive_each_file_once() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        for path in ["out/a", "out/b/c", "out-x", "top"] {
+            let path = source.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, "x")?;
+        }
+        let run = |script: &str, args: &[&std::ffi::OsStr]| {
+            std::process::Command::new(which("bash"))
+                .arg("-c")
+                .arg(script)
+                .arg("muros-step")
+                .arg("/nonexistent")
+                .arg(source.path())
+                .args(args)
+                .output()
+        };
+        let patterns = ["out/a", "out/**", "top", "top", "out-*"].map(std::ffi::OsStr::new);
+        let matched = run(MATCHES, &patterns)?;
+        assert!(matched.status.success(), "{matched:?}");
+        let list = declared(source.path(), &matched.stdout);
+        assert_eq!(list, b"out\0out-x\0top\0");
+        let listed = source.path().join("list");
+        std::fs::write(&listed, list)?;
+        let archive = run(LISTED, &[listed.as_os_str()])?;
+        assert!(archive.status.success(), "{archive:?}");
+        assert_eq!(
+            listing(&archive.stdout)?,
+            ["out-x", "out/", "out/a", "out/b/", "out/b/c", "top"]
         );
         Ok(())
     }
