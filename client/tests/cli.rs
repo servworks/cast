@@ -729,7 +729,10 @@ async fn job_artifacts_list_and_download_to_a_file_or_stdout() -> Result<()> {
     )?;
     let listed: serde_json::Value =
         serde_json::from_slice(&f.ok(&["artifact", "list", "packaged"]).await?)?;
-    assert_eq!(listed, serde_json::json!([{"name": "dist", "size": 16}]));
+    assert_eq!(
+        listed,
+        serde_json::json!([{"name": "dist", "size": 16, "files": 0}])
+    );
     assert_eq!(
         f.ok(&["artifact", "get", "packaged", "dist"]).await?,
         b"\0archive-bytes\xff"

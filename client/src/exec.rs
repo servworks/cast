@@ -400,6 +400,10 @@ async fn run_job(
                     let (current, path, mut file) = artifact.take().context("empty artifact")?;
                     ensure!(current == name, "artifact {name} interleaves with {current}");
                     file.flush().await?;
+                    let linked = muros::artifacts::inspect(&path)?.nix_linked;
+                    if let Some(first) = linked.first() {
+                        eprintln!("[muros: warning: {} file(s) of artifact {name} need /nix/store on the target host, such as {first}]", linked.len());
+                    }
                     stored.push((name, path));
                 }
                 (Frame::Artifact { name }, bytes) => {

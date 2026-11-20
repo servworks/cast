@@ -764,7 +764,7 @@ async fn ci_jobs_list_link_and_serve_named_artifacts() -> Result<()> {
     std::fs::write(&archive, vec![7u8; 2048])?;
     std::fs::write(
         directory.join("index.json"),
-        r#"[{"name":"dist","size":2048},{"name":"gone","size":1}]"#,
+        r#"[{"name":"dist","size":2048,"files":1,"nix_linked":["./bin/app"]},{"name":"gone","size":1}]"#,
     )?;
     let listed: serde_json::Value = serde_json::from_str(
         &body(
@@ -774,7 +774,10 @@ async fn ci_jobs_list_link_and_serve_named_artifacts() -> Result<()> {
         )
         .await?,
     )?;
-    assert_eq!(listed, json!([{"name": "dist", "size": 2048}]));
+    assert_eq!(
+        listed,
+        json!([{"name": "dist", "size": 2048, "files": 1, "nix_linked": ["./bin/app"]}])
+    );
     let download = fixture
         .request("GET", "/api/v1/jobs/job/artifacts/dist", &[], &[])
         .await?;
@@ -794,5 +797,6 @@ async fn ci_jobs_list_link_and_serve_named_artifacts() -> Result<()> {
         page.contains("href=\"/api/v1/jobs/job/artifacts/dist\" download>dist</a> (2.0 KiB)"),
         "{page}"
     );
+    assert!(page.contains("./bin/app\">nix-linked</span>"), "{page}");
     Ok(())
 }

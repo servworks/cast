@@ -174,6 +174,7 @@ struct JobRow {
 struct ArtifactLink {
     name: String,
     size: String,
+    nix_linked: String,
 }
 
 #[derive(Template)]
@@ -251,6 +252,7 @@ pub async fn run(
                 .into_iter()
                 .map(|artifact| ArtifactLink {
                     size: size(artifact.size),
+                    nix_linked: artifact.nix_linked.join("\n"),
                     name: artifact.name,
                 })
                 .collect(),

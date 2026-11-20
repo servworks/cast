@@ -116,7 +116,12 @@ impl Uploads {
     }
 
     /// Appends a chunk; an empty chunk stores the artifact and returns it.
-    fn chunk(&mut self, state: &AppState, name: String, bytes: &[u8]) -> Result<Option<Artifact>> {
+    async fn chunk(
+        &mut self,
+        state: &AppState,
+        name: String,
+        bytes: &[u8],
+    ) -> Result<Option<Artifact>> {
         use std::io::Write;
         ensure!(
             self.current
@@ -129,12 +134,18 @@ impl Uploads {
                 .current
                 .take()
                 .with_context(|| format!("artifact {name} is empty"))?;
-            upload
-                .file
-                .persist(self.directory.join(muros::artifacts::file_name(&name)))?;
+            let path = self.directory.join(muros::artifacts::file_name(&name));
+            upload.file.persist(&path)?;
+            let inspected = path.clone();
+            let contents =
+                tokio::task::spawn_blocking(move || muros::artifacts::inspect(&inspected))
+                    .await?
+                    .with_context(|| format!("reading artifact {name}"))?;
             let artifact = Artifact {
                 name,
                 size: upload.size,
+                files: contents.files,
+                nix_linked: contents.nix_linked,
             };
             self.stored.push(artifact.clone());
             write_index(&self.directory, &self.stored)?;
@@ -1274,8 +1285,11 @@ async fn session(
                     emits.push((event, data));
                 }
                 Some((Frame::Artifact { name }, bytes)) => {
-                    if let Some(artifact) = uploads.chunk(state, name, &bytes)? {
-                        let note = format!("[muros: stored artifact {} ({} bytes)]\n", artifact.name, artifact.size);
+                    if let Some(artifact) = uploads.chunk(state, name, &bytes).await? {
+                        let mut note = format!("[muros: stored artifact {} ({} files, {} bytes)]\n", artifact.name, artifact.files, artifact.size);
+                        if let Some(first) = artifact.nix_linked.first() {
+                            note += &format!("[muros: warning: {} file(s) of artifact {} need /nix/store on the target host, such as {first}]\n", artifact.nix_linked.len(), artifact.name);
+                        }
                         capture.append(note.into_bytes()).await?;
                     }
                 }

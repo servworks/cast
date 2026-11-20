@@ -187,6 +187,7 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   `.muros/needs/JOB/`, and a named artifact under `.muros/needs/JOB/NAME/`.
   Sizes are capped by [`[artifacts]`](administration.md#retention), and
   artifacts are deleted after `retention.artifact-age` (default 30 days).
+  Files that only run on a host with Nix are [marked](#portable-artifacts).
 - `secrets = { "DEPLOY_KEY" }` names secrets the job may read. Lua only ever
   sees the names. A granted secret is exported as an environment variable and
   written to `$MUROS_SECRETS/NAME` (mode 0600). A job with secrets runs only on
@@ -234,6 +235,25 @@ task limits. The workspace and the user disappear when the job ends. The job's
 output streams to its log like a build log. If the worker fails rather than the
 job (copying the environment, the SSH session or the connection), the job runs
 once more, preferring another worker. A job's own failure never retries.
+
+### Portable artifacts
+
+A program built with Nix loads its interpreter and libraries from
+`/nix/store`, so it fails with "No such file or directory" on a host without
+those paths. Muros stores artifacts unchanged but checks each one: an ELF file
+whose interpreter, `RUNPATH`, `RPATH` or `NEEDED` libraries point into
+`/nix/store`, or a script whose `#!` line does, is marked `nix-linked`. The
+job log prints a warning, the run page marks the artifact, and the artifact
+listing and `emit` events name up to 100 such files. The mark never blocks an
+upload, and [muros-forge](forges.md#releases) refuses to attach such artifacts
+to a release unless the emit asks for it.
+
+| The artifact is for | Build it as |
+|---|---|
+| any Linux | a static recipe (`pkgs.pkgsStatic`, musl); the job tars `step.inputs.RECIPE.out` |
+| hosts with Nix | a recipe published to a cache; no file artifact needed |
+| containers | a `dockerTools` recipe; the image carries its whole closure |
+| a distro package or a dynamic binary | an explicit step: `patchelf --set-interpreter` and `--remove-rpath`, `nix bundle`, or a build inside a distro VM image |
 
 ### Run functions
 
@@ -305,7 +325,8 @@ needs no server:
 The checkout includes uncommitted and untracked files that git doesn't
 ignore. `--secret NAME=VALUE` or `NAME=@FILE` supplies a secret. `step.emit`
 messages are printed instead of being published. If the job has artifacts,
-they are saved to `.muros-exec/JOB/NAME.tar`.
+they are saved to `.muros-exec/JOB/NAME.tar`, with a warning for
+[nix-linked](#portable-artifacts) files.
 
 ## Schedules and inputs
 

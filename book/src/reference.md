@@ -100,7 +100,7 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/publications/{id}/retry` | POST requeue a failed publication |
 | `/jobs/{id}/log`, `/runs/{id}/log` | GET raw build/evaluation logs, streamed frame by frame |
 | `/jobs/{id}/log/stream`, `/runs/{id}/log/stream` | GET SSE build/evaluation logs |
-| `/jobs/{id}/artifacts` | GET a CI job's artifacts: `name` and `size` |
+| `/jobs/{id}/artifacts` | GET a CI job's artifacts: `name`, `size`, `files` and `nix_linked` paths |
 | `/jobs/{id}/artifacts/{name}` | GET one artifact as a tar archive |
 | `/repos/{owner}/{name}/dispatch` | POST start a default-branch run with `muros.input` values (control) |
 | `/repos/{owner}/{name}/triggers` | POST a push or tag hint from an [integration](integrations.md) (control) |
@@ -182,5 +182,6 @@ hook capacity. Do not interpret HTTP health as a successful remote build.
 
 - `emit` events come from [`step.emit`](recipes.md#run-functions). Muros
   doesn't interpret them; an integration acts on the kinds it knows.
-  `artifacts` lists the job's stored artifacts (`name`, `size`); download one
+  `artifacts` lists the job's stored artifacts (`name`, `size`, `files`,
+  `nix_linked`); download one
   from `/api/v1/jobs/{job_id}/artifacts/{name}`.

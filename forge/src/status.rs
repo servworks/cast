@@ -144,32 +144,41 @@ struct Target<'a> {
 
 /// The artifact names a release emit attaches: all with `assets = true`, or the listed ones.
 fn assets(event: &Value) -> Result<Vec<String>> {
-    let available: Vec<&str> = event["artifacts"]
+    let available: Vec<&Value> = event["artifacts"]
         .as_array()
-        .map(|artifacts| {
-            artifacts
-                .iter()
-                .filter_map(|a| a["name"].as_str())
-                .collect()
-        })
+        .map(|artifacts| artifacts.iter().collect())
         .unwrap_or_default();
-    match &event["data"]["assets"] {
-        Value::Null | Value::Bool(false) => Ok(Vec::new()),
-        Value::Bool(true) => Ok(available.into_iter().map(str::to_owned).collect()),
+    let find = |name: &str| available.iter().find(|artifact| artifact["name"] == name);
+    let names: Vec<String> = match &event["data"]["assets"] {
+        Value::Null | Value::Bool(false) => Vec::new(),
+        Value::Bool(true) => available
+            .iter()
+            .filter_map(|artifact| artifact["name"].as_str().map(str::to_owned))
+            .collect(),
         Value::Array(wanted) => wanted
             .iter()
             .map(|name| {
                 let name = name.as_str().context("data.assets lists artifact names")?;
                 ensure!(
-                    available.contains(&name),
+                    find(name).is_some(),
                     "release asset {name} is not an artifact of job {}",
                     text(event, "job")
                 );
                 Ok(name.to_owned())
             })
-            .collect(),
+            .collect::<Result<_>>()?,
         _ => anyhow::bail!("data.assets must be true or a list of artifact names"),
+    };
+    if event["data"]["nix_linked"] != json!(true) {
+        for name in &names {
+            if let Some(file) = find(name).and_then(|artifact| artifact["nix_linked"][0].as_str()) {
+                anyhow::bail!(
+                    "artifact {name} has files that need /nix/store on the target host, such as {file}; set nix_linked = true in the release emit to attach it anyway"
+                );
+            }
+        }
     }
+    Ok(names)
 }
 
 fn text(event: &Value, key: &str) -> String {

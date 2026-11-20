@@ -19,7 +19,7 @@ let
       name = "greet",
       shell = ".#ci",
       artifacts = { "out/**" },
-      run = "test \"$(cat marker)\" = from-repository; hello; id -u > /dev/stderr; mkdir -p out; echo artifact-content > out/greeting.txt; echo job-finished",
+      run = "test \"$(cat marker)\" = from-repository; hello; id -u > /dev/stderr; mkdir -p out; echo artifact-content > out/greeting.txt; cp \"$(command -v hello)\" out/hello; echo job-finished",
     }
     muros.job {
       name = "report",
@@ -172,6 +172,7 @@ in pkgs.testers.runNixOSTest {
     assert environment["status"] in ("succeeded", "cached"), environment
     output = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{greet['id']}/log")
     assert "Hello, world!" in output and "job-finished" in output, output
+    assert "need /nix/store on the target host, such as out/hello" in output, output
     uid = int(next(line for line in output.splitlines() if line.strip().isdigit()))
     assert 61184 <= uid <= 65519, uid
     builder.succeed("test -z \"$(systemctl list-units --all --plain --no-legend 'muros-job-*')\"")
@@ -182,7 +183,9 @@ in pkgs.testers.runNixOSTest {
     assert by_name["@job::cleanup"]["status"] == "succeeded", by_name["@job::cleanup"]
     assert by_name["@job::notify"]["status"] == "unneeded", by_name["@job::notify"]
     assert by_name["@job::flaky"]["status"] == "failed", by_name["@job::flaky"]
-    assert [item["name"] for item in api("GET", f"jobs/{greet['id']}/artifacts")] == ["greet"]
+    stored = api("GET", f"jobs/{greet['id']}/artifacts")
+    assert [item["name"] for item in stored] == ["greet"] and stored[0]["files"] == 2, stored
+    assert stored[0]["nix_linked"] == ["out/hello"], stored
     server.succeed(f"curl -fsS -o /tmp/greet.tar http://127.0.0.1:8090/api/v1/jobs/{greet['id']}/artifacts/greet")
     server.succeed("tar -xOf /tmp/greet.tar out/greeting.txt | grep artifact-content")
     report = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{by_name['@job::report']['id']}/log")

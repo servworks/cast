@@ -631,14 +631,17 @@ async fn release_emits_create_releases_and_upload_job_artifacts() -> Result<()> 
     .insert(&f.state.db)
     .await?;
     let mut stored = Vec::new();
-    for name in ["publish", "dist"] {
+    for name in ["publish", "dist", "linked"] {
         let archive = muros_server::ci::artifact_file(&f.state, &parent.id, "publish", name);
         std::fs::create_dir_all(archive.parent().unwrap())?;
         std::fs::write(&archive, vec![7u8; 4096])?;
         stored.push(json!({"name": name, "size": 4096}));
     }
+    stored[2]["nix_linked"] = json!(["./bin/app"]);
     let index = muros_server::ci::job_artifacts(&f.state, &parent.id, "publish").join("index.json");
     std::fs::write(index, serde_json::to_vec(&stored)?)?;
+    let with_linked = stored.clone();
+    stored.pop();
     let emit = |fields: Value| muros_server::feed::append(&f.state, &parent, "emit", data(fields));
     emit(
         json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": stored,
@@ -653,6 +656,16 @@ async fn release_emits_create_releases_and_upload_job_artifacts() -> Result<()> 
     emit(
         json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": stored,
         "data": {"tag": "v4", "assets": ["missing"]}}),
+    )
+    .await?;
+    emit(
+        json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": with_linked,
+        "data": {"tag": "v5", "assets": true}}),
+    )
+    .await?;
+    emit(
+        json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": with_linked,
+        "data": {"tag": "v6", "assets": ["linked"], "nix_linked": true}}),
     )
     .await?;
     let fork = f.fork.clone();
@@ -679,12 +692,15 @@ async fn release_emits_create_releases_and_upload_job_artifacts() -> Result<()> 
         .iter()
         .map(|release| &release["tag_name"])
         .collect();
-    assert_eq!(tags, ["v1", "v3"], "{releases:?}");
+    assert_eq!(tags, ["v1", "v3", "v6"], "{releases:?}");
     assert_eq!(releases[0]["body"], "notes");
     assert_eq!(releases[0]["target_commitish"], f.head);
     let assets = f.forge.assets.lock().unwrap().clone();
     let names: Vec<_> = assets.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["7:publish.tar", "7:dist.tar", "7:dist.tar"]);
+    assert_eq!(
+        names,
+        ["7:publish.tar", "7:dist.tar", "7:dist.tar", "7:linked.tar"]
+    );
     assert!(assets.iter().all(|(_, size)| *size > 4096));
     Ok(())
 }
