@@ -332,6 +332,20 @@ mod tests {
         let context = context(&parent, &repository, Some(&manual), tree).await?;
         assert_eq!(context.changed_files, ["README"]);
         assert_eq!(context.event, "manual");
+        std::fs::write(
+            tree.join(".muros.lua"),
+            "local muros = require('muros')\n\
+             assert(muros.files.changed('README'), 'README changed in this commit')\n\
+             assert(not muros.files.changed('src/**'), 'src only changed in the trigger range')\n\
+             muros.recipe { name = 'docs', attribute = 'checks' }\n",
+        )?;
+        let report = muros::recipes::evaluate(
+            tree,
+            muros::recipes::SOURCE_NAME,
+            &context,
+            &muros::recipes::Limits::default(),
+        );
+        assert!(report.error.is_none(), "{:?}", report.error);
         Ok(())
     }
 }
