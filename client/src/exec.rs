@@ -389,6 +389,10 @@ async fn run_job(
                     stdout.write_all(&bytes).await?;
                     stdout.flush().await?;
                 }
+                (Frame::Event { name, phase, millis }, _) => {
+                    stdout.write_all(job_protocol::marker(&name, phase, millis).as_bytes()).await?;
+                    stdout.flush().await?;
+                }
                 (Frame::Output { key }, value) => {
                     outputs.insert(key, String::from_utf8(value)?);
                 }

@@ -1211,6 +1211,46 @@ async fn archive(
     job_protocol::write(input, &kind, b"").await
 }
 
+/// Asks the worker for its verbs and checks that it speaks every frame this server uses.
+async fn handshake(
+    input: &mut (impl tokio::io::AsyncWrite + Unpin),
+    output: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<()> {
+    let ask = job_protocol::write(input, &Frame::Verbs { n: 1 }, b"");
+    tokio::time::timeout(Duration::from_secs(60), ask)
+        .await
+        .map_err(|_| infrastructure(anyhow::anyhow!("the worker did not accept the session")))?
+        .map_err(infrastructure)?;
+    let answer = tokio::time::timeout(Duration::from_secs(60), job_protocol::read(output))
+        .await
+        .map_err(|_| infrastructure(anyhow::anyhow!("the worker did not answer verbs")))?
+        .map_err(infrastructure)?;
+    let Some((Frame::Reply { ok, n, result }, _)) = answer else {
+        bail!(
+            "the worker's muros-step does not speak job protocol {}",
+            job_protocol::VERSION
+        );
+    };
+    ensure!(ok && n == 1, "the worker refused the verbs request");
+    let verbs: Vec<String> = result
+        .first()
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let missing: Vec<&str> = job_protocol::VERBS
+        .iter()
+        .copied()
+        .filter(|verb| !verbs.iter().any(|offered| offered == verb))
+        .collect();
+    ensure!(
+        missing.is_empty(),
+        "the worker's muros-step lacks {}",
+        missing.join(", ")
+    );
+    Ok(())
+}
+
 async fn session(
     state: &AppState,
     target: &job::Model,
@@ -1308,6 +1348,7 @@ async fn session(
             .await;
         bytes
     });
+    handshake(&mut input, &mut output).await?;
     let inputs: Vec<(job_protocol::Input, PathBuf)> = spec
         .needs
         .iter()
@@ -1389,6 +1430,12 @@ async fn session(
                     if !masked.is_empty() {
                         capture.append(masked).await?;
                     }
+                }
+                Some((Frame::Event { name, phase, millis }, _)) => {
+                    ensure!(name.len() <= 256 && !name.contains(['\n', '\r']), "invalid step.group name");
+                    let mut line = masker.finish();
+                    line.extend(masker.text(&job_protocol::marker(&name, phase, millis)).into_bytes());
+                    capture.append(line).await?;
                 }
                 Some((Frame::Output { key }, value)) => {
                     job_protocol::validate_output(&key)?;

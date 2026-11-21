@@ -26,6 +26,10 @@ pub struct Command {
 pub trait Host {
     fn command(&self, command: Command) -> Result<(i32, Vec<u8>)>;
     fn log(&self, text: &str);
+    /// A `step.group` boundary; by default its marker line goes to the log.
+    fn group(&self, name: &str, phase: crate::job_protocol::Phase, millis: u64) {
+        self.log(&crate::job_protocol::marker(name, phase, millis));
+    }
     fn output(&self, key: &str, value: &str) -> Result<()>;
     fn emit(&self, event: &str, data: &Json) -> Result<()>;
     fn artifact(&self, name: &str, patterns: &[String]) -> Result<()>;
@@ -368,6 +372,11 @@ pub fn run(job: Job, step: Step, host: Rc<dyn Host>) -> Result<()> {
         let (opened, logger) = (groups.clone(), host.clone());
         let begin = native_callback(ctx, move |ctx, _, mut stack| {
             let name = stack.consume::<String>(ctx)?;
+            if name.is_empty() || name.len() > 256 || name.contains(['\n', '\r']) {
+                return Err(fail(anyhow::anyhow!(
+                    "step.group names are 1 to 256 characters on one line"
+                )));
+            }
             let mut opened = opened.borrow_mut();
             if opened.len() >= 32 {
                 return Err(fail(anyhow::anyhow!(
@@ -375,18 +384,22 @@ pub fn run(job: Job, step: Step, host: Rc<dyn Host>) -> Result<()> {
                 )));
             }
             opened.push(Instant::now());
-            logger.log(&format!("[muros: begin {name}]\n"));
+            logger.group(&name, crate::job_protocol::Phase::Begin, 0);
             Ok(CallbackReturn::Return)
         });
         let (closed, logger) = (groups.clone(), host.clone());
         let finish = native_callback(ctx, move |ctx, _, mut stack| {
             let (name, ok) = stack.consume::<(String, bool)>(ctx)?;
             let started = closed.borrow_mut().pop();
-            let elapsed = started
-                .map(|started| started.elapsed().as_secs_f64())
+            let millis = started
+                .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or_default();
-            let outcome = if ok { "end" } else { "failed" };
-            logger.log(&format!("[muros: {outcome} {name} after {elapsed:.1}s]\n"));
+            let phase = if ok {
+                crate::job_protocol::Phase::End
+            } else {
+                crate::job_protocol::Phase::Failed
+            };
+            logger.group(&name, phase, millis);
             Ok(CallbackReturn::Return)
         });
         let prelude = Closure::load(ctx, Some("muros step"), PRELUDE.as_bytes())?;

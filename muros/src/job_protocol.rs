@@ -4,16 +4,49 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+/// The frames a worker sends and accepts, answered to `verbs`.
+pub const VERBS: [&str; 15] = [
+    "verbs", "spec", "secrets", "context", "source", "base", "input", "cancel", "log", "event",
+    "output", "emit", "artifact", "result", "reply",
+];
 pub const HEADER_LIMIT: usize = 64 * 1024;
 pub const PAYLOAD_LIMIT: usize = 1024 * 1024;
 pub const OUTPUT_BYTES: usize = 64 * 1024;
 pub const EMIT_BYTES: usize = 64 * 1024;
 pub const EMIT_COUNT: usize = 100;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Begin,
+    End,
+    Failed,
+}
+
+/// The log line that marks a `step.group` boundary.
+pub fn marker(name: &str, phase: Phase, millis: u64) -> String {
+    let seconds = millis as f64 / 1000.0;
+    match phase {
+        Phase::Begin => format!("[muros: begin {name}]\n"),
+        Phase::End => format!("[muros: end {name} after {seconds:.1}s]\n"),
+        Phase::Failed => format!("[muros: failed {name} after {seconds:.1}s]\n"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Frame {
+    /// The first request of a session; the worker answers with a `Reply` listing [`VERBS`].
+    Verbs {
+        n: u64,
+    },
+    /// The fixed reply shape: `ok`, the request number and a list of return values.
+    Reply {
+        ok: bool,
+        n: u64,
+        result: Vec<serde_json::Value>,
+    },
     Spec {
         version: u32,
         job: String,
@@ -37,6 +70,13 @@ pub enum Frame {
     Input,
     Cancel,
     Log,
+    /// A `step.group` boundary; `millis` is the group's duration when it closes.
+    Event {
+        name: String,
+        phase: Phase,
+        #[serde(default)]
+        millis: u64,
+    },
     Output {
         key: String,
     },

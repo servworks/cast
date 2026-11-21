@@ -290,7 +290,7 @@ muros.job {
 | `sh(script, opts)` | Runs bash in the job environment with `set -euo pipefail`. A non-zero exit raises; with `opts.check = false` it returns `{ code = n }` instead. `opts.cwd` is relative to the checkout and `opts.env` adds variables. |
 | `run(argv, opts)` | The same, without a shell: `step.run({ "cargo", "test" })`. |
 | `capture(script, opts)` | Like `sh`, returning stdout with surrounding whitespace removed, at most 1 MiB. |
-| `group(name, fn)` | Marks a section in the log, with its duration. |
+| `group(name, fn)` | Marks a section of the log, with its duration. The web log shows it as a section that folds once it ends and stays open if it failed. Names are 1 to 256 characters on one line. |
 | `env` | A table of variables applied to every later command. |
 | `context` | A read-only copy of `muros.context`. |
 | `workspace` | The checkout's path. |

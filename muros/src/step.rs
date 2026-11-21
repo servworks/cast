@@ -173,7 +173,16 @@ async fn run(
     store: &Path,
     caches: &Caches,
 ) -> Result<Option<i32>> {
-    let (frame, script) = expect(input, "a job specification").await?;
+    let (mut frame, mut script) = expect(input, "a job specification").await?;
+    if let Frame::Verbs { n } = frame {
+        let reply = Frame::Reply {
+            ok: true,
+            n,
+            result: vec![serde_json::json!(job_protocol::VERBS)],
+        };
+        job_protocol::write(output, &reply, b"").await?;
+        (frame, script) = expect(input, "a job specification").await?;
+    }
     let Frame::Spec {
         version,
         job,
@@ -482,6 +491,7 @@ async fn save(
 
 enum Event {
     Log(Vec<u8>),
+    Group(String, job_protocol::Phase, u64),
     Output(String, String),
     Emit(String, Vec<u8>),
 }
@@ -653,6 +663,12 @@ impl runtime::Host for Worker {
             .blocking_send(Event::Log(text.as_bytes().to_vec()));
     }
 
+    fn group(&self, name: &str, phase: job_protocol::Phase, millis: u64) {
+        let _ = self
+            .events
+            .blocking_send(Event::Group(name.into(), phase, millis));
+    }
+
     fn output(&self, key: &str, value: &str) -> Result<()> {
         job_protocol::validate_output(key)?;
         let total = self.output_bytes.get() + key.len() + value.len();
@@ -814,6 +830,14 @@ async fn lua_job(
 async fn send(output: &mut (impl AsyncWrite + Unpin), event: Event) -> Result<()> {
     match event {
         Event::Log(bytes) => job_protocol::write(output, &Frame::Log, &bytes).await,
+        Event::Group(name, phase, millis) => {
+            let frame = Frame::Event {
+                name,
+                phase,
+                millis,
+            };
+            job_protocol::write(output, &frame, b"").await
+        }
         Event::Output(key, value) => {
             job_protocol::write(output, &Frame::Output { key }, value.as_bytes()).await
         }
@@ -1079,6 +1103,16 @@ mod tests {
             base: false,
             cache,
         };
+        job_protocol::write(&mut server, &Frame::Verbs { n: 7 }, b"").await?;
+        let (reply, _) = job_protocol::read(&mut server).await?.context("closed")?;
+        assert_eq!(
+            reply,
+            Frame::Reply {
+                ok: true,
+                n: 7,
+                result: vec![serde_json::json!(job_protocol::VERBS)]
+            }
+        );
         job_protocol::write(&mut server, &spec, script.as_bytes()).await?;
         let secrets = BTreeMap::from([("TOKEN".to_owned(), "value-of-token".to_owned())]);
         job_protocol::write(&mut server, &Frame::Secrets, &serde_json::to_vec(&secrets)?).await?;
@@ -1100,6 +1134,13 @@ mod tests {
             let (frame, payload) = job_protocol::read(&mut server).await?.context("closed")?;
             match frame {
                 Frame::Log => ran.logs.extend(payload),
+                Frame::Event {
+                    name,
+                    phase,
+                    millis,
+                } => ran
+                    .logs
+                    .extend(job_protocol::marker(&name, phase, millis).into_bytes()),
                 Frame::Artifact { name } => ran.artifacts.entry(name).or_default().extend(payload),
                 Frame::Output { key } => ran.outputs.push((key, String::from_utf8(payload)?)),
                 Frame::Emit { event } => ran.emits.push((event, serde_json::from_slice(&payload)?)),
