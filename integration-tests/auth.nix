@@ -123,6 +123,6 @@ in pkgs.testers.runNixOSTest {
         assert send("PATCH", path, {"enabled": False}, csrf=csrf)[0] == 403
         if machine == postgres:
             machine.succeed("sudo -u postgres psql murosd -tAc 'SELECT count(*) FROM web_session' | grep '^0$'")
-            machine.succeed("sudo -u postgres psql murosd -tAc 'SELECT count(*) FROM seaql_migrations' | grep '^9$'")
+            machine.succeed("sudo -u postgres psql murosd -tAc 'SELECT max(version) FROM seaql_migrations' | grep '^m0023_forge_free$'")
   '';
 }
