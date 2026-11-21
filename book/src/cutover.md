@@ -125,3 +125,15 @@ muros secret set PAGES_SSH_KEY --repo team/app --ref main < pages_key
 Runs, logs and artifacts appear in the Muros web interface. Commit statuses
 `muros` and `muros/JOB` appear on the forge through `muros-forge`, and the
 release appears on the tag with both archives attached.
+
+## This repository
+
+Muros moved its own release this way. `.github/workflows/release.yml` built the
+static binaries on a GitHub release; `.muros.lua` now does it on `v*` tags:
+static recipes for `x86_64-linux` and `aarch64-linux`, a `verify-*` job on a
+worker of each system running `tests/check-static.sh` and `tests/smoke.sh`, and
+a `release` job that emits a release with the `muros-linux-amd64` and
+`muros-linux-arm64` artifacts for `muros-forge` to attach. The aarch64 jobs need
+an aarch64 worker and `services.murosd.stepPackages.aarch64-linux`. The checks
+in `.github/workflows/tests.yml` remain as GitHub CI alongside the `fmt`,
+`clippy` and `test` jobs.
