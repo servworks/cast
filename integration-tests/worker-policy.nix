@@ -92,7 +92,7 @@ in pkgs.testers.runNixOSTest {
     };
     controller = { ... }: {
       nix.settings = { experimental-features = [ "nix-command" ]; substituters = pkgs.lib.mkForce []; max-jobs = 0; };
-      environment.systemPackages = [ pkgs.openssh pkgs.jq pkgs.binutils ];
+      environment.systemPackages = [ pkgs.openssh pkgs.jq pkgs.binutils pkgs.socat ];
       virtualisation.additionalPaths = pkgs.lib.optionals (pkgs.stdenv.hostPlatform.system == "x86_64-linux") [ cross.stdenv.cc.bintools ];
       virtualisation.memorySize = 1024;
     };
@@ -130,13 +130,13 @@ in pkgs.testers.runNixOSTest {
     controller.succeed("printf '%s\\n' " + shlex.quote(machine) + " > /tmp/machines")
     drv = controller.succeed("nix-instantiate ${expression} --argstr nonce ordinary").strip()
     controller.succeed("nix copy --derivation --to " + shlex.quote(store) + " " + shlex.quote(drv))
-    # Collects the JSON log that Nix and its build hook both write through one FIFO reader.
+    # Collects the JSON log of Nix and its build hook on a socket, one file per connection.
     def observe(path):
-        controller.succeed(f"rm -f {path} {path}.fifo && mkfifo {path}.fifo && {{ (exec 3<>{path}.fifo; exec cat <&3 > {path}) >/dev/null 2>&1 & echo $! > {path}.reader; }}")
+        controller.succeed(f"rm -rf {path}.sock {path}.d && mkdir {path}.d && {{ socat UNIX-LISTEN:{path}.sock,fork SYSTEM:'cat > {path}.d/$$' >/dev/null 2>&1 & echo $! > {path}.reader; }} && while [ ! -S {path}.sock ]; do sleep 0.1; done")
     def collected(path):
         controller.succeed(f"sleep 1; reader=$(cat {path}.reader); kill $reader; while kill -0 $reader 2>/dev/null; do sleep 0.1; done")
-        return [json.loads(line) for line in controller.succeed("cat " + path).splitlines()]
-    flags = "--max-jobs 0 --option json-log-path /tmp/observations.ndjson.fifo --option system muros-controller --option extra-platforms " + shlex.quote("") + " --builders @/tmp/machines "
+        return [json.loads(line) for line in controller.succeed(f"cat {path}.d/*").splitlines()]
+    flags = "--max-jobs 0 --option json-log-path /tmp/observations.ndjson.sock --option system muros-controller --option extra-platforms " + shlex.quote("") + " --builders @/tmp/machines "
     observe("/tmp/observations.ndjson")
     result = json.loads(controller.succeed("nix build --no-link --json " + flags + shlex.quote(drv + "^*") + " 2>/tmp/build.log || { cat /tmp/build.log >&2; exit 1; }"))
     assert len(result) == 1 and set(result[0]["outputs"]) == {"out", "dev"}, result
@@ -158,7 +158,7 @@ in pkgs.testers.runNixOSTest {
         slots_drv = controller.succeed("nix-instantiate ${concurrency} --argstr nonce " + nonce + " --argstr expectedCores " + str(cores)).strip()
         controller.succeed("nix copy --derivation --to " + shlex.quote(endpoint) + " " + shlex.quote(slots_drv))
         observe(path)
-        controller.succeed("nix build --store " + shlex.quote(endpoint) + " --no-link --max-jobs 19 --cores 23 --option json-log-path " + path + ".fifo " + shlex.quote(slots_drv + "^*"))
+        controller.succeed("nix build --store " + shlex.quote(endpoint) + " --no-link --max-jobs 19 --cores 23 --option json-log-path " + path + ".sock " + shlex.quote(slots_drv + "^*"))
         records = collected(path)
         running = set()
         peak = count = 0
