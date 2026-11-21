@@ -18,3 +18,43 @@ muros.job {
     cache = target,
     run = "cargo test --locked --workspace --all-targets --all-features",
 }
+
+-- Pushes to main and develop run the checks; v* tags also release static builds.
+muros.trigger = { mode = "push_or_tag", branches = { "main", "develop" }, tags = { "v*" } }
+if muros.context.event == "tag" then
+    local targets = { { "x86_64-linux", "amd64" }, { "aarch64-linux", "arm64" } }
+    local needs = {}
+    for _, target in ipairs(targets) do
+        local system, arch = target[1], target[2]
+        muros.recipe { name = "static-" .. arch, attribute = "packages." .. system .. ".muros-static" }
+        muros.job {
+            name = "verify-" .. arch,
+            system = system,
+            shell = ".#default",
+            needs = { "static-" .. arch },
+            run = function(step)
+                local bin = step.inputs["static-" .. arch].out .. "/bin"
+                step.sh("bash tests/check-static.sh " .. bin)
+                step.sh("bash tests/smoke.sh " .. bin)
+            end,
+        }
+        needs[#needs + 1] = "static-" .. arch
+        needs[#needs + 1] = "verify-" .. arch
+    end
+    muros.job {
+        name = "release",
+        needs = needs,
+        cancel = false,
+        run = function(step)
+            local names = {}
+            for _, target in ipairs(targets) do
+                local name = "muros-linux-" .. target[2]
+                local bin = step.inputs["static-" .. target[2]].out .. "/bin"
+                step.sh("mkdir -p " .. name .. " && cp " .. bin .. "/muros " .. bin .. "/murosd " .. bin .. "/murosadm " .. name .. "/")
+                step.artifact(name, { name .. "/*" })
+                names[#names + 1] = name
+            end
+            step.emit("release", { tag = muros.context.tag, artifacts = names })
+        end,
+    }
+end
