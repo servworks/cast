@@ -877,3 +877,52 @@ async fn pages_and_listings_stay_fast_with_100_000_runs() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn malformed_foreign_cookies_neither_break_pages_nor_sign_in() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let junk = "=; broken; tracker=a=b=c; %zz=%zz; theme=\"unterminated";
+    let response = fixture
+        .request("GET", "/", &[("cookie", junk)], &[])
+        .await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a public page ignores foreign cookies"
+    );
+    assert!(body(response).await?.contains("team/project"));
+    let response = fixture
+        .request(
+            "GET",
+            "/",
+            &[("cookie", junk), ("x-user", "alice"), ("x-groups", "admin")],
+            &[],
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = response.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookies = format!("{junk}; {session}");
+    let response = fixture
+        .request(
+            "GET",
+            "/settings",
+            &[
+                ("cookie", &cookies),
+                ("x-user", "alice"),
+                ("x-groups", "admin"),
+            ],
+            &[],
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        body(response).await?.contains("API tokens"),
+        "the session survives junk around it"
+    );
+    Ok(())
+}
