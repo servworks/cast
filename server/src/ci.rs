@@ -332,15 +332,27 @@ pub fn job_name(attr: &str) -> Option<&str> {
     attr.strip_prefix(JOB)?.strip_prefix("::")
 }
 
-fn step_path() -> Result<PathBuf> {
-    let current = std::env::current_exe()?;
-    let step = current
-        .parent()
-        .context("server executable has no directory")?
-        .join("muros-step");
+/// The `muros-step` executable for workers whose native system is `system`.
+fn step_path(state: &AppState, system: &str) -> Result<PathBuf> {
+    let step = if system == muros::recipes::native_system() {
+        std::env::current_exe()?
+            .parent()
+            .context("server executable has no directory")?
+            .join("muros-step")
+    } else {
+        state
+            .config
+            .jobs
+            .muros_step
+            .get(system)
+            .cloned()
+            .with_context(|| {
+                format!("no muros-step for {system} workers; set jobs.muros-step.{system}")
+            })?
+    };
     ensure!(
         step.starts_with("/nix/store/") && step.is_file(),
-        "muros-step must be installed next to murosd from the Nix store to run jobs on workers"
+        "muros-step for {system} must be installed from the Nix store to run jobs on workers"
     );
     Ok(step)
 }
@@ -860,7 +872,8 @@ pub async fn probe(
         let key = crate::builders::prepare_key(state)
             .await?
             .context("builder SSH key is not configured")?;
-        let step = step_path()?;
+        let system = &binding.profile.package_system;
+        let step = step_path(state, system)?;
         copy_to(binding, &key, &[store_directory(&step)?]).await?;
         let directory = tempfile::tempdir_in(&state.config.state.path)?;
         let operation = format!(
@@ -886,6 +899,17 @@ pub async fn probe(
         ensure!(
             (61184..=65519).contains(&uid),
             "the job probe ran as uid {uid}, not as a systemd DynamicUser"
+        );
+        ensure!(
+            report["version"] == env!("CARGO_PKG_VERSION"),
+            "the worker ran muros-step {}, not {}",
+            report["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        ensure!(
+            report["system"] == system.as_str(),
+            "the worker's muros-step runs as {}, not as its native {system}",
+            report["system"]
         );
         Ok::<_, anyhow::Error>(report)
     }
@@ -973,14 +997,15 @@ async fn select_worker(
     }
     let mut busy = false;
     let mut failures = Vec::new();
-    let mut candidates = crate::workers::bindings(state).await?;
-    candidates.sort_by_key(|candidate| Some(candidate.machine.name.as_str()) == avoid);
-    for candidate in candidates {
-        let name = candidate.machine.name.clone();
-        if !candidate.machine.enabled || !candidate.machine.systems.contains(&spec.system) {
+    let mut eligible = Vec::new();
+    for candidate in crate::workers::bindings(state).await? {
+        if !candidate.machine.enabled
+            || candidate.profile.package_system != spec.system
+            || !candidate.machine.systems.contains(&spec.system)
+        {
             continue;
         }
-        let policy = crate::secrets::policy(state, &name).await?;
+        let policy = crate::secrets::policy(state, &candidate.machine.name).await?;
         let trusted_worker = policy.as_ref().is_some_and(|policy| policy.trusted);
         let labels: Vec<String> = policy
             .as_ref()
@@ -995,6 +1020,21 @@ async fn select_worker(
         {
             continue;
         }
+        eligible.push(candidate);
+    }
+    if let Err(error) = step_path(state, &spec.system)
+        && !eligible.is_empty()
+    {
+        return Ok(Selection::Missing(format!("{error:#}")));
+    }
+    if eligible
+        .iter()
+        .any(|candidate| Some(candidate.machine.name.as_str()) != avoid)
+    {
+        eligible.retain(|candidate| Some(candidate.machine.name.as_str()) != avoid);
+    }
+    for candidate in eligible {
+        let name = candidate.machine.name.clone();
         let Some((_, jobs)) = worker_jobs(state, &name).await? else {
             continue;
         };
@@ -1045,7 +1085,7 @@ async fn select_worker(
         )
     } else if spec.secrets.is_empty() {
         format!(
-            "no enabled, execution-verified worker for {} with labels {:?}",
+            "no enabled, execution-verified worker whose native system is {} with labels {:?}",
             spec.system,
             spec.worker_labels()
         )
@@ -1110,7 +1150,7 @@ async fn session(
         .find(|job| job.name == name)
         .with_context(|| format!("job {name} is absent from the run plan"))?;
     let environment = environment_path(environment)?;
-    let step = step_path()?;
+    let step = step_path(state, &binding.profile.package_system)?;
     let event = crate::rules::event(state, &parent.id).await?;
     let trusted_run = event.as_ref().is_none_or(|event| event.trusted());
     ensure!(

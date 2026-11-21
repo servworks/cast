@@ -29,6 +29,15 @@ pub struct Config {
     pub ui: Ui,
     pub secrets: Secrets,
     pub artifacts: Artifacts,
+    pub jobs: Jobs,
+}
+
+/// CI job runtime settings.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Jobs {
+    /// `muros-step` executables for worker systems other than murosd's own.
+    pub muros_step: std::collections::BTreeMap<String, PathBuf>,
 }
 
 impl Default for Config {
@@ -52,6 +61,7 @@ impl Default for Config {
             ui: Ui::default(),
             secrets: Secrets::default(),
             artifacts: Artifacts::default(),
+            jobs: Jobs::default(),
         }
     }
 }
@@ -564,6 +574,13 @@ impl Config {
             self.artifacts.max_bytes()? >= 1024 && self.artifacts.max_run_bytes()? >= 1024,
             "artifact limits must be at least 1 KiB"
         );
+        for (system, path) in &self.jobs.muros_step {
+            muros::builder::validate_word(system).context("jobs.muros-step system")?;
+            ensure!(
+                path.starts_with("/nix/store/") && path.ends_with("bin/muros-step"),
+                "jobs.muros-step.{system} must be a Nix store path ending in bin/muros-step"
+            );
+        }
         Ok(())
     }
 
@@ -638,6 +655,23 @@ mod tests {
         }
         let config: Config = toml::from_str("[artifacts]\nmax-size = '512B'")?;
         assert!(config.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn job_step_paths_name_a_system_and_a_store_executable() -> Result<()> {
+        let config: Config = toml::from_str(
+            "[jobs.muros-step]\naarch64-linux = '/nix/store/abc-muros-static/bin/muros-step'",
+        )?;
+        config.validate()?;
+        for bad in [
+            "aarch64-linux = '/usr/bin/muros-step'",
+            "aarch64-linux = '/nix/store/abc-muros/bin/murosd'",
+            "'bad system' = '/nix/store/abc-muros/bin/muros-step'",
+        ] {
+            let config: Config = toml::from_str(&format!("[jobs.muros-step]\n{bad}"))?;
+            assert!(config.validate().is_err(), "{bad}");
+        }
         Ok(())
     }
 

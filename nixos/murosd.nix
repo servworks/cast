@@ -61,6 +61,12 @@ in {
       default = 8192;
       description = "TasksMax for murosd and its evaluator and Git subprocesses.";
     };
+    stepPackages = lib.mkOption {
+      type = lib.types.attrsOf lib.types.package;
+      default = { };
+      example = lib.literalExpression ''{ aarch64-linux = muros.packages.aarch64-linux.muros-static; }'';
+      description = "Packages providing bin/muros-step for CI workers of other native systems, built from the same muros.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -84,6 +90,7 @@ in {
       database.url = lib.mkDefault (if localPostgres then
         "postgresql:///murosd?host=/run/postgresql&user=murosd"
         else "sqlite://${state}/server.db?mode=rwc");
+      jobs.muros-step = lib.mapAttrs (_: package: "${package}/bin/muros-step") cfg.stepPackages;
     };
     users.groups.murosd = { };
     users.users.murosd = { isSystemUser = true; group = "murosd"; home = state; };

@@ -65,6 +65,7 @@ fn probe() -> ExitCode {
         });
     let report = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "system": muros::recipes::native_system(),
         "uid": uid,
         "cache": std::env::var_os("CACHE_DIRECTORY").is_some(),
     });

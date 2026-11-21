@@ -52,6 +52,11 @@ post-build = [] # argv arrays, executed after publishing
 # max-size = "2GiB"      # one artifact of a CI job
 # max-run-size = "10GiB" # all artifacts of one run
 
+[jobs.muros-step]
+# CI jobs run only on workers whose native system has a muros-step; murosd's own
+# system uses the one installed next to murosd. Build others from the same muros.
+# aarch64-linux = "/nix/store/...-muros-static/bin/muros-step"
+
 [secrets]
 # key-file = "/run/credentials/murosd.service/secrets-key" # 32 bytes, hex or base64; enables job secrets
 

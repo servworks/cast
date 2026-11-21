@@ -51,8 +51,21 @@ the operator allows. Every ten minutes the worker deletes [job
 caches](recipes.md#jobs) unused for `jobs.cacheAge` (default `14d`), then the
 least recently used ones until all fit in `jobs.cacheSize` (default `50G`).
 `muros builder inspect NAME` shows the result of the last pass under `caches`:
-its size, entries, limits and what it evicted. Jobs run only for the worker's
-own system; emulated job systems are not supported.
+its size, entries, limits and what it evicted. A job runs only on a worker
+whose native system is the job's `system`, even if the worker can also build
+that system under emulation; emulated job systems are not supported.
+
+The server runs its own `muros-step` on workers of its own system. Workers of
+another system need a `muros-step` built from the same muros for that system,
+such as the static package:
+
+```nix
+services.murosd.stepPackages.aarch64-linux = muros.packages.aarch64-linux.muros-static;
+```
+
+This sets `jobs.muros-step.aarch64-linux` in the server's TOML. The job probe
+checks that the worker's `muros-step` has the server's version and runs as the
+worker's native system.
 
 Activation is a separate administrator operation. The dedicated account defaults
 to `muros-worker`; register that username in Muros. No emulator is installed by
