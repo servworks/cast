@@ -19,7 +19,7 @@ let
       name = "greet",
       shell = ".#ci",
       artifacts = { "out/**" },
-      run = "test \"$(cat marker)\" = from-repository; hello; id -u > /dev/stderr; mkdir -p out; echo artifact-content > out/greeting.txt; cp \"$(command -v hello)\" out/hello; echo job-finished",
+      run = "test \"$(cat marker)\" = from-repository; hello; git --version; curl --version > /dev/null; id -u > /dev/stderr; mkdir -p out; echo artifact-content > out/greeting.txt; cp \"$(command -v hello)\" out/hello; echo job-finished",
     }
     muros.job {
       name = "report",
