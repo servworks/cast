@@ -81,7 +81,8 @@ is separate from candidate selection.
 Each job entry records an `error_sha256` digest instead of the raw evaluator
 output. A manifest is capped at 32 MiB: past that, `jobs` stops and
 `jobs_truncated` is true, while `job_count` still gives the full count. An
-evaluation producing more than `eval.max-jobs` jobs (default 20 000) fails, an
+evaluation producing more than `eval.max-jobs` jobs (default 20 000, counting
+each CI job and its environment as two) fails, an
 evaluator line may not exceed 4 MiB, and each stored evaluation error is cut to
 16 KiB.
 

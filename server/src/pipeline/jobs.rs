@@ -35,6 +35,11 @@ pub(super) async fn evaluate(
     capture: &Arc<LiveLog>,
     stored: usize,
 ) -> Result<usize> {
+    ensure!(
+        stored + 2 * jobs.len() <= state.config.eval.max_jobs,
+        "evaluation produced more than {} jobs, counting each CI job and its environment; narrow the selection or raise eval.max-jobs",
+        state.config.eval.max_jobs
+    );
     let root = root(config);
     let flake = crate::locks::has_flake(worktree, &root);
     if let Some(job) = jobs.iter().find(|job| job.shell.is_some()) {
