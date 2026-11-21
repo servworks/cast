@@ -42,7 +42,9 @@ that UID is a `DynamicUser`. A failed probe is retried after ten minutes.
 `muros builder probe-jobs NAME` probes at once, and
 `GET /api/v1/builders/{name}/policy` shows the result. A worker runs as many
 jobs at once as its Nix `jobs` count, or `muros builder policy NAME --slots N`.
-Jobs wait while every suitable worker is busy.
+Jobs wait while every suitable worker is busy, and queued jobs of different runs
+take turns. A job whose worker failed it for an infrastructure reason, such as
+a dropped SSH session, runs once more, on another worker when one fits.
 
 Jobs also respect the worker's policy: `--trusted` workers receive secrets and
 never run untrusted changes, `--label` values must cover a job's `labels` and
