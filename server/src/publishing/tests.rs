@@ -719,6 +719,40 @@ async fn pins_belong_to_the_first_repository_that_publishes_them() -> Result<()>
 }
 
 #[tokio::test]
+async fn startup_gives_pins_of_earlier_publications_to_their_repository() -> Result<()> {
+    let (_root, state, parent, target) = fixture(vec![vec!["true".into()]], true).await?;
+    let (queued, _, snapshot) = handoff(&state, &parent, &target).await?;
+    let mut named = queued.clone().into_active_model();
+    named.pin_name = Set(Some("pkg".into()));
+    named.update(&state.db).await?;
+    let endpoint = state.config.publish.attic_endpoint.clone().unwrap();
+    let (_, key) = pin_key(&endpoint, "pkg")?;
+    pin_generation::ActiveModel {
+        id: Set(key.clone()),
+        run_created_at: Set(snapshot.run_created_at),
+        queued_at: Set(database::now()),
+        publication_id: Set(queued.id.clone()),
+    }
+    .insert(&state.db)
+    .await?;
+    pin_owner::Entity::delete_many().exec(&state.db).await?;
+    recover(&state).await?;
+    let owner = pin_owner::Entity::find_by_id(&key)
+        .one(&state.db)
+        .await?
+        .expect("startup seeds the owner from the existing pin generation");
+    assert_eq!(owner.repo_id, parent.repo_id);
+    assert_eq!(owner.name, "pkg");
+    recover(&state).await?;
+    assert_eq!(
+        pin_owner::Entity::find().count(&state.db).await?,
+        1,
+        "seeding is idempotent"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn publications_only_reach_caches_the_repository_may_use() -> Result<()> {
     let (_root, state, parent, target) = fixture(vec![], true).await?;
     assert!(allowed_caches(&state, &parent.repo_id).await?.is_none());
