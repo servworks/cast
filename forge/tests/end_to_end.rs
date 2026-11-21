@@ -1,12 +1,12 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU16, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
@@ -14,9 +14,9 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{Path, State},
-    http::{Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use hmac::{Hmac, Mac};
 use muros_forge::{
@@ -29,7 +29,7 @@ use muros_server::{
     AppState,
     database::{
         self,
-        entities::{job, run, token},
+        entities::{job, repo, run, token, trigger_delivery},
     },
 };
 use muros_token::{Access, Permissions};
@@ -40,10 +40,24 @@ use tower::ServiceExt;
 
 const SECRET: &[u8] = b"test-webhook-secret-value";
 
+/// A scripted answer the forge gives to the next commit status request.
+#[derive(Clone)]
+enum Answer {
+    Code(u16, Vec<(&'static str, String)>),
+    Large,
+    Disconnect,
+    Stall,
+}
+
 #[derive(Clone, Default)]
 struct Recorded {
     root: PathBuf,
     statuses: Arc<Mutex<Vec<(String, Value)>>>,
+    headers: Arc<Mutex<Vec<HeaderMap>>>,
+    arrivals: Arc<Mutex<Vec<Instant>>>,
+    answers: Arc<Mutex<VecDeque<Answer>>>,
+    hits: Arc<AtomicUsize>,
+    stolen: Arc<AtomicUsize>,
     releases: Arc<Mutex<Vec<Value>>>,
     assets: Arc<Mutex<Vec<(String, usize)>>>,
     comments: Arc<Mutex<Vec<(String, Value)>>>,
@@ -52,6 +66,7 @@ struct Recorded {
 }
 
 async fn file(State(forge): State<Recorded>, Path(path): Path<String>) -> Response {
+    forge.hits.fetch_add(1, Ordering::SeqCst);
     if !FsPath::new(&path)
         .components()
         .all(|part| matches!(part, std::path::Component::Normal(_)))
@@ -67,8 +82,33 @@ async fn file(State(forge): State<Recorded>, Path(path): Path<String>) -> Respon
 async fn status(
     State(forge): State<Recorded>,
     Path((owner, name, commit)): Path<(String, String, String)>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    forge.arrivals.lock().unwrap().push(Instant::now());
+    let answer = forge.answers.lock().unwrap().pop_front();
+    match answer {
+        Some(Answer::Code(code, extra)) => {
+            let mut response = StatusCode::from_u16(code).unwrap().into_response();
+            for (name, value) in extra {
+                response.headers_mut().insert(name, value.parse().unwrap());
+            }
+            return response;
+        }
+        Some(Answer::Large) => {
+            return (StatusCode::CREATED, vec![b'x'; 1024 * 1024 + 1]).into_response();
+        }
+        Some(Answer::Disconnect) => {
+            let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+                Ok(Bytes::from_static(b"{")),
+                Err(std::io::Error::other("lost acknowledgement")),
+            ];
+            let body = Body::from_stream(futures_util::stream::iter(chunks));
+            return (StatusCode::CREATED, body).into_response();
+        }
+        Some(Answer::Stall) => std::future::pending::<()>().await,
+        None => {}
+    }
     if forge
         .failures
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -85,7 +125,13 @@ async fn status(
         .lock()
         .unwrap()
         .push((format!("{owner}/{name}@{commit}"), body));
+    forge.headers.lock().unwrap().push(headers);
     StatusCode::CREATED.into_response()
+}
+
+async fn stolen(State(forge): State<Recorded>) -> StatusCode {
+    forge.stolen.fetch_add(1, Ordering::SeqCst);
+    StatusCode::CREATED
 }
 
 async fn comment(
@@ -198,19 +244,8 @@ impl Fixture {
         event: &str,
         payload: &Value,
     ) -> Result<(StatusCode, Value)> {
-        let response = self
-            .hooks()
-            .oneshot(signed(
-                kind,
-                id,
-                event,
-                &serde_json::to_vec(payload)?,
-                SECRET,
-            ))
-            .await?;
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 65536).await?;
-        Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+        let body = serde_json::to_vec(payload)?;
+        reply(&self.hooks(), signed(kind, id, event, &body, SECRET)).await
     }
 
     fn follower(&self) -> Result<Follower> {
@@ -219,18 +254,37 @@ impl Fixture {
     }
 
     async fn run(&self) -> Result<run::Model> {
-        let id = muros_server::pipeline::enqueue(
-            &self.state,
-            &self.repository().await?,
-            "main",
-            &self.head,
-        )
-        .await?
-        .unwrap();
+        self.enqueue("main").await
+    }
+
+    async fn enqueue(&self, branch: &str) -> Result<run::Model> {
+        let repository = self.repository().await?;
+        let id = muros_server::pipeline::enqueue(&self.state, &repository, branch, &self.head)
+            .await?
+            .unwrap();
         Ok(run::Entity::find_by_id(&id)
             .one(&self.state.db)
             .await?
             .unwrap())
+    }
+
+    async fn control(&self, token: &str, path: &str) -> Result<StatusCode> {
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())?;
+        let app = muros_server::api::router(self.state.clone());
+        Ok(app.oneshot(request).await?.status())
+    }
+
+    fn token_file(&self) -> PathBuf {
+        self.config.forges["local"].token_file.clone().unwrap()
+    }
+
+    fn arrivals(&self) -> Vec<Instant> {
+        self.forge.arrivals.lock().unwrap().clone()
     }
 
     async fn repository(&self) -> Result<String> {
@@ -296,6 +350,7 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
             "/api/v1/repos/{owner}/{name}/releases/{id}/assets",
             post(asset),
         )
+        .route("/stolen", any(stolen))
         .with_state(forge.clone());
     let (forge_address, forge_task) = serve(routes).await?;
     let origin = format!("http://{forge_address}/");
@@ -318,31 +373,12 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
         "test",
     )
     .await?;
-    let (encoded, claims) = state.token_key.as_ref().unwrap().issue(
-        "integration:forge".into(),
-        Duration::from_secs(3600),
-        Access {
-            repos: BTreeMap::from([(
-                "alias/*".to_owned(),
-                Permissions {
-                    read: true,
-                    trigger: true,
-                    ..Default::default()
-                },
-            )]),
-        },
-    )?;
-    token::ActiveModel {
-        id: Set(claims.jti.clone()),
-        name: Set("forge".into()),
-        subject: Set(claims.sub),
-        scopes: Set(serde_json::to_value(&claims.access)?),
-        expiry: Set(claims.exp as i64),
-        issued_by: Set("test".into()),
-        revoked: Set(false),
-    }
-    .insert(&state.db)
-    .await?;
+    let integration = Permissions {
+        read: true,
+        trigger: true,
+        ..Default::default()
+    };
+    let encoded = issue(&state, "integration:forge", integration).await?;
     let token_file = root.path().join("integration-token");
     std::fs::write(&token_file, encoded)?;
     let forge_token = root.path().join("forge-token");
@@ -382,6 +418,35 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
         origin,
         tasks: vec![forge_task, murosd_task],
     })
+}
+
+async fn reply(app: &Router, request: Request<Body>) -> Result<(StatusCode, Value)> {
+    let response = app.clone().oneshot(request).await?;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 65536).await?;
+    Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+}
+
+async fn issue(state: &AppState, subject: &str, permissions: Permissions) -> Result<String> {
+    let (encoded, claims) = state.token_key.as_ref().unwrap().issue(
+        subject.into(),
+        Duration::from_secs(3600),
+        Access {
+            repos: BTreeMap::from([("alias/*".to_owned(), permissions)]),
+        },
+    )?;
+    token::ActiveModel {
+        id: Set(claims.jti.clone()),
+        name: Set(subject.into()),
+        subject: Set(claims.sub),
+        scopes: Set(serde_json::to_value(&claims.access)?),
+        expiry: Set(claims.exp as i64),
+        issued_by: Set("test".into()),
+        revoked: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+    Ok(encoded)
 }
 
 fn signed(kind: Kind, id: &str, event: &str, body: &[u8], secret: &[u8]) -> Request<Body> {
@@ -837,5 +902,634 @@ async fn pull_requests_become_changes_whose_trust_murosd_decides() -> Result<()>
         assert_eq!(comments[0].0, "6");
         assert_eq!(comments[0].1["body"], "looks fine");
     }
+    Ok(())
+}
+
+fn signature_header(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Github => "x-hub-signature-256",
+        Kind::Gitea => "x-gitea-signature",
+    }
+}
+
+async fn deliveries(state: &AppState) -> Result<u64> {
+    Ok(trigger_delivery::Entity::find().count(&state.db).await?)
+}
+
+#[tokio::test]
+async fn hmac_is_checked_on_the_raw_body_before_parsing_and_payload_urls_are_never_fetched()
+-> Result<()> {
+    for kind in [Kind::Github, Kind::Gitea] {
+        let f = fixture(kind).await?;
+        let mut payload = f.payload("refs/heads/main", &f.head);
+        payload["repository"]["clone_url"] = json!("http://untrusted.invalid/do-not-fetch.git");
+        let body = serde_json::to_vec(&payload)?;
+        let name = signature_header(kind);
+        for case in [
+            "wrong",
+            "missing",
+            "duplicate",
+            "unicode",
+            "prefix",
+            "changed",
+            "unsigned-json",
+        ] {
+            let mut request = signed(kind, case, "push", &body, SECRET);
+            match case {
+                "wrong" => request = signed(kind, case, "push", &body, b"wrong-secret"),
+                "missing" => {
+                    request.headers_mut().remove(name);
+                }
+                "duplicate" => {
+                    let value = request.headers()[name].clone();
+                    request.headers_mut().append(name, value);
+                }
+                "unicode" => {
+                    let value = axum::http::HeaderValue::from_bytes(&[0xff; 64])?;
+                    request.headers_mut().insert(name, value);
+                }
+                "prefix" => {
+                    request.headers_mut().insert(name, "sha1=abcd".parse()?);
+                }
+                "changed" => {
+                    *request.body_mut() = Body::from([body.clone(), b" ".to_vec()].concat());
+                }
+                "unsigned-json" => {
+                    request = signed(kind, case, "push", b"not-json", b"wrong-secret");
+                }
+                _ => unreachable!(),
+            }
+            let status = f.hooks().oneshot(request).await?.status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{case}");
+        }
+        let malformed = signed(kind, "malformed", "push", b"not-json", SECRET);
+        assert_eq!(
+            f.hooks().oneshot(malformed).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            f.push(kind, "ping", "ping", &json!({})).await?.1["ignored"],
+            true
+        );
+        for duplicate in [
+            format!("x-{}-event", kind.as_str()),
+            format!("x-{}-delivery", kind.as_str()),
+            "content-type".into(),
+        ] {
+            let mut request = signed(kind, "duplicate-header", "push", &body, SECRET);
+            let value = request.headers()[&duplicate].clone();
+            let header = duplicate.parse::<axum::http::HeaderName>()?;
+            request.headers_mut().append(header, value);
+            let status = f.hooks().oneshot(request).await?.status();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{duplicate}");
+        }
+        assert_eq!(deliveries(&f.state).await?, 0);
+        assert_eq!(f.forge.hits.load(Ordering::SeqCst), 0);
+        let (status, response) = f.push(kind, "valid", "push", &payload).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+        assert_eq!(response["queued"], true);
+        let queued = trigger_delivery::Entity::find()
+            .one(&f.state.db)
+            .await?
+            .unwrap();
+        assert_eq!(queued.repo_url, format!("{}team/project.git", f.origin));
+        assert_eq!(run::Entity::find().count(&f.state.db).await?, 0);
+        assert_eq!(f.forge.hits.load(Ordering::SeqCst), 0);
+        assert!(muros_server::triggers::process_one(&f.state).await?);
+        assert!(f.forge.hits.load(Ordering::SeqCst) > 0);
+        let runs = run::Entity::find().all(&f.state.db).await?;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].commit, f.head);
+        let secret = f.config.forges["local"]
+            .webhook_secret_file
+            .clone()
+            .unwrap();
+        std::fs::write(&secret, "rotated-webhook-secret")?;
+        assert_eq!(
+            f.push(kind, "old-secret", "push", &payload).await?.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let rotated = signed(kind, "rotated", "push", &body, b"rotated-webhook-secret");
+        assert_eq!(
+            f.hooks().oneshot(rotated).await?.status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_and_repeated_deliveries_of_one_push_queue_one_trigger() -> Result<()> {
+    let f = fixture(Kind::Github).await?;
+    let payload = f.payload("refs/heads/main", &f.head);
+    let body = serde_json::to_vec(&payload)?;
+    let app = f.hooks();
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let app = app.clone();
+        let request = signed(Kind::Github, "same-delivery", "push", &body, SECRET);
+        tasks.spawn(async move { reply(&app, request).await });
+    }
+    let mut queued = 0;
+    while let Some(result) = tasks.join_next().await {
+        let (status, response) = result??;
+        assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+        queued += usize::from(response["queued"] == true);
+    }
+    assert_eq!(queued, 1);
+    let (_, redelivered) = f.push(Kind::Github, "redelivery", "push", &payload).await?;
+    assert_eq!(redelivered["duplicate"], true);
+    assert_eq!(deliveries(&f.state).await?, 1);
+    assert!(muros_server::triggers::process_one(&f.state).await?);
+    assert!(!muros_server::triggers::process_one(&f.state).await?);
+    assert_eq!(run::Entity::find().count(&f.state.db).await?, 1);
+    Ok(())
+}
+
+fn stalled(started: Option<tokio::sync::mpsc::Sender<()>>) -> Body {
+    Body::from_stream(futures_util::stream::once(async move {
+        if let Some(started) = started {
+            let _ = started.send(()).await;
+        }
+        std::future::pending::<()>().await;
+        Ok::<_, std::io::Error>(Bytes::new())
+    }))
+}
+
+#[tokio::test]
+async fn body_and_receiver_bounds_apply_before_reading_and_release_after_cancellation() -> Result<()>
+{
+    let kind = Kind::Github;
+    let f = fixture(kind).await?;
+    let app = f.hooks();
+    let push = |id: &str, commit: &str| {
+        let body = serde_json::to_vec(&f.payload("refs/heads/main", commit)).unwrap();
+        signed(kind, id, "push", &body, SECRET)
+    };
+    let large = vec![b'x'; 1024 * 1024 + 1];
+    let (status, response) = reply(&app, signed(kind, "large", "push", &large, SECRET)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response["error"],
+        "webhook body exceeds 1 MiB or could not be read"
+    );
+    let (started, mut started_rx) = tokio::sync::mpsc::channel(64);
+    let mut tasks = tokio::task::JoinSet::new();
+    for (from, to, commit, expected) in [
+        (0, 8, "c", StatusCode::ACCEPTED),
+        (8, 64, "d", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        for index in from..to {
+            let mut request = push(&format!("slow-{index}"), &f.head);
+            *request.body_mut() = stalled(Some(started.clone()));
+            let app = app.clone();
+            tasks.spawn(async move { app.oneshot(request).await });
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in from..to {
+                started_rx.recv().await.unwrap();
+            }
+        })
+        .await?;
+        let request = push(&format!("during-{commit}"), &commit.repeat(40));
+        assert_eq!(reply(&app, request).await?.0, expected, "{from}..{to}");
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    let (status, response) = reply(&app, push("recovered", &"e".repeat(40))).await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(response["queued"], true);
+    let mut slow = push("timeout", &f.head);
+    *slow.body_mut() = stalled(None);
+    let started = Instant::now();
+    let (status, response) =
+        tokio::time::timeout(Duration::from_secs(12), reply(&app, slow)).await??;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response["error"], "webhook body timed out");
+    assert!(started.elapsed() < Duration::from_secs(6));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let silent: url::Url = format!("http://{}/", listener.local_addr()?).parse()?;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    let holder = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            held.push(socket);
+        }
+    });
+    let murosd = Murosd::new(silent, f.config.token_file.clone())?;
+    let app = router(Hooks::new(f.config.clone(), murosd));
+    for index in 0..8 {
+        let app = app.clone();
+        let request = push(&format!("held-{index}"), &f.head);
+        tasks.spawn(async move { app.oneshot(request).await });
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while accepted.load(Ordering::SeqCst) < 8 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        reply(&app, push("ninth", &f.head)).await?.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    let admitted = tokio::time::timeout(
+        Duration::from_millis(300),
+        app.clone().oneshot(push("after", &f.head)),
+    )
+    .await;
+    assert!(admitted.is_err(), "the released permit admits the delivery");
+    holder.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn tag_pushes_are_verified_against_remote_tags_under_the_tag_policy() -> Result<()> {
+    let kind = Kind::Github;
+    let f = fixture(kind).await?;
+    let repository = database::find_repo(&f.state.db, "alias", "local-name")
+        .await?
+        .unwrap();
+    let mut settings = muros_server::rules::settings(&f.state, &repository).await?;
+    settings.config = json!({"trigger": {"mode": "tag", "branches": ["main"], "tags": ["v*"]}});
+    muros_server::rules::save(&f.state, settings).await?;
+    let tag = f.payload("refs/tags/v1", &f.head);
+    assert_eq!(f.push(kind, "tag", "push", &tag).await?.1["queued"], true);
+    let missing = f.payload("refs/tags/v2", &f.head);
+    assert_eq!(
+        f.push(kind, "missing", "push", &missing).await?.1["queued"],
+        true
+    );
+    while muros_server::triggers::process_one(&f.state).await? {}
+    let rows = trigger_delivery::Entity::find().all(&f.state.db).await?;
+    let mut statuses: Vec<_> = rows
+        .iter()
+        .map(|row| (row.branch.as_str(), row.status.as_str()))
+        .collect();
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [("refs/tags/v1", "processed"), ("refs/tags/v2", "ignored")]
+    );
+    let runs = run::Entity::find().all(&f.state.db).await?;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].commit, f.head);
+    let event = muros_server::rules::event(&f.state, &runs[0].id)
+        .await?
+        .unwrap();
+    assert_eq!(event.tag.as_deref(), Some("v1"));
+    assert_eq!(
+        f.push(kind, "tag-again", "push", &tag).await?.1["duplicate"],
+        true
+    );
+    assert!(!muros_server::triggers::process_one(&f.state).await?);
+    assert_eq!(run::Entity::find().count(&f.state.db).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pushes_reach_murosd_only_for_one_enabled_registration_and_a_wanted_ref() -> Result<()> {
+    let kind = Kind::Github;
+    let f = fixture(kind).await?;
+    for case in ["unknown", "deleted", "zero", "branch", "notes"] {
+        let mut payload = f.payload("refs/heads/main", &f.head);
+        match case {
+            "unknown" => {
+                payload["repository"]["html_url"] = json!(format!("{}team/other", f.origin));
+                payload["repository"]["full_name"] = json!("team/other");
+            }
+            "deleted" => payload["deleted"] = json!(true),
+            "zero" => payload["after"] = json!("0".repeat(40)),
+            "branch" => payload["ref"] = json!("refs/heads/release/one"),
+            "notes" => payload["ref"] = json!("refs/notes/commits"),
+            _ => unreachable!(),
+        }
+        let (status, response) = f.push(kind, case, "push", &payload).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{case}");
+        assert_eq!(response["ignored"], true, "{case}");
+    }
+    let registered = database::find_repo(&f.state.db, "alias", "local-name")
+        .await?
+        .unwrap();
+    let enable = |enabled: bool| {
+        let mut row = sea_orm::IntoActiveModel::into_active_model(registered.clone());
+        row.enabled = Set(enabled);
+        row.update(&f.state.db)
+    };
+    enable(false).await?;
+    let payload = f.payload("refs/heads/main", &f.head);
+    assert_eq!(
+        f.push(kind, "disabled", "push", &payload).await?.1["ignored"],
+        true
+    );
+    enable(true).await?;
+    database::add_repo(
+        &f.state.db,
+        serde_json::from_value(json!({
+            "url": format!("{}team/project", f.origin), "owner": "alias", "name": "mirror"
+        }))?,
+        "test",
+    )
+    .await?;
+    assert_eq!(
+        f.push(kind, "ambiguous", "push", &payload).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(deliveries(&f.state).await?, 0);
+    Ok(())
+}
+
+fn aggregate(state: &str, description: &str) -> (String, String, String) {
+    ("muros".into(), state.into(), description.into())
+}
+
+async fn finish(f: &Fixture, parent: &run::Model, status: &str) -> Result<()> {
+    let fields = data(json!({ "status": status }));
+    muros_server::feed::append(&f.state, parent, "run.finished", fields).await?;
+    Ok(())
+}
+
+async fn drain(follower: &mut Follower) -> Result<()> {
+    while follower.step(Duration::ZERO).await? > 0 {}
+    Ok(())
+}
+
+#[tokio::test]
+async fn statuses_reach_the_configured_api_with_each_forge_credential_scheme() -> Result<()> {
+    for kind in [Kind::Github, Kind::Gitea] {
+        let f = fixture(kind).await?;
+        let parent = f.run().await?;
+        let mut follower = f.follower()?;
+        drain(&mut follower).await?;
+        finish(&f, &parent, "succeeded").await?;
+        drain(&mut follower).await?;
+        assert_eq!(
+            f.statuses(),
+            [
+                aggregate("pending", "Build is queued"),
+                aggregate("success", "All jobs succeeded or were cached"),
+            ]
+        );
+        for (path, body) in f.forge.statuses.lock().unwrap().iter() {
+            assert_eq!(path, &format!("team/project@{}", f.head));
+            assert_eq!(
+                body["target_url"],
+                format!("https://ci.example/runs/{}", parent.id)
+            );
+        }
+        let scheme = if kind == Kind::Github {
+            "Bearer"
+        } else {
+            "token"
+        };
+        for headers in f.forge.headers.lock().unwrap().iter() {
+            assert!(headers["user-agent"].to_str()?.starts_with("muros-forge/"));
+            assert_eq!(
+                headers["authorization"],
+                format!("{scheme} forge-token-value-123")
+            );
+            assert_eq!(
+                headers.contains_key("x-github-api-version"),
+                kind == Kind::Github
+            );
+        }
+        drop(follower);
+        assert_eq!(f.follower()?.step(Duration::ZERO).await?, 0);
+        assert_eq!(f.statuses().len(), 2, "a restart does not repost");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_newest_created_or_restarted_run_owns_a_commit_across_follower_restarts() -> Result<()>
+{
+    let f = fixture(Kind::Gitea).await?;
+    let control = Permissions {
+        control: true,
+        ..Default::default()
+    };
+    let token = issue(&f.state, "operator", control).await?;
+    let older = f.run().await?;
+    let newer = f.enqueue("release").await?;
+    finish(&f, &older, "succeeded").await?;
+    let mut follower = f.follower()?;
+    drain(&mut follower).await?;
+    let queued = aggregate("pending", "Build is queued");
+    assert_eq!(f.statuses(), [queued.clone(), queued.clone()]);
+    let cancel = format!("/api/v1/runs/{}/cancel", newer.id);
+    assert_eq!(f.control(&token, &cancel).await?, StatusCode::NO_CONTENT);
+    drain(&mut follower).await?;
+    assert_eq!(f.statuses()[2..], [aggregate("failure", "Build cancelled")]);
+    let mut finished = sea_orm::IntoActiveModel::into_active_model(older.clone());
+    finished.status = Set("succeeded".into());
+    finished.update(&f.state.db).await?;
+    let restart = format!("/api/v1/runs/{}/restart", older.id);
+    assert_eq!(f.control(&token, &restart).await?, StatusCode::OK);
+    drop(follower);
+    let mut follower = f.follower()?;
+    drain(&mut follower).await?;
+    assert_eq!(f.statuses()[3..], [queued]);
+    finish(&f, &newer, "cancelled").await?;
+    finish(&f, &older, "failed").await?;
+    drop(follower);
+    drain(&mut f.follower()?).await?;
+    assert_eq!(f.statuses()[4..], [aggregate("failure", "Build failed")]);
+    let recorded = f.forge.statuses.lock().unwrap().clone();
+    let url = |parent: &run::Model| format!("https://ci.example/runs/{}", parent.id);
+    assert_eq!(recorded[2].1["target_url"], url(&newer));
+    assert_eq!(recorded[4].1["target_url"], url(&older));
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_requests_are_redirect_free_bounded_and_reread_a_rotated_token() -> Result<()> {
+    let f = fixture(Kind::Github).await?;
+    std::fs::remove_file(f.token_file())?;
+    let parent = f.run().await?;
+    let mut follower = f.follower()?;
+    let stepping = tokio::spawn(async move {
+        let stepped = follower.step(Duration::ZERO).await;
+        (follower, stepped)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(f.arrivals().is_empty(), "nothing is sent without a token");
+    std::fs::write(f.token_file(), "rotated-forge-token\n")?;
+    let (mut follower, stepped) = tokio::time::timeout(Duration::from_secs(5), stepping).await??;
+    stepped?;
+    assert_eq!(
+        f.forge.headers.lock().unwrap()[0]["authorization"],
+        "Bearer rotated-forge-token"
+    );
+    f.forge.answers.lock().unwrap().extend([
+        Answer::Code(307, vec![("location", "/stolen".into())]),
+        Answer::Large,
+        Answer::Disconnect,
+    ]);
+    finish(&f, &parent, "cancelled").await?;
+    finish(&f, &parent, "failed").await?;
+    drain(&mut follower).await?;
+    assert_eq!(f.forge.stolen.load(Ordering::SeqCst), 0);
+    assert_eq!(f.arrivals().len(), 5);
+    assert_eq!(
+        f.statuses(),
+        [
+            aggregate("pending", "Build is queued"),
+            aggregate("failure", "Build failed"),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rate_limits_pause_delivery_until_the_forge_allows_it() -> Result<()> {
+    for kind in [Kind::Gitea, Kind::Github] {
+        let f = fixture(kind).await?;
+        let parent = f.run().await?;
+        finish(&f, &parent, "succeeded").await?;
+        let mut follower = Follower::new(f.config.clone(), f.murosd.clone())?
+            .with_retry_cap(Duration::from_secs(10));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let answer = match kind {
+            Kind::Gitea => Answer::Code(429, vec![("retry-after", "3".into())]),
+            Kind::Github => Answer::Code(
+                403,
+                vec![
+                    ("x-ratelimit-remaining", "0".into()),
+                    ("x-ratelimit-reset", (now.as_secs() + 4).to_string()),
+                ],
+            ),
+        };
+        f.forge.answers.lock().unwrap().push_back(answer);
+        drain(&mut follower).await?;
+        let arrivals = f.arrivals();
+        assert_eq!(arrivals.len(), 3);
+        let paused = arrivals[1] - arrivals[0];
+        assert!(paused >= Duration::from_millis(2900), "{paused:?}");
+        assert_eq!(
+            f.statuses(),
+            [
+                aggregate("pending", "Build is queued"),
+                aggregate("success", "All jobs succeeded or were cached"),
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopping_mid_request_leaves_the_status_for_the_next_follower() -> Result<()> {
+    let f = fixture(Kind::Github).await?;
+    f.run().await?;
+    f.forge.answers.lock().unwrap().push_back(Answer::Stall);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(f.follower()?.run(stopped));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.arrivals().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    stop.send(true)?;
+    tokio::time::timeout(Duration::from_secs(2), running).await??;
+    assert!(f.statuses().is_empty());
+    drain(&mut f.follower()?).await?;
+    assert_eq!(f.arrivals().len(), 2);
+    assert_eq!(f.statuses(), [aggregate("pending", "Build is queued")]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expired_cursor_backfills_only_the_newest_run_of_each_commit_once() -> Result<()> {
+    let f = fixture(Kind::Gitea).await?;
+    let older = f.run().await?;
+    let mut follower = f.follower()?;
+    drain(&mut follower).await?;
+    let newer = f.enqueue("release").await?;
+    muros_server::feed::append(&f.state, &newer, "job.started", Map::new()).await?;
+    for (parent, created, status) in [(&older, 100, "failed"), (&newer, 200, "succeeded")] {
+        let mut row = sea_orm::IntoActiveModel::into_active_model(parent.clone());
+        row.created_at = Set(created);
+        row.status = Set(status.into());
+        row.update(&f.state.db).await?;
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    muros_server::feed::expire(&f.state, Duration::ZERO).await?;
+    assert_eq!(follower.step(Duration::ZERO).await?, 0);
+    assert_eq!(
+        f.statuses()[1..],
+        [aggregate("success", "All jobs succeeded or were cached")]
+    );
+    assert_eq!(
+        f.forge.statuses.lock().unwrap()[1].1["target_url"],
+        format!("https://ci.example/runs/{}", newer.id)
+    );
+    drop(follower);
+    assert_eq!(f.follower()?.step(Duration::ZERO).await?, 0);
+    assert_eq!(f.statuses().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn statuses_follow_the_current_registration_of_a_repository() -> Result<()> {
+    let f = fixture(Kind::Gitea).await?;
+    let register = |name: &str, remote: &str| {
+        let input = json!({
+            "url": format!("{}team/{remote}.git", f.origin), "owner": "alias", "name": name
+        });
+        let state = f.state.clone();
+        async move { database::add_repo(&state.db, serde_json::from_value(input)?, "test").await }
+    };
+    let neighbour = register("neighbour", "neighbour").await?;
+    muros_server::pipeline::enqueue(&f.state, &neighbour.id, "main", &f.head).await?;
+    let first = f.run().await?;
+    let mut follower = f.follower()?;
+    drain(&mut follower).await?;
+    let paths = || -> Vec<String> {
+        let recorded = f.forge.statuses.lock().unwrap();
+        recorded.iter().map(|(path, _)| path.clone()).collect()
+    };
+    let at = |remote: &str| format!("team/{remote}@{}", f.head);
+    assert_eq!(paths(), [at("neighbour"), at("project")]);
+    let registered = repo::Entity::find_by_id(f.repository().await?)
+        .one(&f.state.db)
+        .await?
+        .unwrap();
+    let enable = |enabled: bool| {
+        let mut row = sea_orm::IntoActiveModel::into_active_model(registered.clone());
+        row.enabled = Set(enabled);
+        row.update(&f.state.db)
+    };
+    enable(false).await?;
+    finish(&f, &first, "succeeded").await?;
+    drain(&mut follower).await?;
+    assert_eq!(paths().len(), 3, "disabled repositories still report");
+    enable(true).await?;
+    f.enqueue("release").await?;
+    assert!(muros_server::roots::delete_repo(&f.state, &registered.id).await?);
+    drain(&mut follower).await?;
+    assert_eq!(paths().len(), 3, "deleted repositories do not report");
+    register("local-name", "other").await?;
+    let moved = f.run().await?;
+    drain(&mut follower).await?;
+    assert_eq!(
+        paths(),
+        [at("neighbour"), at("project"), at("project"), at("other")]
+    );
+    assert_eq!(
+        f.forge.statuses.lock().unwrap()[3].1["target_url"],
+        format!("https://ci.example/runs/{}", moved.id)
+    );
+    let mut unrelated = (*f.config).clone();
+    unrelated.state_directory = f.config.state_directory.with_file_name("unrelated-state");
+    unrelated.forges.get_mut("local").unwrap().origin = "https://elsewhere.example/".parse()?;
+    let mut unrelated = Follower::new(Arc::new(unrelated), f.murosd.clone())?;
+    drain(&mut unrelated).await?;
+    assert!(unrelated.cursor() > 0);
+    assert_eq!(paths().len(), 4, "unmatched remotes are not reported");
     Ok(())
 }
