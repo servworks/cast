@@ -745,7 +745,7 @@ async fn publications_only_reach_caches_the_repository_may_use() -> Result<()> {
     let plain = muros::repo_config::RepoConfig::default();
     assert_eq!(
         disallowed_caches(&state, &parent.repo_id, &plain).await?,
-        [state.config.publish.default_cache.clone()],
+        std::slice::from_ref(&state.config.publish.default_cache),
         "a configuration without a cache falls back to the server default"
     );
     let mut named = plain.clone();
