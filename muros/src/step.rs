@@ -1380,6 +1380,32 @@ muros.job {
     }
 
     #[tokio::test]
+    async fn emit_data_must_be_a_table() -> Result<()> {
+        const SCALAR: &str = r#"local muros = require("muros")
+muros.job { name = "notify", run = function(step) step.emit("note", "plain text") end }
+"#;
+        let files = [(".muros.lua", SCALAR)];
+        let lua = Some(planned_from(SCALAR, &files)?);
+        let ran = cached_as(
+            ("notify", Vec::new()),
+            "",
+            30,
+            &files,
+            lua,
+            None,
+            Caches::default(),
+        )
+        .await?;
+        assert!(
+            matches!(&ran.result, Frame::Result { error: Some(error), .. } if error.contains("step.emit data must be a table")),
+            "{:?}",
+            ran.result
+        );
+        assert!(ran.emits.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn caches_restore_own_or_default_and_save_only_when_writable() -> Result<()> {
         let own = tempfile::tempdir()?;
         let default = tempfile::tempdir()?;

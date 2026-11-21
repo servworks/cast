@@ -359,6 +359,9 @@ pub fn run(job: Job, step: Step, host: Rc<dyn Host>) -> Result<()> {
             "emit",
             native_callback(ctx, move |ctx, _, mut stack| {
                 let (event, data) = stack.consume::<(String, Value)>(ctx)?;
+                if !matches!(data, Value::Nil | Value::Table(_)) {
+                    return Err(fail(anyhow::anyhow!("step.emit data must be a table")));
+                }
                 let data = match value::to_json(ctx, data).map_err(fail)? {
                     Json::Null => json!({}),
                     Json::Array(items) if items.is_empty() => json!({}),
