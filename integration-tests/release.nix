@@ -42,11 +42,12 @@ let
   ];
   worker = { lib, ... }: {
     imports = [ (import ./worker-node.nix { inherit keys; }) ];
-    services.muros-worker.jobs = { enable = true; cacheSize = "100M"; };
+    services.muros-worker.jobs = { enable = true; cacheSize = "100M"; features = [ "userns" ]; };
     nix.settings = { experimental-features = [ "nix-command" ]; substituters = lib.mkForce [ ]; };
     services.openssh.hostKeys = [ { type = "ed25519"; path = "/etc/ssh/test_host_key"; } ];
     systemd.tmpfiles.rules = [ "C /etc/ssh/test_host_key 0600 root root - ${keys.snakeOilEd25519PrivateKey}" ];
     virtualisation.diskSize = 4096;
+    virtualisation.writableStoreUseTmpfs = false;
   };
 in pkgs.testers.runNixOSTest {
   name = "muros-release";
@@ -80,7 +81,7 @@ in pkgs.testers.runNixOSTest {
         serviceConfig.ExecStart = "${pkgs.git}/bin/git daemon --reuseaddr --export-all --base-path=/srv/git /srv/git";
       };
       networking.firewall.allowedTCPPorts = [ 9418 ];
-      virtualisation.memorySize = 2048;
+      virtualisation.memorySize = 3072;
     };
     arm = { ... }: {
       imports = [ worker ];
@@ -151,6 +152,8 @@ in pkgs.testers.runNixOSTest {
 
     enroll("remote", "builder", "x86_64-linux")
     enroll("arm", "arm", "aarch64-linux")
+    for name in ["remote", "arm"]:
+        api("PUT", f"builders/{name}/policy", {"trusted": False, "labels": ["userns"]})
     api("POST", "repos", {"owner": "self", "name": "muros", "url": "git://builder/project", "poll_interval": 1})
     tagged = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
     try:
@@ -163,6 +166,8 @@ in pkgs.testers.runNixOSTest {
                 print("JOB", json.dumps({key: row.get(key) for key in ["attr", "status", "error", "builder"]}))
                 if row["status"] == "failed":
                     print(server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{row['id']}/log || true")[-6000:])
+        if any(run["status"] == "failed" for run in api("GET", "runs")):
+            print(builder.execute("journalctl -b --no-pager -o short-monotonic | grep -v 'pam_unix\\|logind\\|sshd-session\\|systemd\\[[0-9]*\\]: \\(Stopp\\|Start\\|Reached\\|Closed\\|Removed\\)' | tail -150")[1])
     run = next(run for run in api("GET", "runs") if run["commit"] == tagged)
     assert run["status"] == "succeeded", run
     jobs = {job["attr"]: job for job in api("GET", f"runs/{run['id']}/jobs")}
