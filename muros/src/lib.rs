@@ -9,6 +9,7 @@ pub mod git;
 pub mod job_protocol;
 pub mod jobs;
 pub mod logstore;
+pub mod lua_worker;
 pub mod process;
 pub mod publish;
 pub mod recipes;

@@ -318,14 +318,18 @@ muros exec lint --only --input level=strict
 `muros exec JOB` runs a job of the current checkout the way a worker would. It
 needs no server:
 
-1. it evaluates `.muros.lua` with the local context: current branch and commit,
+1. it evaluates `.muros.lua` in the same isolated Lua worker murosd uses, with
+   the local context: current branch and commit,
    `--event` (default `push`), `--tag` and `--input`;
 2. builds the job environments with local Nix;
-3. builds needed recipes that name an `attribute` with `nix build`;
-4. runs needed jobs first, unless `--only` is given, passing their artifacts
+3. builds needed recipes with `nix build`; one without an `attribute` builds
+   every derivation of this system under its discovery roots, keyed by
+   attribute path in `step.inputs`;
+4. runs needed jobs first, unless `--only` is given (then their results count
+   as successful), passing their artifacts
    and outputs on;
 5. runs each job with `muros-step` in a bubblewrap sandbox, as the current user.
-   `--no-sandbox` runs it directly.
+   `--no-sandbox` runs it, and the Lua evaluation, directly.
 
 The checkout includes uncommitted and untracked files that git doesn't
 ignore. `--secret NAME=VALUE` or `NAME=@FILE` supplies a secret. `step.emit`

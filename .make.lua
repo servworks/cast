@@ -59,6 +59,9 @@ make.recipe { name = "test-hive-live-parity", desc = "compare active Hive HTML w
 make.recipe { name = "test-cli", desc = "CLI parsing, raw log streams, exit codes and executable API workflows",
   run = function() sh.cargo("test", "--locked", "-p", "muros-client", "--all-targets", "--", "--nocapture") end }
 
+make.recipe { name = "test-exec", desc = "muros exec: sandboxed Lua, discovered recipes, needed jobs and printed emits",
+  run = function() sh.cargo("test", "--locked", "-p", "muros-client", "--test", "exec", "--", "--ignored", "--nocapture") end }
+
 make.recipe { name = "test-import", desc = "state snapshot validation, atomic import and executable admin workflows",
   run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "import_state", "--", "--nocapture") end }
 

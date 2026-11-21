@@ -168,10 +168,7 @@ async fn recipe(
         bail!("{name} is neither a job nor a recipe");
     };
     let Some(attribute) = &recipe.attribute else {
-        eprintln!(
-            "[muros: recipe {name} discovers its attributes on the server; not built locally]"
-        );
-        return Ok(Some(Value::Null));
+        return discovered(root, recipe).await;
     };
     eprintln!("[muros: building recipe {name} ({attribute})]");
     let flake = root.join(&recipe.flake_dir);
@@ -195,6 +192,85 @@ async fn recipe(
         [single] => single["outputs"].clone(),
         many => Value::Array(many.iter().map(|item| item["outputs"].clone()).collect()),
     }))
+}
+
+/// Builds a recipe without an `attribute` the way the server discovers it: every derivation
+/// of this system under its discovery roots, keyed by attribute path.
+async fn discovered(root: &Path, recipe: &muros::repo_config::Recipe) -> Result<Option<Value>> {
+    let expression = recipe
+        .config()
+        .discovery_expression()
+        .context("recipe has no discovery roots")?;
+    let flake = root.join(&recipe.flake_dir).canonicalize()?;
+    let url = format!("git+file://{}", flake.display());
+    let system = recipes::native_system();
+    let collect = format!(
+        "let flake = builtins.getFlake {url}; selected = ({expression}) flake;
+           collect = path: value:
+             if (value.type or null) == \"derivation\" then
+               (if value.system == {system} then [ {{ attr = path; drv = value.drvPath; }} ] else [ ])
+             else if builtins.isAttrs value then
+               builtins.concatLists (builtins.attrValues (builtins.mapAttrs
+                 (name: child: collect (if path == \"\" then name else path + \".\" + name) child) value))
+             else [ ];
+         in collect \"\" selected",
+        url = muros::envs::nix_string(&url),
+        system = muros::envs::nix_string(&system),
+    );
+    eprintln!(
+        "[muros: discovering recipe {} in {}]",
+        recipe.name,
+        flake.display()
+    );
+    let output = Command::new("nix")
+        .args([
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "eval",
+            "--impure",
+            "--json",
+            "--expr",
+        ])
+        .arg(&collect)
+        .stderr(Stdio::inherit())
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let found: Vec<Value> = serde_json::from_slice(&output.stdout)?;
+    let mut outputs = serde_json::Map::new();
+    for entry in found {
+        let (attr, drv) = (
+            entry["attr"].as_str().unwrap_or_default(),
+            entry["drv"].as_str().unwrap_or_default(),
+        );
+        eprintln!("[muros: building {attr}]");
+        let built = Command::new("nix")
+            .args([
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "build",
+                "--no-link",
+                "--json",
+            ])
+            .arg(format!("{drv}^*"))
+            .stderr(Stdio::inherit())
+            .output()
+            .await?;
+        if !built.status.success() {
+            return Ok(None);
+        }
+        let built: Vec<Value> = serde_json::from_slice(&built.stdout)?;
+        outputs.insert(
+            attr.to_owned(),
+            built
+                .first()
+                .map(|item| item["outputs"].clone())
+                .unwrap_or_default(),
+        );
+    }
+    Ok(Some(Value::Object(outputs)))
 }
 
 fn step_command(workspace: &Path, sandbox: bool) -> Result<Command> {
@@ -449,7 +525,12 @@ pub async fn exec(options: Options) -> Result<u8> {
     let cwd = std::env::current_dir()?;
     let root = PathBuf::from(git(&cwd, &["rev-parse", "--show-toplevel"]).await?);
     let context = context(&root, &options).await?;
-    let report = recipes::evaluate(&root, recipes::SOURCE_NAME, &context, &Limits::default());
+    let report = if options.sandbox {
+        let executable = std::env::current_exe()?;
+        muros::lua_worker::load(&root, context.clone(), Limits::default(), &executable).await?
+    } else {
+        recipes::evaluate(&root, recipes::SOURCE_NAME, &context, &Limits::default())
+    };
     for line in &report.diagnostics {
         eprintln!("[lua] {line}");
     }
@@ -498,10 +579,9 @@ pub async fn exec(options: Options) -> Result<u8> {
     let scratch = tempfile::tempdir()?;
     let mut result = 0;
     for job in &ordered {
-        let all_succeeded = job.needs.iter().all(|need| {
-            finished
-                .get(need)
-                .is_some_and(|(need, _)| matches!(need.status.as_str(), "succeeded" | "unneeded"))
+        let all_succeeded = job.needs.iter().all(|need| match finished.get(need) {
+            Some((need, _)) => matches!(need.status.as_str(), "succeeded" | "unneeded"),
+            None => options.only,
         });
         if !job.when.admits(all_succeeded) {
             let status = if all_succeeded { "unneeded" } else { "skipped" };
