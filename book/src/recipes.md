@@ -263,7 +263,8 @@ to a release unless the emit asks for it.
 ### Run functions
 
 `run` may also be a Lua function. It runs on the worker, inside the same
-sandbox, with a `step` table:
+sandbox, with a `step` table. `muros.files` reads the commit as it was checked
+out, even after a command has changed the files that commands run in:
 
 ```lua
 local muros = require("muros")
