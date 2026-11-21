@@ -25,7 +25,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/pins/{key}/transfer", post(transfer))
         .route(
             "/api/v1/repos/{owner}/{name}/caches",
-            get(caches).put(set_caches),
+            get(caches).put(set_caches).delete(unrestrict),
         )
 }
 
@@ -158,6 +158,27 @@ pub async fn store_caches(
     .exec(&state.db)
     .await?;
     Ok(())
+}
+
+/// Removes a repository's cache allowlist, so it may publish to any cache again.
+pub async fn clear_caches(state: &AppState, repo_id: &str) -> Result<(), ApiError> {
+    repo_cache::Entity::delete_by_id(repo_id)
+        .exec(&state.db)
+        .await?;
+    Ok(())
+}
+
+async fn unrestrict(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((owner, name)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    admin(&state, &identity).await?;
+    let repo = database::find_repo(&state.db, &owner, &name)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    clear_caches(&state, &repo.id).await?;
+    caches(State(state), identity, Path((owner, name))).await
 }
 
 async fn set_caches(

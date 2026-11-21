@@ -45,7 +45,10 @@ muros system list
 muros system set SYSTEM BUILDER
 murosadm -f CONFIG make-token --sub SUBJECT [--validity 1y] [--name NAME]
   [--read PATTERN] [--control PATTERN] [--admin PATTERN]
-murosadm -f CONFIG integration add NAME --repos PATTERN... [--scope trigger,feed]
+murosadm -f CONFIG integration add NAME --repos PATTERN... [--scope trigger,feed,register]
+murosadm -f CONFIG secret set NAME [--repo OWNER/NAME] [--ref PATTERN]... < VALUE
+murosadm -f CONFIG secret list [--repo OWNER/NAME]
+murosadm -f CONFIG secret rm NAME [--repo OWNER/NAME]
 murosadm -f CONFIG gc [--dry-run]
 murosadm -f CONFIG db migrate
 murosadm -f CONFIG check-builders
@@ -104,7 +107,7 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/jobs/{id}/artifacts/{name}` | GET one artifact as a tar archive |
 | `/repos/{owner}/{name}/dispatch` | POST start a default-branch run with `muros.input` values (control) |
 | `/repos/{owner}/{name}/triggers` | POST a push or tag hint from an [integration](integrations.md) (control) |
-| `/repos/{owner}/{name}/caches` | GET, PUT the caches a repository may publish to (admin) |
+| `/repos/{owner}/{name}/caches` | GET, PUT the caches a repository may publish to; DELETE allows any (admin) |
 | `/pins`, `/pins/{key}`, `/pins/{key}/transfer` | GET pin owners, DELETE, POST transfer (admin) |
 | `/secrets`, `/secrets/{name}` | GET names, PUT `{value, refs}`, DELETE server-wide secrets (admin) |
 | `/repos/{owner}/{name}/secrets`, `.../secrets/{name}` | The same for one repository (repository admin) |

@@ -68,6 +68,31 @@ enum Command {
         #[command(subcommand)]
         command: PinCommand,
     },
+    #[command(about = "Manage job secrets; values are read from standard input")]
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretCommand {
+    Set {
+        name: String,
+        #[arg(long, help = "OWNER/NAME; without it the secret is global")]
+        repo: Option<String>,
+        #[arg(long = "ref", help = "Branch or tag pattern that may use the secret")]
+        refs: Vec<String>,
+    },
+    List {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    Rm {
+        name: String,
+        #[arg(long)]
+        repo: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -162,6 +187,10 @@ async fn execute(args: Args) -> Result<u8> {
         return Ok(0);
     }
     let mut config = Config::load(&args.config)?;
+    if let Command::Secret { command } = args.command {
+        let state = muros_server::AppState::connect(config).await?;
+        return secret(&state, command).await;
+    }
     if let Command::Gc { dry_run } = args.command {
         let state = muros_server::AppState::connect(config).await?;
         let report = muros_server::retention::collect(&state, dry_run).await?;
@@ -179,7 +208,7 @@ async fn execute(args: Args) -> Result<u8> {
     }
     tokio::fs::create_dir_all(&config.state.path).await?;
     let db = database::connect(&config.database.url).await?;
-    let command = match args.command {
+    match args.command {
         Command::Integration {
             command:
                 IntegrationCommand::Add {
@@ -189,35 +218,27 @@ async fn execute(args: Args) -> Result<u8> {
                     validity,
                 },
         } => {
+            let mut granted = Permissions::default();
             for scope in &scope {
-                anyhow::ensure!(
-                    matches!(scope.as_str(), "trigger" | "feed"),
-                    "integration scopes are trigger and feed"
-                );
-            }
-            let granted = |wanted: &str| {
-                if scope.iter().any(|scope| scope == wanted) {
-                    repos.clone()
-                } else {
-                    Vec::new()
+                match scope.as_str() {
+                    "feed" => granted.read = true,
+                    "trigger" => granted.trigger = true,
+                    "register" => granted.register = true,
+                    _ => anyhow::bail!("integration scopes are trigger, feed and register"),
                 }
-            };
-            Command::MakeToken {
-                sub: format!("integration:{name}"),
-                validity,
-                read: granted("feed"),
-                control: granted("trigger"),
-                admin: Vec::new(),
-                name: Some(format!("integration {name}")),
             }
+            let repos = repos
+                .into_iter()
+                .map(|pattern| (pattern, granted.clone()))
+                .collect();
+            let sub = format!("integration:{name}");
+            let name = format!("integration {name}");
+            println!("{}", issue(&config, &db, sub, name, validity, repos).await?);
         }
-        command => command,
-    };
-    match command {
-        Command::Integration { .. } => unreachable!(),
         Command::CheckBuilders
         | Command::CheckRecipes { .. }
         | Command::ImportState { .. }
+        | Command::Secret { .. }
         | Command::Gc { .. } => {
             unreachable!()
         }
@@ -243,25 +264,38 @@ async fn execute(args: Args) -> Result<u8> {
             for pattern in admin {
                 repos.entry(pattern).or_default().admin = true;
             }
-            let key = config
-                .token_key()?
-                .context("token.hs256-secret-file is required")?;
-            let (encoded, claims) = key.issue(sub.clone(), validity, Access { repos })?;
-            token::ActiveModel {
-                id: Set(claims.jti),
-                name: Set(name.unwrap_or_else(|| sub.clone())),
-                subject: Set(sub),
-                scopes: Set(serde_json::to_value(&claims.access)?),
-                expiry: Set(i64::try_from(claims.exp)?),
-                issued_by: Set("murosadm".into()),
-                revoked: Set(false),
-            }
-            .insert(&db)
-            .await?;
-            println!("{encoded}");
+            let name = name.unwrap_or_else(|| sub.clone());
+            println!("{}", issue(&config, &db, sub, name, validity, repos).await?);
         }
     }
     Ok(0)
+}
+
+/// Signs a token and records it so it can be listed and revoked.
+async fn issue(
+    config: &Config,
+    db: &sea_orm::DatabaseConnection,
+    sub: String,
+    name: String,
+    validity: Duration,
+    repos: BTreeMap<String, Permissions>,
+) -> Result<String> {
+    let key = config
+        .token_key()?
+        .context("token.hs256-secret-file is required")?;
+    let (encoded, claims) = key.issue(sub.clone(), validity, Access { repos })?;
+    token::ActiveModel {
+        id: Set(claims.jti),
+        name: Set(name),
+        subject: Set(sub),
+        scopes: Set(serde_json::to_value(&claims.access)?),
+        expiry: Set(i64::try_from(claims.exp)?),
+        issued_by: Set("murosadm".into()),
+        revoked: Set(false),
+    }
+    .insert(db)
+    .await?;
+    Ok(encoded)
 }
 
 async fn pin(db: &sea_orm::DatabaseConnection, command: PinCommand) -> Result<u8> {
@@ -303,6 +337,52 @@ async fn pin(db: &sea_orm::DatabaseConnection, command: PinCommand) -> Result<u8
                 .await?;
             anyhow::ensure!(moved.rows_affected > 0, "pin {name} has no owner");
             println!("transferred {name} to {owner}/{project}");
+        }
+    }
+    Ok(0)
+}
+
+async fn secret(state: &muros_server::AppState, command: SecretCommand) -> Result<u8> {
+    use std::io::Read;
+    let repository = |repo: Option<String>| async move {
+        let Some(repo) = repo else {
+            return Ok::<_, anyhow::Error>(None);
+        };
+        let (owner, name) = repo
+            .split_once('/')
+            .context("repository must be OWNER/NAME")?;
+        Ok(Some(
+            database::find_repo(&state.db, owner, name)
+                .await?
+                .context("repository not found")?,
+        ))
+    };
+    match command {
+        SecretCommand::Set { name, repo, refs } => {
+            let repo = repository(repo).await?;
+            let mut value = Vec::new();
+            std::io::stdin()
+                .take(64 * 1024 + 1)
+                .read_to_end(&mut value)?;
+            if value.ends_with(b"\n") {
+                value.pop();
+            }
+            muros_server::secrets::set(state, repo.as_ref(), &name, &value, refs).await?;
+            println!("set {name}");
+        }
+        SecretCommand::List { repo } => {
+            let repo = repository(repo).await?;
+            for secret in muros_server::secrets::list(state, repo.as_ref()).await? {
+                println!("{}\t{}\t{}", secret.name, secret.scope, secret.refs.join(","));
+            }
+        }
+        SecretCommand::Rm { name, repo } => {
+            let repo = repository(repo).await?;
+            anyhow::ensure!(
+                muros_server::secrets::delete(state, repo.as_ref(), &name).await?,
+                "secret {name} does not exist"
+            );
+            println!("removed {name}");
         }
     }
     Ok(0)

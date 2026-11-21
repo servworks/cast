@@ -97,7 +97,15 @@ muros builder policy builder-1 --trusted --label kvm
 A secret is global or belongs to one repository, and a repository secret
 shadows a global one with the same name. `--ref` patterns name the branches and
 tags that may use it; with none, nothing may. Only workers marked `--trusted`
-receive secrets.
+receive secrets. Administrators can also set and delete global secrets on the
+Settings page and repository secrets on a repository's Rules page, or on the
+server with `murosadm secret set|list|rm`, which reads the value from standard
+input.
+
+A server administrator can limit the binary caches a repository publishes to
+on its Rules page, with `muros repo caches`, or with
+`PUT /api/v1/repos/{owner}/{name}/caches`; `DELETE` on the same path allows any
+cache again.
 
 ## Retention
 

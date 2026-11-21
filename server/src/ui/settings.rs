@@ -27,6 +27,8 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/actions/tokens/issue", post(issue))
         .route("/actions/tokens/{id}/revoke", post(revoke))
+        .route("/actions/secrets", post(set_secret))
+        .route("/actions/secrets/{name}/delete", post(delete_secret))
 }
 
 struct Token {
@@ -43,6 +45,8 @@ struct Settings<'a> {
     tokens_enabled: bool,
     page: u32,
     more: bool,
+    secrets_enabled: bool,
+    secrets: Vec<super::repo_settings::SecretRow>,
 }
 
 pub async fn page(
@@ -70,6 +74,11 @@ pub async fn page(
     };
     let more = tokens.len() > 100;
     tokens.truncate(100);
+    let secrets = if identity.browser() && identity.admin {
+        super::repo_settings::secret_rows(crate::secrets::list(&state, None).await?)
+    } else {
+        Vec::new()
+    };
     let auth = if state.config.auth.oidc.is_some() {
         "OpenID Connect"
     } else if state.config.auth.proxy.is_some() {
@@ -86,6 +95,8 @@ pub async fn page(
             tokens_enabled: state.token_key.is_some(),
             page: query.page,
             more,
+            secrets_enabled: state.config.secrets.key_file.is_some(),
+            secrets,
         }
         .render()
     })
@@ -171,6 +182,41 @@ async fn revoke(
         .rows_affected
         == 0
     {
+        return Err(ApiError::NotFound.into());
+    }
+    Ok(Redirect::to("/settings").into_response())
+}
+
+async fn set_secret(
+    State(state): State<AppState>,
+    identity: Identity,
+    headers: HeaderMap,
+    Form(input): Form<super::repo_settings::SecretInput>,
+) -> Result<Response, Error> {
+    write(&state, &identity, &headers, &input.csrf)?;
+    access::require(&identity, &state, None, Permission::Admin).await?;
+    crate::secrets::set(
+        &state,
+        None,
+        input.name.trim(),
+        input.value.as_bytes(),
+        super::repo_settings::words(&input.refs),
+    )
+    .await
+    .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?;
+    Ok(Redirect::to("/settings").into_response())
+}
+
+async fn delete_secret(
+    State(state): State<AppState>,
+    identity: Identity,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(form): Form<Revoke>,
+) -> Result<Response, Error> {
+    write(&state, &identity, &headers, &form.csrf)?;
+    access::require(&identity, &state, None, Permission::Admin).await?;
+    if !crate::secrets::delete(&state, None, &name).await? {
         return Err(ApiError::NotFound.into());
     }
     Ok(Redirect::to("/settings").into_response())
