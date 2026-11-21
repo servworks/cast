@@ -19,9 +19,12 @@ murosadm integration add my-service --repos 'team/*' 'tools/cli' --scope trigger
 ```
 
 This prints a bearer token for the subject `integration:my-service`, valid for
-one year (`--validity`). `feed` grants read access to the named repositories;
-`trigger` grants control, which also allows restarting and cancelling runs.
-The token is listed and revoked like any other token.
+one year (`--validity`). `feed` grants read access to the named repositories.
+`trigger` allows sending triggers only; it cannot cancel, restart or dispatch
+runs. `register` lets the integration add repositories whose `OWNER/NAME`
+matches a pattern through `POST /api/v1/repos`, without server credentials
+(`credentials_ref` needs a server administrator). The token is listed and
+revoked like any other token.
 
 ## Triggers
 

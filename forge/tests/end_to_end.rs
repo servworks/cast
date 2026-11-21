@@ -326,8 +326,8 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
                 "alias/*".to_owned(),
                 Permissions {
                     read: true,
-                    control: true,
-                    admin: false,
+                    trigger: true,
+                    ..Default::default()
                 },
             )]),
         },

@@ -168,7 +168,7 @@ async fn trigger(
         &identity,
         &state,
         Some(&format!("{owner}/{name}")),
-        muros_token::Permission::Control,
+        muros_token::Permission::Trigger,
     )
     .await?;
     let _permit = state

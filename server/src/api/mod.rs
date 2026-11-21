@@ -403,10 +403,20 @@ pub(crate) async fn add_repo(
     identity: Identity,
     Json(input): Json<muros::api::AddRepo>,
 ) -> Result<(StatusCode, Json<repo::Model>), ApiError> {
-    let claims = access::require(&identity, &state, None, muros_token::Permission::Admin).await?;
     input
         .validate()
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let scope = format!("{}/{}", input.owner, input.name);
+    let claims = access::require(
+        &identity,
+        &state,
+        Some(&scope),
+        muros_token::Permission::Register,
+    )
+    .await?;
+    if input.credentials_ref.is_some() && !identity.allows(None, muros_token::Permission::Admin) {
+        return Err(ApiError::Forbidden);
+    }
     Ok((
         StatusCode::CREATED,
         Json(database::add_repo(&state.db, input, &claims.sub).await?),

@@ -1421,6 +1421,62 @@ async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()
 }
 
 #[tokio::test]
+async fn integration_scopes_register_and_trigger_without_control() -> Result<()> {
+    let (_root, state) = app().await?;
+    let (register, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            register: true,
+            trigger: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let app = router(state.clone());
+    let send = |method: &str, path: &str, body: Value| {
+        let app = app.clone();
+        let request = request(method, path, Some(&register), body);
+        async move { Ok::<_, anyhow::Error>(app.oneshot(request).await?.status()) }
+    };
+    let repo = |owner: &str| json!({"url": format!("https://example.org/{owner}/project"), "owner": owner, "name": "project"});
+    assert_eq!(
+        send("POST", "/api/v1/repos", repo("team")).await?,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        send("POST", "/api/v1/repos", repo("other")).await?,
+        StatusCode::FORBIDDEN
+    );
+    let mut credentialed = repo("team");
+    credentialed["name"] = json!("private");
+    credentialed["url"] = json!("https://example.org/team/private");
+    credentialed["credentials_ref"] = json!("gitea-token");
+    assert_eq!(
+        send("POST", "/api/v1/repos", credentialed).await?,
+        StatusCode::FORBIDDEN,
+        "only server administrators attach server credentials"
+    );
+    let id = muros_server::database::find_repo(&state.db, "team", "project")
+        .await?
+        .unwrap()
+        .id;
+    let run = muros_server::pipeline::enqueue(&state, &id, "main", &"a".repeat(40))
+        .await?
+        .unwrap();
+    assert_eq!(
+        send("POST", &format!("/api/v1/runs/{run}/cancel"), json!({})).await?,
+        StatusCode::FORBIDDEN,
+        "trigger does not include control"
+    );
+    assert_eq!(
+        send("GET", "/api/v1/feed", json!({})).await?,
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelling_announces_every_job_and_recipe_once_with_page_urls() -> Result<()> {
     use muros_server::database::{
         self,

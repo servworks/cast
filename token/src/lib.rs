@@ -19,6 +19,12 @@ pub struct Permissions {
     pub control: bool,
     #[serde(default)]
     pub admin: bool,
+    /// Send triggers, without the rest of control.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trigger: bool,
+    /// Register repositories that match the pattern, without the rest of admin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub register: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,7 +49,9 @@ pub struct Claims {
 #[derive(Clone, Copy)]
 pub enum Permission {
     Read,
+    Trigger,
     Control,
+    Register,
     Admin,
 }
 
@@ -63,7 +71,9 @@ impl Claims {
             matches
                 && match permission {
                     Permission::Read => granted.read || granted.control || granted.admin,
+                    Permission::Trigger => granted.trigger || granted.control || granted.admin,
                     Permission::Control => granted.control || granted.admin,
+                    Permission::Register => granted.register || granted.admin,
                     Permission::Admin => granted.admin,
                 }
         })
@@ -158,7 +168,26 @@ mod tests {
         assert!(!claims.allows("team/project", Permission::Admin));
         assert!(!claims.allows("team/sub/project", Permission::Read));
         assert!(!claims.allows("other/project", Permission::Control));
+        assert!(claims.allows("team/project", Permission::Trigger));
+        assert!(!claims.allows("team/project", Permission::Register));
         assert!(!claims.is_server_admin());
+        let narrow = Access {
+            repos: BTreeMap::from([(
+                "team/*".into(),
+                Permissions {
+                    trigger: true,
+                    register: true,
+                    ..Default::default()
+                },
+            )]),
+        };
+        let (token, _) = key.issue("forge".into(), Duration::from_secs(60), narrow)?;
+        let claims = key.verify(&token)?;
+        assert!(claims.allows("team/project", Permission::Trigger));
+        assert!(claims.allows("team/project", Permission::Register));
+        assert!(!claims.allows("team/project", Permission::Control));
+        assert!(!claims.allows("team/project", Permission::Read));
+        assert!(!claims.allows("team/project", Permission::Admin));
         assert!(
             TokenKey::new(&[43; 32], "https://build.example/")?
                 .verify(&token)
