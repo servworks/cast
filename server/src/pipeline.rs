@@ -819,6 +819,19 @@ async fn evaluate_inner(
     } else {
         Ok(())
     };
+    close_evaluation(state, run, result, group_result, &log_id, &capture).await
+}
+
+/// Records late cleanup failures in the evaluation log and closes it; only a failure of the
+/// evaluation itself is returned, so a run that was handed off keeps building.
+async fn close_evaluation(
+    state: &AppState,
+    run: &run::Model,
+    result: Result<()>,
+    group_result: Result<()>,
+    log_id: &str,
+    capture: &Arc<crate::logs::LiveLog>,
+) -> Result<()> {
     if let (Ok(()), Err(error)) = (&result, &group_result) {
         let _ = capture
             .append(
@@ -827,7 +840,7 @@ async fn evaluate_inner(
             )
             .await;
     }
-    let log_result = crate::logs::finish(state, &log_id, &capture).await;
+    let log_result = crate::logs::finish(state, log_id, capture).await;
     if let Err(error) = result {
         let bytes = capture.subscribe().await?.0.bytes;
         let tail = &bytes[bytes.len().saturating_sub(4096)..];
@@ -1456,6 +1469,44 @@ mod tests {
         assert_eq!(
             manifest["jobs"][0]["error_sha256"].as_str().map(str::len),
             Some(64)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_cleanup_after_handoff_is_logged_and_keeps_the_run() -> Result<()> {
+        let (root, state, repo) = fixture().await?;
+        let id = enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        run::Entity::update_many()
+            .col_expr(run::Column::Status, Expr::value("building"))
+            .filter(run::Column::Id.eq(&id))
+            .exec(&state.db)
+            .await?;
+        let parent = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+        let path = root.path().join("logs").join("cleanup");
+        let capture = state.logs.create("cleanup", path.clone(), 1 << 20).await?;
+        crate::database::entities::log::ActiveModel {
+            id: Set("cleanup".into()),
+            path: Set(path.display().to_string()),
+            size: Set(0),
+            truncated: Set(false),
+        }
+        .insert(&state.db)
+        .await?;
+        let failed = Err(anyhow::anyhow!("cgroup is still busy"));
+        close_evaluation(&state, &parent, Ok(()), failed, "cleanup", &capture).await?;
+        let (_, bytes) = muros::logstore::read(&path)?;
+        let text = String::from_utf8(bytes)?;
+        assert!(
+            text.contains("cleaning up the evaluation cgroup failed: cgroup is still busy"),
+            "{text}"
+        );
+        let current = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+        assert_eq!(
+            current.status, "building",
+            "the handed-off run keeps building"
         );
         Ok(())
     }
