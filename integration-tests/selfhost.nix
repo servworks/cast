@@ -125,6 +125,7 @@ in pkgs.testers.runNixOSTest {
     api("POST", "builders", {"name": "remote", "address": "builder", "systems": ["${system}"], "enabled": True, "host_key": "${builtins.concatStringsSep " " (pkgs.lib.take 2 (pkgs.lib.splitString " " keys.snakeOilEd25519PublicKey))}"})
     verify_worker()
     api("POST", "repos", {"owner": "self", "name": "muros", "url": "git://origin/muros", "poll_interval": 2})
+    api("PUT", "repos/self/muros/caches", {"caches": ["muros-ci"]})
     try:
         deadline = time.monotonic() + 2700
         next_progress = time.monotonic()

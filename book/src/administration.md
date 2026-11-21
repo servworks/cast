@@ -108,10 +108,10 @@ Settings page and repository secrets on a repository's Rules page, or on the
 server with `murosadm secret set|list|rm`, which reads the value from standard
 input.
 
-A server administrator can limit the binary caches a repository publishes to
-on its Rules page, with `muros repo caches`, or with
-`PUT /api/v1/repos/{owner}/{name}/caches`; `DELETE` on the same path allows any
-cache again.
+A repository publishes only to the server's `publish.default-cache` until a
+server administrator lists the binary caches it may use, on its Rules page,
+with `muros repo caches`, or with `PUT /api/v1/repos/{owner}/{name}/caches`;
+`DELETE` on the same path returns it to the default cache.
 
 ## Retention
 

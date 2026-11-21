@@ -119,10 +119,11 @@ async fn caches(
         muros_token::Permission::Read,
     )
     .await?;
-    let caches = crate::publishing::allowed_caches(&state, &repo.id).await?;
-    Ok(Json(
-        json!({"caches": caches, "restricted": caches.is_some()}),
-    ))
+    let explicit = crate::publishing::allowed_caches(&state, &repo.id)
+        .await?
+        .is_some();
+    let caches = crate::publishing::permitted_caches(&state, &repo.id).await?;
+    Ok(Json(json!({"caches": caches, "default": !explicit})))
 }
 
 #[derive(Deserialize)]

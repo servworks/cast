@@ -74,6 +74,7 @@ struct Settings<'a> {
     secrets_enabled: bool,
     secrets: Vec<SecretRow>,
     caches: Option<String>,
+    default_cache: String,
 }
 
 async fn page(
@@ -105,6 +106,7 @@ async fn page(
     let caches = crate::publishing::allowed_caches(&state, &repository.id)
         .await?
         .map(|caches| caches.join(", "));
+    let default_cache = state.config.publish.default_cache.clone();
     render(&state, identity, "Repository rules", "repos", |identity| {
         Settings {
             owner: &owner,
@@ -117,6 +119,7 @@ async fn page(
             secrets_enabled: state.config.secrets.key_file.is_some(),
             secrets,
             caches,
+            default_cache,
         }
         .render()
     })

@@ -141,10 +141,8 @@ pub async fn enqueue(
         parent.branch == repo.default_branch,
         &state.config.publish.default_cache,
     )?;
-    if publishing
-        && let Some(allowed) = allowed_caches(state, &repo.id).await?
-        && !allowed.contains(&destination.cache)
-    {
+    let allowed = permitted_caches(state, &repo.id).await?;
+    if publishing && !allowed.contains(&destination.cache) {
         return Err(muros::publish::permanent(anyhow::anyhow!(
             "cache {} is not allowed for {}/{}; allowed: {}",
             destination.cache,
@@ -575,6 +573,13 @@ pub async fn allowed_caches(state: &AppState, repo_id: &str) -> Result<Option<Ve
         .transpose()
 }
 
+/// The caches a repository may publish to: its allowlist, or else the server's default cache.
+pub async fn permitted_caches(state: &AppState, repo_id: &str) -> Result<Vec<String>> {
+    Ok(allowed_caches(state, repo_id)
+        .await?
+        .unwrap_or_else(|| vec![state.config.publish.default_cache.clone()]))
+}
+
 /// The caches a configuration would publish to that the repository's allowlist forbids,
 /// counting the server's `publish.default-cache` where a recipe names no cache.
 pub async fn disallowed_caches(
@@ -582,9 +587,7 @@ pub async fn disallowed_caches(
     repo_id: &str,
     config: &muros::repo_config::RepoConfig,
 ) -> Result<Vec<String>> {
-    let Some(allowed) = allowed_caches(state, repo_id).await? else {
-        return Ok(Vec::new());
-    };
+    let allowed = permitted_caches(state, repo_id).await?;
     let fallback = config
         .cache
         .default

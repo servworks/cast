@@ -182,6 +182,7 @@ in pkgs.testers.runNixOSTest {
     api("POST", "builders", {"name":"remote", "address":"origin", "systems":["${system}"], "enabled":True, "host_key":"${builtins.concatStringsSep " " (pkgs.lib.take 2 (pkgs.lib.splitString " " keys.snakeOilEd25519PublicKey))}"})
     verify_worker()
     api("POST", "repos", {"owner":"test", "name":"project", "url":"git://origin/project", "poll_interval":1})
+    api("PUT", "repos/test/project/caches", {"caches": ["packages", "custom", "bulk"]})
     revision = origin.succeed("git -C /srv/git/project rev-parse HEAD").strip()
     parent, jobs = wait_run(revision)
     by_name = {j["attr"].rsplit(".", 1)[1]:j for j in jobs}

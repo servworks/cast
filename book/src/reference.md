@@ -108,7 +108,7 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/jobs/{id}/artifacts/{name}` | GET one artifact as a tar archive |
 | `/repos/{owner}/{name}/dispatch` | POST start a default-branch run with `muros.input` values (control) |
 | `/repos/{owner}/{name}/triggers` | POST a push or tag hint from an [integration](integrations.md) (control) |
-| `/repos/{owner}/{name}/caches` | GET, PUT the caches a repository may publish to; DELETE allows any (admin) |
+| `/repos/{owner}/{name}/caches` | GET, PUT the caches a repository may publish to (default: `publish.default-cache`); DELETE resets to the default (admin) |
 | `/pins`, `/pins/{key}`, `/pins/{key}/transfer` | GET pin owners, DELETE, POST transfer (admin) |
 | `/secrets`, `/secrets/{name}` | GET names, PUT `{value, refs}`, DELETE server-wide secrets (admin) |
 | `/repos/{owner}/{name}/secrets`, `.../secrets/{name}` | The same for one repository (repository admin) |

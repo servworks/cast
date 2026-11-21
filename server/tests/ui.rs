@@ -489,7 +489,10 @@ async fn secrets_and_cache_allowlists_are_managed_from_the_pages() -> Result<()>
             .await?,
     )
     .await?;
-    assert!(rules.contains("No repository secrets.") && rules.contains("may publish to any cache"));
+    assert!(
+        rules.contains("No repository secrets.")
+            && rules.contains("limited to the server default cache <code>packages</code>")
+    );
 
     let anonymous = body(
         fixture

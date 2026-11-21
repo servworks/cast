@@ -11,9 +11,9 @@ Pinning uses <code>cache.pin</code> and <code>cache.pin_name</code>, usually <co
 <button>Save rules</button></form>
 <details><summary>Effective configuration</summary><pre>{{ effective }}</pre></details>
 <section class="set"><h2>Binary caches</h2><div>
-{% if let Some(caches) = caches %}<p>Publishing is limited to: <code>{{ caches }}</code></p>{% else %}<p>This repository may publish to any cache.</p>{% endif %}
+{% if let Some(caches) = caches %}<p>Publishing is limited to: <code>{{ caches }}</code></p>{% else %}<p>Publishing is limited to the server default cache <code>{{ default_cache }}</code>.</p>{% endif %}
 {% if identity.browser() && identity.admin %}<form class="grid" method="post" action="/actions/repos/{{ owner }}/{{ name }}/caches"><input type="hidden" name="csrf" value="{{ identity.csrf }}"><label>Allowed caches (comma or space separated)<input name="caches" required maxlength="2048"></label><div><button>Limit caches</button></div></form>
-{% if caches.is_some() %}<form method="post" action="/actions/repos/{{ owner }}/{{ name }}/caches/clear"><input type="hidden" name="csrf" value="{{ identity.csrf }}"><button class="ghost small">Allow any cache</button></form>{% endif %}
+{% if caches.is_some() %}<form method="post" action="/actions/repos/{{ owner }}/{{ name }}/caches/clear"><input type="hidden" name="csrf" value="{{ identity.csrf }}"><button class="ghost small">Reset to the server default</button></form>{% endif %}
 <p class="summary">Only server administrators change the allowlist. A run that publishes elsewhere fails its publication.</p>{% endif %}
 </div></section>
 {% if repo_admin %}<section class="set"><h2>Job secrets</h2><div>

@@ -157,6 +157,7 @@ in pkgs.testers.runNixOSTest {
         "jobs": 2, "enabled": True, "host_key": "${builtins.concatStringsSep " " (pkgs.lib.take 2 (pkgs.lib.splitString " " keys.snakeOilEd25519PublicKey))}"})
     verify_worker()
     api("POST", "repos", {"owner": "test", "name": "lua", "url": "git://builder/project", "poll_interval": 1})
+    api("PUT", "repos/test/lua/caches", {"caches": ["packages", "first-cache", "second-cache"]})
     initial = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
     run = completed(initial, "succeeded")
     jobs = api("GET", f"runs/{run['id']}/jobs")
