@@ -135,7 +135,16 @@ in pkgs.testers.runNixOSTest {
         controller.succeed(f"rm -rf {path}.sock {path}.d && mkdir {path}.d && {{ socat UNIX-LISTEN:{path}.sock,fork SYSTEM:'cat > {path}.d/$$' >/dev/null 2>&1 & echo $! > {path}.reader; }} && while [ ! -S {path}.sock ]; do sleep 0.1; done")
     def collected(path):
         controller.succeed(f"sleep 1; reader=$(cat {path}.reader); kill $reader; while kill -0 $reader 2>/dev/null; do sleep 0.1; done")
-        return [json.loads(line) for line in controller.succeed(f"cat {path}.d/*").splitlines()]
+        controller.wait_until_succeeds(f"! pgrep -f 'cat > {path}.d/'", timeout=30)
+        records = []
+        for name in controller.succeed(f"ls {path}.d").split():
+            for line in controller.succeed(f"cat {path}.d/{name}").splitlines():
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    print("UNPARSED", name, repr(line[:400]))
+                    raise
+        return records
     flags = "--max-jobs 0 --option json-log-path /tmp/observations.ndjson.sock --option system muros-controller --option extra-platforms " + shlex.quote("") + " --builders @/tmp/machines "
     observe("/tmp/observations.ndjson")
     result = json.loads(controller.succeed("nix build --no-link --json " + flags + shlex.quote(drv + "^*") + " 2>/tmp/build.log || { cat /tmp/build.log >&2; exit 1; }"))
