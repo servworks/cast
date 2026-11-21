@@ -69,8 +69,8 @@ services.muros-forge = {
 - Credentials are runtime files outside `/nix/store`, 16 to 4096 bytes, with
   trailing CR/LF removed. They are reread on every use.
 - A Muros repository belongs to a forge instance when its registered URL is
-  under that instance's `origin`. The registration's `--forge` value is only a
-  label.
+  under that instance's `origin`; murosd itself does not know which forge
+  hosts a repository.
 
 ## Push webhooks
 

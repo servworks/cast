@@ -304,7 +304,6 @@ mod tests {
         };
         let repository = repo::Model {
             id: "repo".into(),
-            forge: "plain".into(),
             url: "https://example.org/team/project".into(),
             owner: "team".into(),
             name: "project".into(),

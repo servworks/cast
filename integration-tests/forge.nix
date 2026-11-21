@@ -166,7 +166,7 @@ in pkgs.testers.runNixOSTest {
     ${import ./enroll-worker.nix { inherit pkgs; }}
     api("POST", "builders", {"name":"remote", "address":"builder", "systems":["${pkgs.stdenv.hostPlatform.system}"], "jobs":2, "enabled":True, "host_key":"${builtins.concatStringsSep " " (pkgs.lib.take 2 (pkgs.lib.splitString " " keys.snakeOilEd25519PublicKey))}"})
     verify_worker()
-    registered = api("POST", "repos", {"owner":"alias", "name":"project", "url":repo["clone_url"], "forge":"gitea", "poll_interval":86400})
+    registered = api("POST", "repos", {"owner":"alias", "name":"project", "url":repo["clone_url"], "poll_interval":86400})
     server.succeed("mkdir /tmp/repo; cd /tmp/repo; git init -b main; git config user.name Fixture; git config user.email fixture@example.test; git remote add origin http://fixture:FixturePassword123@127.0.0.1:3000/fixture/project.git")
     server.succeed("cp ${buildConfig} /tmp/repo/.muros.lua; printf %s 'invalid legacy configuration' > /tmp/repo/muros.lua")
 
@@ -197,7 +197,7 @@ in pkgs.testers.runNixOSTest {
         assert len(jobs) == 1 and jobs[0]["status"] == "succeeded" and jobs[0]["builder"] == "remote", jobs
         assert jobs[0]["recipe"] == "ci" and jobs[0]["attr"] == "ci::" + jobs[0]["source_attr"], jobs
         server.succeed("nix config show --json | jq -e '.\"max-jobs\".value == 0'")
-        server.succeed("sudo -u postgres psql murosd -tAc \"SELECT count(*) FROM hook_delivery WHERE status = 'processed' AND provider = 'trigger:integration:forge'\" | grep -E '^[1-9][0-9]*$'")
+        server.succeed("sudo -u postgres psql murosd -tAc \"SELECT count(*) FROM trigger_delivery WHERE status = 'processed' AND provider = 'trigger:integration:forge'\" | grep -E '^[1-9][0-9]*$'")
         feed = api("GET", "feed")["events"]
         assert any(event["kind"] == "run.finished" and event["run"] == run["id"] for event in feed), feed
 

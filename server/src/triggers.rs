@@ -24,7 +24,7 @@ use crate::{
     api::ApiError,
     database::{
         self,
-        entities::{hook_delivery, repo, setting},
+        entities::{repo, setting, trigger_delivery},
     },
     pipeline,
 };
@@ -68,7 +68,7 @@ pub async fn admit(state: &AppState, delivery: Delivery<'_>) -> Result<Response,
     let now = database::now();
     let tx = state.db.begin().await?;
     setting::Entity::insert(setting::ActiveModel {
-        id: Set("forge-hook-admission".into()),
+        id: Set("trigger-admission".into()),
         value: Set("locked".into()),
     })
     .on_conflict(
@@ -81,15 +81,15 @@ pub async fn admit(state: &AppState, delivery: Delivery<'_>) -> Result<Response,
     .await?;
     setting::Entity::update_many()
         .col_expr(setting::Column::Value, Expr::value("locked"))
-        .filter(setting::Column::Id.eq("forge-hook-admission"))
+        .filter(setting::Column::Id.eq("trigger-admission"))
         .exec(&tx)
         .await?;
-    hook_delivery::Entity::delete_many()
-        .filter(hook_delivery::Column::Status.ne("pending"))
-        .filter(hook_delivery::Column::ReceivedAt.lt(now - 7 * 86400 * 1000))
+    trigger_delivery::Entity::delete_many()
+        .filter(trigger_delivery::Column::Status.ne("pending"))
+        .filter(trigger_delivery::Column::ReceivedAt.lt(now - 7 * 86400 * 1000))
         .exec(&tx)
         .await?;
-    if let Some(previous) = hook_delivery::Entity::find_by_id(&delivery.id)
+    if let Some(previous) = trigger_delivery::Entity::find_by_id(&delivery.id)
         .one(&tx)
         .await?
     {
@@ -98,16 +98,16 @@ pub async fn admit(state: &AppState, delivery: Delivery<'_>) -> Result<Response,
         }
         return Ok((StatusCode::ACCEPTED, Json(json!({"duplicate": true}))).into_response());
     }
-    if hook_delivery::Entity::find()
-        .filter(hook_delivery::Column::Status.eq("pending"))
+    if trigger_delivery::Entity::find()
+        .filter(trigger_delivery::Column::Status.eq("pending"))
         .count(&tx)
         .await?
         >= 10000
-        || hook_delivery::Entity::find().count(&tx).await? >= 100000
+        || trigger_delivery::Entity::find().count(&tx).await? >= 100000
     {
         return Err(ApiError::TooManyRequests);
     }
-    let inserted = hook_delivery::Entity::insert(hook_delivery::ActiveModel {
+    let inserted = trigger_delivery::Entity::insert(trigger_delivery::ActiveModel {
         id: Set(delivery.id.clone()),
         provider: Set(delivery.source.into()),
         body_hash: Set(delivery.body_hash.clone()),
@@ -122,7 +122,7 @@ pub async fn admit(state: &AppState, delivery: Delivery<'_>) -> Result<Response,
         last_error: Set(None),
     })
     .on_conflict(
-        OnConflict::column(hook_delivery::Column::Id)
+        OnConflict::column(trigger_delivery::Column::Id)
             .do_nothing()
             .to_owned(),
     )
@@ -131,7 +131,7 @@ pub async fn admit(state: &AppState, delivery: Delivery<'_>) -> Result<Response,
     .await?;
     let duplicate = matches!(inserted, sea_orm::TryInsertResult::Conflicted);
     if duplicate
-        && hook_delivery::Entity::find_by_id(&delivery.id)
+        && trigger_delivery::Entity::find_by_id(&delivery.id)
             .one(&tx)
             .await?
             .is_none_or(|row| row.body_hash != delivery.body_hash)
@@ -288,11 +288,11 @@ async fn change(
 }
 
 pub async fn process_one(state: &AppState) -> Result<bool> {
-    let Some(delivery) = hook_delivery::Entity::find()
-        .filter(hook_delivery::Column::Status.eq("pending"))
-        .filter(hook_delivery::Column::NextAttemptAt.lte(database::now()))
-        .order_by_asc(hook_delivery::Column::NextAttemptAt)
-        .order_by_asc(hook_delivery::Column::Id)
+    let Some(delivery) = trigger_delivery::Entity::find()
+        .filter(trigger_delivery::Column::Status.eq("pending"))
+        .filter(trigger_delivery::Column::NextAttemptAt.lte(database::now()))
+        .order_by_asc(trigger_delivery::Column::NextAttemptAt)
+        .order_by_asc(trigger_delivery::Column::Id)
         .one(&state.db)
         .await?
     else {
@@ -310,7 +310,7 @@ pub async fn process_one(state: &AppState) -> Result<bool> {
             )
         }
     };
-    hook_delivery::ActiveModel {
+    trigger_delivery::ActiveModel {
         id: Set(delivery.id),
         status: Set(status.into()),
         attempts: Set(delivery.attempts.saturating_add(1)),
@@ -323,7 +323,7 @@ pub async fn process_one(state: &AppState) -> Result<bool> {
     Ok(true)
 }
 
-async fn dispatch(state: &AppState, delivery: &hook_delivery::Model) -> Result<bool> {
+async fn dispatch(state: &AppState, delivery: &trigger_delivery::Model) -> Result<bool> {
     let _source = state.source_locks.lock(&delivery.repo_id).await?;
     let Some(repository) = repo::Entity::find_by_id(&delivery.repo_id)
         .one(&state.db)

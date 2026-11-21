@@ -13,7 +13,7 @@ muros login NAME URL [TOKEN|-] [--insecure-http]
 muros use NAME
 muros health
 muros repo add URL [--owner OWNER] [--name NAME] [--branch main]
-  [--interval 60s] [--forge LABEL] [--credentials-ref NAME]
+  [--interval 60s] [--credentials-ref NAME]
 muros repo list|enable OWNER/NAME|disable OWNER/NAME|remove OWNER/NAME
 muros repo run OWNER/NAME [--input NAME=VALUE]...
 muros repo caches OWNER/NAME [CACHE...]

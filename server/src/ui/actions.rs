@@ -42,8 +42,6 @@ struct AddRepo {
     name: String,
     branch: String,
     interval: u64,
-    #[serde(default)]
-    forge: muros::api::Forge,
 }
 
 async fn add_repo(
@@ -62,7 +60,6 @@ async fn add_repo(
             name: form.name,
             default_branch: form.branch,
             poll_interval: form.interval,
-            forge: form.forge,
             credentials_ref: None,
         }),
     )

@@ -1598,7 +1598,7 @@ async fn cancelling_announces_every_job_and_recipe_once_with_page_urls() -> Resu
 async fn triggers_are_hints_verified_against_the_repository() -> Result<()> {
     use muros_server::database::{
         self,
-        entities::{hook_delivery, run},
+        entities::{run, trigger_delivery},
     };
     use sea_orm::PaginatorTrait;
     let (root, state) = app().await?;
@@ -1649,7 +1649,7 @@ async fn triggers_are_hints_verified_against_the_repository() -> Result<()> {
     let ignored = json!({"kind": "push", "ref": "refs/heads/feature", "commit": head});
     assert_eq!(send(token, ignored).await?.1["ignored"], true);
     while muros_server::triggers::process_one(&state).await? {}
-    let deliveries = hook_delivery::Entity::find().all(&state.db).await?;
+    let deliveries = trigger_delivery::Entity::find().all(&state.db).await?;
     let mut statuses: Vec<_> = deliveries.iter().map(|row| row.status.as_str()).collect();
     statuses.sort();
     assert_eq!(statuses, ["ignored", "processed"]);

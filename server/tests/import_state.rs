@@ -197,7 +197,7 @@ async fn import_is_idempotent_persistent_and_reconciles_without_network() -> Res
     let rows = repo::Entity::find().all(&db).await?;
     assert!(
         rows.iter()
-            .all(|row| !row.enabled && row.forge == "plain" && row.credentials_ref.is_none())
+            .all(|row| !row.enabled && row.credentials_ref.is_none())
     );
     assert!(
         rows.iter()

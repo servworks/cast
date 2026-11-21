@@ -1066,7 +1066,6 @@ mod tests {
                 name: "project".into(),
                 default_branch: "main".into(),
                 poll_interval: 60,
-                forge: Default::default(),
                 credentials_ref: None,
             },
             "test",

@@ -96,8 +96,6 @@ pub enum RepoCommand {
         branch: String,
         #[arg(long, default_value = "60s", value_parser = humantime::parse_duration)]
         interval: Duration,
-        #[arg(long, default_value = "plain", value_parser = ["plain", "gitea", "github"])]
-        forge: String,
         #[arg(long)]
         credentials_ref: Option<String>,
     },

@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use muros::{
-    api::{AddRepo, Forge},
+    api::AddRepo,
     builder::{Builder, validate_word},
 };
 use sea_orm::{
@@ -188,7 +188,6 @@ impl Snapshot {
                 url: repo_url(&legacy.url).context("invalid repository URL")?,
                 default_branch: legacy.default_branch,
                 poll_interval: legacy.poll_interval,
-                forge: Forge::Plain,
                 credentials_ref: None,
             };
             input
@@ -266,7 +265,6 @@ impl Snapshot {
                     row.url == input.url
                         && row.default_branch == input.default_branch
                         && row.poll_interval == input.poll_interval as i64
-                        && row.forge == input.forge.as_str()
                         && row.credentials_ref == input.credentials_ref,
                     "repository {}/{} conflicts with existing configuration; nothing imported",
                     input.owner,
@@ -276,7 +274,6 @@ impl Snapshot {
             } else {
                 repo::ActiveModel {
                     id: Set(uuid::Uuid::new_v4().to_string()),
-                    forge: Set(input.forge.as_str().into()),
                     url: Set(input.url.clone()),
                     owner: Set(input.owner.clone()),
                     name: Set(input.name.clone()),

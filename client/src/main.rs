@@ -15,7 +15,7 @@ use cli::{
 };
 use config::{Config, Server};
 use http::{Api, component, print_json, repo_path};
-use muros::api::{AddRepo, Forge};
+use muros::api::AddRepo;
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -233,7 +233,6 @@ async fn repo(api: &Api, command: RepoCommand) -> Result<Value> {
             name,
             branch,
             interval,
-            forge,
             credentials_ref,
         } => {
             let segments: Vec<_> = url
@@ -257,11 +256,6 @@ async fn repo(api: &Api, command: RepoCommand) -> Result<Value> {
                 name,
                 default_branch: branch,
                 poll_interval: interval.as_secs(),
-                forge: match forge.as_str() {
-                    "gitea" => Forge::Gitea,
-                    "github" => Forge::Github,
-                    _ => Forge::Plain,
-                },
                 credentials_ref,
             };
             input.validate()?;

@@ -45,7 +45,6 @@ pub async fn add_repo(
     input.validate()?;
     Ok(repo::ActiveModel {
         id: Set(uuid::Uuid::new_v4().to_string()),
-        forge: Set(input.forge.as_str().into()),
         url: Set(input.url),
         owner: Set(input.owner),
         name: Set(input.name),
@@ -84,7 +83,6 @@ mod tests {
             name: "project".into(),
             default_branch: "main".into(),
             poll_interval: 60,
-            forge: Default::default(),
             credentials_ref: None,
         }
     }

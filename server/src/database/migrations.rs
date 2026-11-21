@@ -44,6 +44,7 @@ impl MigratorTrait for Migrator {
             Box::new(CiFeed),
             Box::new(ForgeExtraction),
             Box::new(WorkerJobs),
+            Box::new(ForgeFree),
         ]
     }
 }
@@ -107,6 +108,75 @@ impl MigrationTrait for BuildAttempts {
         manager
             .drop_table(Table::drop().table(Alias::new("build_attempt")).to_owned())
             .await
+    }
+}
+
+/// Renames the delivery queue table together with its two indexes.
+async fn rename_queue(manager: &SchemaManager<'_>, from: &str, to: &str) -> Result<(), DbErr> {
+    for suffix in ["due", "received"] {
+        manager
+            .drop_index(
+                Index::drop()
+                    .name(format!("{from}_{suffix}"))
+                    .table(Alias::new(from))
+                    .to_owned(),
+            )
+            .await?;
+    }
+    manager
+        .rename_table(
+            Table::rename()
+                .table(Alias::new(from), Alias::new(to))
+                .to_owned(),
+        )
+        .await?;
+    manager
+        .create_index(
+            Index::create()
+                .name(format!("{to}_due"))
+                .table(Alias::new(to))
+                .col(Alias::new("status"))
+                .col(Alias::new("next_attempt_at"))
+                .to_owned(),
+        )
+        .await?;
+    manager
+        .create_index(
+            Index::create()
+                .name(format!("{to}_received"))
+                .table(Alias::new(to))
+                .col(Alias::new("received_at"))
+                .to_owned(),
+        )
+        .await
+}
+
+struct ForgeFree;
+impl MigrationName for ForgeFree {
+    fn name(&self) -> &str {
+        "m0023_forge_free"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for ForgeFree {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared("ALTER TABLE \"repo\" DROP COLUMN \"forge\"")
+            .await?;
+        rename_queue(manager, "hook_delivery", "trigger_delivery").await?;
+        db.execute_unprepared("DELETE FROM \"setting\" WHERE \"id\" = 'forge-hook-admission'")
+            .await?;
+        Ok(())
+    }
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        rename_queue(manager, "trigger_delivery", "hook_delivery").await?;
+        manager
+            .get_connection()
+            .execute_unprepared(
+                "ALTER TABLE \"repo\" ADD COLUMN \"forge\" varchar NOT NULL DEFAULT 'plain'",
+            )
+            .await?;
+        Ok(())
     }
 }
 

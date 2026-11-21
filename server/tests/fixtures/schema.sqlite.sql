@@ -10,12 +10,6 @@ CREATE UNIQUE INDEX "capability_builder_system_unique" ON "worker_capability" ("
 -- index feed_created_lookup
 CREATE INDEX "feed_created_lookup" ON "feed" ("created_at");
 
--- index hook_delivery_due
-CREATE INDEX "hook_delivery_due" ON "hook_delivery" ("status", "next_attempt_at");
-
--- index hook_delivery_received
-CREATE INDEX "hook_delivery_received" ON "hook_delivery" ("received_at");
-
 -- index job_attr_unique
 CREATE UNIQUE INDEX "job_attr_unique" ON "job" ("run_id", "attr");
 
@@ -70,6 +64,12 @@ CREATE INDEX "run_tree_lookup" ON "run" ("repo_id", "tree_hash");
 -- index system_unique
 CREATE UNIQUE INDEX "system_unique" ON "system_map" ("system");
 
+-- index trigger_delivery_due
+CREATE INDEX "trigger_delivery_due" ON "trigger_delivery" ("status", "next_attempt_at");
+
+-- index trigger_delivery_received
+CREATE INDEX "trigger_delivery_received" ON "trigger_delivery" ("received_at");
+
 -- index web_session_expiry
 CREATE INDEX "web_session_expiry" ON "web_session" ("expires_at");
 
@@ -84,9 +84,6 @@ CREATE TABLE "builder" ( "id" varchar NOT NULL PRIMARY KEY, "name" varchar NOT N
 
 -- table feed
 CREATE TABLE "feed" ( "seq" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "repo_id" varchar NOT NULL, "run_id" varchar, "kind" varchar NOT NULL, "data" json_text NOT NULL, "created_at" bigint NOT NULL, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE );
-
--- table hook_delivery
-CREATE TABLE "hook_delivery" ( "id" varchar NOT NULL PRIMARY KEY, "provider" varchar NOT NULL, "body_hash" varchar NOT NULL, "repo_id" varchar NOT NULL, "repo_url" varchar NOT NULL, "branch" varchar NOT NULL, "commit" varchar NOT NULL, "status" varchar NOT NULL, "attempts" integer NOT NULL, "next_attempt_at" bigint NOT NULL, "received_at" bigint NOT NULL, "last_error" varchar );
 
 -- table job
 CREATE TABLE "job" ( "id" varchar NOT NULL PRIMARY KEY, "run_id" varchar NOT NULL, "attr" varchar NOT NULL, "system" varchar NOT NULL, "drv_path" varchar NOT NULL, "outputs" json_text NOT NULL, "cache_status" varchar NOT NULL, "status" varchar NOT NULL, "builder" varchar, "started_at" bigint, "finished_at" bigint, "log_id" varchar, "error" varchar, "attempts" integer NOT NULL, FOREIGN KEY ("run_id") REFERENCES "run" ("id") ON DELETE CASCADE, FOREIGN KEY ("log_id") REFERENCES "log" ("id") ON DELETE SET NULL );
@@ -122,7 +119,7 @@ CREATE TABLE "publish_payload" ( "id" varchar NOT NULL PRIMARY KEY, "snapshot" j
 CREATE TABLE "publish_queue" ( "id" varchar NOT NULL PRIMARY KEY, "job_id" varchar NOT NULL, "target_cache" varchar NOT NULL, "pin_name" varchar, "attempts" integer NOT NULL, "last_error" varchar, "next_attempt_at" bigint NOT NULL, "status" varchar NOT NULL );
 
 -- table repo
-CREATE TABLE "repo" ( "id" varchar NOT NULL PRIMARY KEY, "forge" varchar NOT NULL, "url" varchar NOT NULL, "owner" varchar NOT NULL, "name" varchar NOT NULL, "default_branch" varchar NOT NULL, "enabled" boolean NOT NULL, "poll_interval" bigint NOT NULL, "credentials_ref" varchar, "added_by" varchar NOT NULL, "created_at" bigint NOT NULL );
+CREATE TABLE "repo" ( "id" varchar NOT NULL PRIMARY KEY, "url" varchar NOT NULL, "owner" varchar NOT NULL, "name" varchar NOT NULL, "default_branch" varchar NOT NULL, "enabled" boolean NOT NULL, "poll_interval" bigint NOT NULL, "credentials_ref" varchar, "added_by" varchar NOT NULL, "created_at" bigint NOT NULL );
 
 -- table repo_cache
 CREATE TABLE "repo_cache" ( "id" varchar NOT NULL PRIMARY KEY, "caches" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "repo" ("id") ON DELETE CASCADE );
@@ -165,6 +162,9 @@ CREATE TABLE "system_map" ( "id" varchar NOT NULL PRIMARY KEY, "system" varchar 
 
 -- table token
 CREATE TABLE "token" ( "id" varchar NOT NULL PRIMARY KEY, "name" varchar NOT NULL, "subject" varchar NOT NULL, "scopes" json_text NOT NULL, "expiry" bigint NOT NULL, "issued_by" varchar NOT NULL, "revoked" boolean NOT NULL );
+
+-- table trigger_delivery
+CREATE TABLE "trigger_delivery" ( "id" varchar NOT NULL PRIMARY KEY, "provider" varchar NOT NULL, "body_hash" varchar NOT NULL, "repo_id" varchar NOT NULL, "repo_url" varchar NOT NULL, "branch" varchar NOT NULL, "commit" varchar NOT NULL, "status" varchar NOT NULL, "attempts" integer NOT NULL, "next_attempt_at" bigint NOT NULL, "received_at" bigint NOT NULL, "last_error" varchar );
 
 -- table web_session
 CREATE TABLE "web_session" ( "id" varchar NOT NULL PRIMARY KEY, "subject" varchar NOT NULL, "name" varchar NOT NULL, "admin" boolean NOT NULL, "csrf" varchar NOT NULL, "provider" varchar NOT NULL, "expires_at" bigint NOT NULL );

@@ -64,7 +64,10 @@ pub fn select(
         let system = nix_string(&job.system);
         let shell = if let Some(shell) = &job.shell {
             let attribute = shell.trim_start_matches(".#");
-            format!("(withBase {system} f.outputs.devShells.{system}.{})", nix_string(attribute))
+            format!(
+                "(withBase {system} f.outputs.devShells.{system}.{})",
+                nix_string(attribute)
+            )
         } else {
             let mut packages = Vec::new();
             for package in &job.packages {
@@ -161,7 +164,9 @@ mod tests {
         let locked = BTreeMap::from([("github:owner/tool".into(), "github:owner/tool/abc".into())]);
         let expression = select(&jobs, Some("github:NixOS/nixpkgs/def"), &locked)?;
         assert!(
-            expression.contains("(withBase \"x86_64-linux\" f.outputs.devShells.\"x86_64-linux\".\"ci\")")
+            expression.contains(
+                "(withBase \"x86_64-linux\" f.outputs.devShells.\"x86_64-linux\".\"ci\")"
+            )
         );
         assert!(expression.contains("(pick pkgs \"python3Packages.pytest\")"));
         assert!(expression.contains("builtins.getFlake \"github:owner/tool/abc\""));

@@ -462,7 +462,6 @@ mod tests {
             name: "repo".into(),
             default_branch: "main".into(),
             poll_interval: 60,
-            forge: Default::default(),
             credentials_ref: None,
         };
         input.validate()?;

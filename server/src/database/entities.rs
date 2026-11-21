@@ -20,7 +20,7 @@ macro_rules! entity {
 }
 
 entity!(repo, "repo", {
-    forge: String, url: String, owner: String, name: String,
+    url: String, owner: String, name: String,
     default_branch: String, enabled: bool, poll_interval: i64,
     credentials_ref: Option<String>, added_by: String, created_at: i64,
 });
@@ -57,7 +57,7 @@ entity!(oidc_login, "oidc_login", {
     browser_hash: String, nonce: String, verifier: String, provider: String,
     expires_at: i64, previous_session_id: Option<String>,
 });
-entity!(hook_delivery, "hook_delivery", {
+entity!(trigger_delivery, "trigger_delivery", {
     provider: String, body_hash: String, repo_id: String, repo_url: String, branch: String, commit: String,
     status: String, attempts: i32, next_attempt_at: i64, received_at: i64, last_error: Option<String>,
 });
