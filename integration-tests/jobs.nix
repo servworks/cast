@@ -268,7 +268,7 @@ in pkgs.testers.runNixOSTest {
         rows = api("GET", f"runs/{matching[0]['id']}/jobs")
         running = [row["attr"] for row in rows if row["status"] in ("queued", "building")]
         return running == ["@job::sleeper"] and any(row["attr"] == "@job::sleeper" and row["status"] == "building" for row in rows)
-    retry(only_sleeper, timeout=300)
+    retry(only_sleeper, timeout_seconds=300)
     unit = builder.wait_until_succeeds(
         "test \"$(systemctl list-units --plain --no-legend 'muros-job-*' | wc -l)\" = 1 && "
         "systemctl list-units --plain --no-legend 'muros-job-*' | cut -d' ' -f1", timeout=60).strip()
