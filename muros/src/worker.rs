@@ -26,15 +26,86 @@ pub struct WorkerProfile {
     pub nix_version: String,
     pub cores: u32,
     pub max_jobs: u32,
+    /// Job ceilings of a v3 profile whose worker runs CI jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<JobCeilings>,
     pub profile_id: String,
+}
+
+/// What a worker allows a single CI job to request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobCeilings {
+    pub cpus_max: u32,
+    pub features: Vec<String>,
+    pub memory_max: String,
+    pub tasks_max: u32,
+    pub timeout_max: u64,
+}
+
+/// Bytes in a systemd size such as `512M` or `8G`.
+pub fn size_bytes(text: &str) -> Option<u64> {
+    let (digits, scale) = match text.as_bytes().last()? {
+        b'K' => (&text[..text.len() - 1], 1 << 10),
+        b'M' => (&text[..text.len() - 1], 1 << 20),
+        b'G' => (&text[..text.len() - 1], 1 << 30),
+        b'T' => (&text[..text.len() - 1], 1 << 40),
+        _ => (text, 1),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(scale)
+}
+
+impl JobCeilings {
+    /// Why a job with these requests cannot run under the ceilings, if it cannot.
+    pub fn refuses(
+        &self,
+        memory: Option<&str>,
+        cpus: Option<u32>,
+        timeout: u64,
+        features: &[String],
+    ) -> Option<String> {
+        if let Some(memory) = memory
+            && size_bytes(memory) > size_bytes(&self.memory_max)
+        {
+            return Some(format!("memory {memory} exceeds {}", self.memory_max));
+        }
+        if let Some(cpus) = cpus
+            && cpus > self.cpus_max
+        {
+            return Some(format!("{cpus} CPUs exceed {}", self.cpus_max));
+        }
+        if timeout > self.timeout_max {
+            return Some(format!(
+                "a {timeout}s timeout exceeds {}s",
+                self.timeout_max
+            ));
+        }
+        features
+            .iter()
+            .find(|feature| !self.features.contains(feature))
+            .map(|feature| format!("feature {feature} is not enabled"))
+    }
 }
 
 impl WorkerProfile {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.protocol == "muros-worker-v2" && self.policy == "local-only",
+            matches!(
+                self.protocol.as_str(),
+                "muros-worker-v2" | "muros-worker-v3"
+            ) && self.policy == "local-only",
             "worker must provide the reviewed local-only SSH session policy"
         );
+        ensure!(
+            self.jobs.is_none() || self.protocol == "muros-worker-v3",
+            "job ceilings need a v3 worker profile"
+        );
+        if let Some(jobs) = &self.jobs {
+            ensure!(
+                size_bytes(&jobs.memory_max).is_some() && (1..=256).contains(&jobs.cpus_max),
+                "invalid worker job ceilings"
+            );
+        }
         crate::builder::validate_word(&self.package_system)?;
         crate::builder::validate_word(&self.nix_version)?;
         ensure!(
@@ -300,10 +371,61 @@ mod tests {
             nix_version: "2.31.4".into(),
             cores: 3,
             max_jobs: 2,
+            jobs: None,
             profile_id: "a".repeat(64),
         };
         profile.profile_id = profile.identity()?;
         profile.validate()?;
+        let mut v3 = profile.clone();
+        v3.protocol = "muros-worker-v3".into();
+        v3.jobs = Some(JobCeilings {
+            cpus_max: 4,
+            features: vec!["kvm".into()],
+            memory_max: "8G".into(),
+            tasks_max: 4096,
+            timeout_max: 3600,
+        });
+        let nix = r#"{"cores":3,"jobs":{"cpus_max":4,"features":["kvm"],"memory_max":"8G","tasks_max":4096,"timeout_max":3600},"max_jobs":2,"nix_version":"2.31.4","package_system":"x86_64-linux","policy":"local-only","protocol":"muros-worker-v3"}"#;
+        assert_eq!(
+            v3.identity()?,
+            format!("{:x}", Sha256::digest(nix)),
+            "matches builtins.toJSON"
+        );
+        v3.profile_id = v3.identity()?;
+        v3.validate()?;
+        let ceilings = v3.jobs.as_ref().unwrap();
+        assert_eq!(
+            ceilings.refuses(Some("4G"), Some(2), 600, &["kvm".into()]),
+            None
+        );
+        assert!(
+            ceilings
+                .refuses(Some("16G"), None, 600, &[])
+                .unwrap()
+                .contains("memory")
+        );
+        assert!(
+            ceilings
+                .refuses(None, Some(8), 600, &[])
+                .unwrap()
+                .contains("CPUs")
+        );
+        assert!(
+            ceilings
+                .refuses(None, None, 7200, &[])
+                .unwrap()
+                .contains("timeout")
+        );
+        assert!(
+            ceilings
+                .refuses(None, None, 60, &["userns".into()])
+                .unwrap()
+                .contains("userns")
+        );
+        let mut downgraded = v3.clone();
+        downgraded.protocol = "muros-worker-v2".into();
+        downgraded.profile_id = downgraded.identity()?;
+        assert!(downgraded.validate().is_err(), "ceilings need a v3 profile");
         assert!(
             profile
                 .program(false)?

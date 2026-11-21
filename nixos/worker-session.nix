@@ -1,14 +1,24 @@
-{ pkgs, cores ? 1, maxJobs ? 1, jobs ? false, jobMemoryMax ? "8G", jobTasksMax ? 4096, jobFeatures ? [ ] }:
+{ pkgs, cores ? 1, maxJobs ? 1, jobs ? false, jobMemoryMax ? "8G", jobTasksMax ? 4096, jobCpusMax ? 256, jobTimeoutMax ? 86400, jobFeatures ? [ ] }:
 assert cores >= 1 && cores <= 1024;
 assert maxJobs >= 1 && maxJobs <= 1024;
+assert jobCpusMax >= 1 && jobCpusMax <= 256;
+assert jobTimeoutMax >= 1 && jobTimeoutMax <= 86400;
 let
   profile = {
-    protocol = "muros-worker-v2";
+    protocol = "muros-worker-v3";
     policy = "local-only";
     package_system = pkgs.stdenv.hostPlatform.system;
     nix_version = pkgs.nix.version;
     inherit cores;
     max_jobs = maxJobs;
+  } // pkgs.lib.optionalAttrs jobs {
+    jobs = {
+      memory_max = jobMemoryMax;
+      tasks_max = jobTasksMax;
+      cpus_max = jobCpusMax;
+      timeout_max = jobTimeoutMax;
+      features = jobFeatures;
+    };
   };
   report = profile // {
     profile_id = builtins.hashString "sha256" (builtins.toJSON profile);
@@ -44,7 +54,7 @@ in pkgs.writeShellApplication {
           exit 126
         }
         if [[ ! "$step" =~ ^/nix/store/[0-9a-z]{32}-[^/]+/bin/muros-step$ ]] || [[ ! -x "$step" ]] || [[ ! "$timeout" =~ ^[0-9]{1,6}$ ]] \
-          || [[ ! "$own" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$fallback" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$flags" =~ ^(-|[a-zA-Z0-9=,]{1,128})$ ]]; then
+          || (( timeout > ${toString jobTimeoutMax} )) || [[ ! "$own" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$fallback" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$flags" =~ ^(-|[a-zA-Z0-9=,]{1,128})$ ]]; then
           reject
         fi
         bytes() {
@@ -75,7 +85,7 @@ in pkgs.writeShellApplication {
                 ;;
               cpus=*)
                 value=''${item#cpus=}
-                if [[ ! "$value" =~ ^[0-9]{1,3}$ ]] || (( value < 1 || value > 256 )); then
+                if [[ ! "$value" =~ ^[0-9]{1,3}$ ]] || (( value < 1 || value > ${toString jobCpusMax} )); then
                   reject
                 fi
                 limits+=("--property=CPUQuota=$((value * 100))%")

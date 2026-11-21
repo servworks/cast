@@ -34,7 +34,11 @@ store path the server copied, as a `DynamicUser` with `PrivateTmp`,
 `ProtectSystem=strict`, `ProtectHome`, `NoNewPrivileges`, `PrivateDevices` and
 `jobs.memoryMax` (default `8G`) and `jobs.tasksMax` (default 4096). The SSH
 account itself still never runs repository code. Without `jobs.enable` the
-operation is refused, and the worker only builds.
+operation is refused, and the worker only builds. A job may ask for less memory
+or for CPUs (`resources`), up to `jobs.cpusMax` (default 256), and a timeout up
+to `jobs.timeoutMax` seconds (default 86400). The worker's v3 session profile
+reports these ceilings and its `jobs.features`, so the server sends a job only
+to workers whose ceilings fit it and says which ceiling refused it otherwise.
 
 Before a worker gets its first job, the server probes it: it starts a job unit
 that only reports the UID it runs as, and the worker is used for jobs only if

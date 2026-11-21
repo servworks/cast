@@ -7,6 +7,8 @@ let
     jobs = cfg.jobs.enable;
     jobMemoryMax = cfg.jobs.memoryMax;
     jobTasksMax = cfg.jobs.tasksMax;
+    jobCpusMax = cfg.jobs.cpusMax;
+    jobTimeoutMax = cfg.jobs.timeoutMax;
     jobFeatures = cfg.jobs.features;
   };
   scaled = units: text:
@@ -30,6 +32,8 @@ in {
       enable = lib.mkEnableOption "running repository CI jobs as throwaway systemd DynamicUser units";
       memoryMax = lib.mkOption { type = lib.types.str; default = "8G"; description = "MemoryMax for each job unit."; };
       tasksMax = lib.mkOption { type = lib.types.ints.positive; default = 4096; description = "TasksMax for each job unit."; };
+      cpusMax = lib.mkOption { type = lib.types.ints.between 1 256; default = 256; description = "The most CPUs a job may request with resources.cpus."; };
+      timeoutMax = lib.mkOption { type = lib.types.ints.between 1 86400; default = 86400; description = "The longest job timeout, in seconds, this worker accepts."; };
       features = lib.mkOption { type = lib.types.listOf (lib.types.enum [ "kvm" "userns" ]); default = [ ]; description = "Sandbox relaxations jobs may request with features; also add them as worker labels."; };
       cacheAge = lib.mkOption { type = lib.types.strMatching "[0-9]+(s|min|h|d|w)"; default = "14d"; description = "Job cache entries unused for this long are deleted."; };
       cacheSize = lib.mkOption { type = lib.types.strMatching "[0-9]+[KMGT]?"; default = "50G"; description = "Total size of job caches; the least recently used entries are deleted beyond it."; };

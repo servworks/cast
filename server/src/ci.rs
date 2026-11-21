@@ -1102,6 +1102,18 @@ async fn select_worker(
         {
             continue;
         }
+        if let Some(ceilings) = &candidate.profile.jobs {
+            let resources = spec.resources.as_ref();
+            if let Some(reason) = ceilings.refuses(
+                resources.and_then(|resources| resources.memory.as_deref()),
+                resources.and_then(|resources| resources.cpus),
+                spec.timeout_seconds,
+                &spec.features,
+            ) {
+                failures.push(format!("{}: {reason}", candidate.machine.name));
+                continue;
+            }
+        }
         eligible.push(candidate);
     }
     if let Err(error) = step_path(state, &spec.system)
@@ -1159,7 +1171,11 @@ async fn select_worker(
         return Ok(Selection::Busy);
     }
     let reason = if !failures.is_empty() {
-        format!("no worker passed the job probe: {}", failures.join("; "))
+        format!(
+            "no worker can run job {}: {}",
+            spec.name,
+            failures.join("; ")
+        )
     } else if !trusted_run {
         format!(
             "job {} belongs to an untrusted change, and no untrusted worker for {} is available",
