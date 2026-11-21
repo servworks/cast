@@ -7,8 +7,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use muros::build::BuildSettings;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
-    sea_query::Expr,
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait, sea_query::Expr,
 };
 use serde_json::Value;
 use tokio::{
@@ -232,6 +232,32 @@ async fn complete(
     }
 }
 
+/// Queued builds a run offers per dispatch, lowest ordinal first.
+const WINDOW: u64 = 256;
+
+async fn window(state: &AppState, run: &str) -> Result<Vec<job::Model>> {
+    use sea_orm::sea_query::{Order, Query};
+    let queued = Query::select()
+        .column(job::Column::Id)
+        .from(job::Entity)
+        .and_where(job::Column::RunId.eq(run))
+        .and_where(job::Column::Status.eq("queued"))
+        .and_where(job::Column::Attr.not_like(format!("{}::%", crate::pipeline::jobs::JOB)))
+        .to_owned();
+    let first = Query::select()
+        .column(job_runtime::Column::Id)
+        .from(job_runtime::Entity)
+        .and_where(job_runtime::Column::Id.in_subquery(queued))
+        .order_by(job_runtime::Column::Ordinal, Order::Asc)
+        .order_by(job_runtime::Column::Id, Order::Asc)
+        .limit(WINDOW)
+        .to_owned();
+    Ok(job::Entity::find()
+        .filter(job::Column::Id.in_subquery(first))
+        .all(&state.db)
+        .await?)
+}
+
 async fn dispatch(
     state: &AppState,
     rotation: &mut Rotation,
@@ -240,13 +266,30 @@ async fn dispatch(
     interrupted: &watch::Receiver<bool>,
     sweep: bool,
 ) -> Result<()> {
-    for (id, entry) in active.iter() {
-        let parent = run::Entity::find_by_id(&entry.run).one(&state.db).await?;
-        let runtime = job_runtime::Entity::find_by_id(id).one(&state.db).await?;
-        if parent.is_none_or(|run| run.status == "cancelled" && state.config.build.cancel_running)
-            || runtime.is_some_and(|runtime| runtime.cancel_requested)
-        {
-            let _ = entry.cancel.send(true);
+    if !active.is_empty() {
+        let parents: HashMap<String, run::Model> = run::Entity::find()
+            .filter(run::Column::Id.is_in(active.values().map(|entry| entry.run.clone())))
+            .all(&state.db)
+            .await?
+            .into_iter()
+            .map(|run| (run.id.clone(), run))
+            .collect();
+        let requested: HashSet<String> = job_runtime::Entity::find()
+            .filter(job_runtime::Column::Id.is_in(active.keys().cloned()))
+            .filter(job_runtime::Column::CancelRequested.eq(true))
+            .all(&state.db)
+            .await?
+            .into_iter()
+            .map(|runtime| runtime.id)
+            .collect();
+        for (id, entry) in active.iter() {
+            let parent = parents.get(&entry.run);
+            if parent
+                .is_none_or(|run| run.status == "cancelled" && state.config.build.cancel_running)
+                || requested.contains(id)
+            {
+                let _ = entry.cancel.send(true);
+            }
         }
     }
     let runs = run::Entity::find()
@@ -256,19 +299,28 @@ async fn dispatch(
         .all(&state.db)
         .await?;
     if sweep {
-        for run in &runs {
+        let unfinished: HashSet<String> = job::Entity::find()
+            .select_only()
+            .column(job::Column::RunId)
+            .filter(job::Column::RunId.is_in(runs.iter().map(|run| run.id.clone())))
+            .filter(job::Column::Status.is_in(["queued", "building", "interrupted"]))
+            .distinct()
+            .into_tuple::<String>()
+            .all(&state.db)
+            .await?
+            .into_iter()
+            .collect();
+        for run in runs.iter().filter(|run| !unfinished.contains(&run.id)) {
             finish_run(state, &run.id).await?;
         }
     }
     if active.len() >= state.config.build.max_concurrent {
         return Ok(());
     }
-    let mut jobs = job::Entity::find()
-        .filter(job::Column::Status.eq("queued"))
-        .filter(job::Column::RunId.is_in(runs.iter().map(|run| run.id.clone())))
-        .filter(job::Column::Attr.not_like(format!("{}::%", crate::pipeline::jobs::JOB)))
-        .all(&state.db)
-        .await?;
+    let mut jobs = Vec::new();
+    for run in &runs {
+        jobs.extend(window(state, &run.id).await?);
+    }
     let order: HashMap<_, _> = job_runtime::Entity::find()
         .filter(job_runtime::Column::Id.is_in(jobs.iter().map(|job| job.id.clone())))
         .all(&state.db)
@@ -703,6 +755,69 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dispatch_loads_a_bounded_window_of_the_lowest_ordinals() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut config = crate::config::Config::default();
+        config.state.path = directory.path().join("state");
+        config.build.gc_roots = directory.path().join("roots");
+        config.database.url = "sqlite::memory:".into();
+        let state = AppState::new(config).await?;
+        let repo = database::add_repo(&state.db, serde_json::from_value(serde_json::json!({"url":"https://example.org/team/project", "owner":"team", "name":"project"}))?, "test").await?;
+        let parent = crate::pipeline::enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        for index in 0..300i64 {
+            let id = format!("build-{index:03}");
+            let attr = if index == 0 {
+                "@job::deploy".to_owned()
+            } else {
+                format!("checks::x86_64-linux.{index}")
+            };
+            job::ActiveModel {
+                id: Set(id.clone()),
+                run_id: Set(parent.clone()),
+                attr: Set(attr),
+                system: Set("x86_64-linux".into()),
+                drv_path: Set(String::new()),
+                outputs: Set(Value::Null),
+                cache_status: Set("notBuilt".into()),
+                status: Set(if index == 1 { "succeeded" } else { "queued" }.into()),
+                builder: Set(None),
+                started_at: Set(None),
+                finished_at: Set(None),
+                log_id: Set(None),
+                error: Set(None),
+                attempts: Set(0),
+            }
+            .insert(&state.db)
+            .await?;
+            job_runtime::ActiveModel {
+                id: Set(id),
+                ordinal: Set(1000 - index),
+                cancel_requested: Set(false),
+            }
+            .insert(&state.db)
+            .await?;
+        }
+        let loaded = window(&state, &parent).await?;
+        assert_eq!(loaded.len(), WINDOW as usize);
+        let mut ids: Vec<_> = loaded.iter().map(|job| job.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids.first(),
+            Some(&"build-044"),
+            "the highest indexes have the lowest ordinals"
+        );
+        assert_eq!(ids.last(), Some(&"build-299"));
+        assert!(
+            loaded
+                .iter()
+                .all(|job| job.status == "queued" && !job.attr.starts_with("@job::"))
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_crash_interrupts_started_uncancellable_jobs_and_requeues_the_rest() -> Result<()> {
