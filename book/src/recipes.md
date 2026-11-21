@@ -479,7 +479,11 @@ murosadm check-recipes ./repository --branch main --default-branch main
 This reads the current checkout's files and Git HEAD, uses the same isolated Lua
 worker as the daemon, and prints the resolved plan and diagnostics as JSON. It
 does not read server configuration, open a database, run Nix evaluation or build
-anything. A script error exits with status 2. Local uncommitted file edits are
+anything, unless `--repo OWNER/NAME` is given: then it opens the server's
+database and also exits with status 2 when the plan would publish to a cache
+that repository's allowlist forbids. A run reports the same in its evaluation
+log and in its manifest's `disallowed_caches`. A script error exits with status
+2. Local uncommitted file edits are
 visible to this command; changed-file context still compares committed HEAD to
 its parent. The daemon always uses its exact-commit checkout.
 
