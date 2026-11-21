@@ -1184,11 +1184,21 @@ async fn tag_pushes_are_verified_against_remote_tags_under_the_tag_policy() -> R
         .unwrap();
     assert_eq!(event.tag.as_deref(), Some("v1"));
     assert_eq!(
-        f.push(kind, "tag-again", "push", &tag).await?.1["duplicate"],
-        true
+        f.push(kind, "tag-again", "push", &tag).await?.1["queued"],
+        true,
+        "a processed trigger is queued again when it repeats"
     );
-    assert!(!muros_server::triggers::process_one(&f.state).await?);
-    assert_eq!(run::Entity::find().count(&f.state.db).await?, 1);
+    assert_eq!(
+        f.push(kind, "tag-retry", "push", &tag).await?.1["duplicate"],
+        true,
+        "while it is pending, a repeat is a duplicate"
+    );
+    while muros_server::triggers::process_one(&f.state).await? {}
+    assert_eq!(
+        run::Entity::find().count(&f.state.db).await?,
+        1,
+        "polling again makes no second run"
+    );
     Ok(())
 }
 

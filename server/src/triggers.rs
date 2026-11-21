@@ -89,23 +89,46 @@ pub async fn admit(state: &AppState, delivery: Delivery<'_>) -> Result<Response,
         .filter(trigger_delivery::Column::ReceivedAt.lt(now - 7 * 86400 * 1000))
         .exec(&tx)
         .await?;
-    if let Some(previous) = trigger_delivery::Entity::find_by_id(&delivery.id)
+    let previous = trigger_delivery::Entity::find_by_id(&delivery.id)
         .one(&tx)
-        .await?
-    {
+        .await?;
+    if let Some(previous) = &previous {
         if previous.body_hash != delivery.body_hash {
             return Err(ApiError::Conflict);
         }
-        return Ok((StatusCode::ACCEPTED, Json(json!({"duplicate": true}))).into_response());
+        if previous.status == "pending" {
+            return Ok((StatusCode::ACCEPTED, Json(json!({"duplicate": true}))).into_response());
+        }
     }
     if trigger_delivery::Entity::find()
         .filter(trigger_delivery::Column::Status.eq("pending"))
         .count(&tx)
         .await?
         >= 10000
-        || trigger_delivery::Entity::find().count(&tx).await? >= 100000
+        || (previous.is_none() && trigger_delivery::Entity::find().count(&tx).await? >= 100000)
     {
         return Err(ApiError::TooManyRequests);
+    }
+    if previous.is_some() {
+        trigger_delivery::Entity::update_many()
+            .col_expr(trigger_delivery::Column::Status, Expr::value("pending"))
+            .col_expr(trigger_delivery::Column::Attempts, Expr::value(0))
+            .col_expr(trigger_delivery::Column::NextAttemptAt, Expr::value(now))
+            .col_expr(trigger_delivery::Column::ReceivedAt, Expr::value(now))
+            .col_expr(
+                trigger_delivery::Column::LastError,
+                Expr::value(Option::<String>::None),
+            )
+            .filter(trigger_delivery::Column::Id.eq(&delivery.id))
+            .filter(trigger_delivery::Column::Status.ne("pending"))
+            .exec(&tx)
+            .await?;
+        tx.commit().await?;
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"queued": true, "duplicate": false})),
+        )
+            .into_response());
     }
     let inserted = trigger_delivery::Entity::insert(trigger_delivery::ActiveModel {
         id: Set(delivery.id.clone()),

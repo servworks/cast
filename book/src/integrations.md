@@ -42,8 +42,10 @@ repository.
 
 - Refs the repository doesn't build (not the default branch, a branch pattern
   or a tag) answer `{"ignored": true}`.
-- The same trigger from the same integration is deduplicated and answers
-  `{"duplicate": true}`.
+- The same trigger from the same integration answers `{"duplicate": true}`
+  while an earlier copy is still waiting to be handled. Once that copy has been
+  handled, a repeat is queued again, so a commit pushed back to a ref is checked
+  once more.
 - Admission shares the webhook bounds: at most 64 bodies are read at once,
   each within 3 seconds and 64 KiB, then eight requests are handled at a time,
   with 10,000 pending triggers and 100,000 retained receipts. Beyond that the
