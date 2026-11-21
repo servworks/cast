@@ -51,9 +51,9 @@ fi
 grep -q 'repository needs a root flake.nix or .muros.lua' "$fixture/missing.err"
 printf '%s\n' '{ outputs = _: {}; }' > "$fixture/flake.nix"
 "$directory/murosadm" -f /nonexistent-config check-recipes "$fixture" > "$fixture/report.json"
-jq -e '.error == null and .plan.attribute == "checks" and .plan.flake_dir == "." and (.plan | has("recipes") | not)' "$fixture/report.json"
+jq -e '.error == null and .plan.flake_dir == "." and .plan.discovery == ["packages", "checks"] and (.plan | has("attribute") or has("recipes") | not)' "$fixture/report.json"
 if "$directory/murosadm" import-nixbot --help >/dev/null 2>&1; then
   echo 'retired administrative command unexpectedly accepted' >&2
   exit 1
 fi
-echo "$architecture: automatic root flake, optional Lua and retired-command rejection passed"
+echo "$architecture: automatic root flake, ignored legacy config and retired-command rejection passed"
