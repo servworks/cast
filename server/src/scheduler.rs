@@ -753,13 +753,21 @@ mod tests {
         recover(&state).await?;
         let status = |id: &'static str| {
             let db = state.db.clone();
-            async move { job::Entity::find_by_id(id).one(&db).await.map(|row| row.unwrap()) }
+            async move {
+                job::Entity::find_by_id(id)
+                    .one(&db)
+                    .await
+                    .map(|row| row.unwrap())
+            }
         };
         let deploy = status("deploy").await?;
         assert_eq!(deploy.status, "interrupted");
         assert!(deploy.error.unwrap().contains("check its effects"));
         assert_eq!(status("test").await?.status, "queued");
-        let run = run::Entity::find_by_id(&parent).one(&state.db).await?.unwrap();
+        let run = run::Entity::find_by_id(&parent)
+            .one(&state.db)
+            .await?
+            .unwrap();
         assert_eq!(run.status, "building");
         Ok(())
     }

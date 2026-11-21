@@ -373,7 +373,12 @@ async fn secret(state: &muros_server::AppState, command: SecretCommand) -> Resul
         SecretCommand::List { repo } => {
             let repo = repository(repo).await?;
             for secret in muros_server::secrets::list(state, repo.as_ref()).await? {
-                println!("{}\t{}\t{}", secret.name, secret.scope, secret.refs.join(","));
+                println!(
+                    "{}\t{}\t{}",
+                    secret.name,
+                    secret.scope,
+                    secret.refs.join(",")
+                );
             }
         }
         SecretCommand::Rm { name, repo } => {

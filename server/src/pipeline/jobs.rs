@@ -46,8 +46,8 @@ pub(super) async fn evaluate(
     }
     let mut settings = settings.clone();
     settings.lock_override = locks.overrides.get(&None).cloned();
-    let needs_default = !jobs.is_empty()
-        && (!flake || !crate::locks::has_input(worktree, &root, locks, "nixpkgs"));
+    let needs_default =
+        !jobs.is_empty() && (!flake || !crate::locks::has_input(worktree, &root, locks, "nixpkgs"));
     let default = if needs_default {
         Some(
             crate::locks::locked_reference(

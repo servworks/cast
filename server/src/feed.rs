@@ -269,7 +269,11 @@ pub async fn record_finished<C: ConnectionTrait>(db: &C, parent: &run::Model) ->
         } else {
             "skipped"
         };
-        if seen.get(&("recipe".to_owned(), name.to_owned())).map(String::as_str) == Some(status) {
+        if seen
+            .get(&("recipe".to_owned(), name.to_owned()))
+            .map(String::as_str)
+            == Some(status)
+        {
             continue;
         }
         let mut data = Map::new();

@@ -379,7 +379,10 @@ mod tests {
             "step failed: curl -H 'token: ***' exited 22"
         );
         let encoded = BTreeMap::from([("TOKEN".to_owned(), "a b/c&d".to_owned())]);
-        assert_eq!(Masker::new(&encoded).text("url ?t=a+b%2Fc%26d"), "url ?t=***");
+        assert_eq!(
+            Masker::new(&encoded).text("url ?t=a+b%2Fc%26d"),
+            "url ?t=***"
+        );
         assert_eq!(Masker::new(&BTreeMap::new()).push(b"plain"), b"plain");
         assert!(validate_name("GITEA_TOKEN").is_ok());
         for bad in ["token", "1A", "A-B", ""] {

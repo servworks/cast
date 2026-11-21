@@ -52,6 +52,9 @@ impl Fixture {
         let secret = root.path().join("secret");
         std::fs::write(&secret, [42; 32])?;
         config.token.hs256_secret_file = Some(secret);
+        let secrets = root.path().join("secrets-key");
+        std::fs::write(&secrets, "ab".repeat(32))?;
+        config.secrets.key_file = Some(secrets);
         config.auth.proxy = Some(Proxy {
             header: "x-user".into(),
             groups_header: "x-groups".into(),
@@ -412,6 +415,104 @@ async fn form_controls_use_the_existing_restart_and_builder_services() -> Result
             .is_none()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn secrets_and_cache_allowlists_are_managed_from_the_pages() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (cookie, csrf) = fixture.session().await?;
+    let headers = [
+        ("x-user", "alice"),
+        ("x-groups", "admin"),
+        ("cookie", cookie.as_str()),
+        ("origin", "http://localhost:8090"),
+    ];
+    let session = (&fixture, &headers[..], csrf.as_str());
+    let fields = [
+        ("name", "DEPLOY_KEY"),
+        ("value", "hunter2-value"),
+        ("refs", "main, v*"),
+    ];
+    assert_eq!(
+        post(session, "/actions/repos/team/project/secrets", &fields).await?,
+        StatusCode::SEE_OTHER
+    );
+    let fields = [("name", "SHARED"), ("value", "global-value"), ("refs", "")];
+    assert_eq!(
+        post(session, "/actions/secrets", &fields).await?,
+        StatusCode::SEE_OTHER
+    );
+    let fields = [("name", "lower"), ("value", "x"), ("refs", "")];
+    assert_eq!(
+        post(session, "/actions/secrets", &fields).await?,
+        StatusCode::BAD_REQUEST
+    );
+    let fields = [("caches", "main, staging")];
+    assert_eq!(
+        post(session, "/actions/repos/team/project/caches", &fields).await?,
+        StatusCode::SEE_OTHER
+    );
+
+    let rules = body(
+        fixture
+            .request("GET", "/repos/team/project/settings", &headers, &[])
+            .await?,
+    )
+    .await?;
+    assert!(
+        rules.contains("<code>DEPLOY_KEY</code>") && rules.contains("main, v*"),
+        "{rules}"
+    );
+    assert!(!rules.contains("hunter2-value"));
+    assert!(rules.contains("Publishing is limited to: <code>main, staging</code>"));
+    let settings = body(fixture.request("GET", "/settings", &headers, &[]).await?).await?;
+    assert!(
+        settings.contains("<code>SHARED</code>") && settings.contains("none (no ref may use it)")
+    );
+    assert!(!settings.contains("global-value"));
+
+    let delete = "/actions/repos/team/project/secrets/DEPLOY_KEY/delete";
+    assert_eq!(post(session, delete, &[]).await?, StatusCode::SEE_OTHER);
+    assert_eq!(
+        post(session, "/actions/secrets/SHARED/delete", &[]).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(session, "/actions/secrets/SHARED/delete", &[]).await?,
+        StatusCode::NOT_FOUND
+    );
+    let clear = "/actions/repos/team/project/caches/clear";
+    assert_eq!(post(session, clear, &[]).await?, StatusCode::SEE_OTHER);
+    let rules = body(
+        fixture
+            .request("GET", "/repos/team/project/settings", &headers, &[])
+            .await?,
+    )
+    .await?;
+    assert!(rules.contains("No repository secrets.") && rules.contains("may publish to any cache"));
+
+    let anonymous = body(
+        fixture
+            .request("GET", "/repos/team/project/settings", &[], &[])
+            .await?,
+    )
+    .await?;
+    assert!(!anonymous.contains("Job secrets"));
+    Ok(())
+}
+
+/// Posts a form with the session's CSRF token and returns the status.
+async fn post(
+    (fixture, headers, csrf): (&Fixture, &[(&str, &str)], &str),
+    path: &str,
+    fields: &[(&str, &str)],
+) -> Result<StatusCode> {
+    let mut fields = fields.to_vec();
+    fields.push(("csrf", csrf));
+    Ok(fixture
+        .request("POST", path, headers, &fields)
+        .await?
+        .status())
 }
 
 #[tokio::test]
