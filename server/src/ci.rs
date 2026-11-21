@@ -1299,14 +1299,15 @@ async fn session(
                         capture.append(rest).await?;
                     }
                     break match error {
-                        Some(error) => Err(anyhow::anyhow!("{error}")),
+                        Some(error) => Err(anyhow::anyhow!("{}", masker.text(&error))),
                         None => Ok(code),
                     };
                 }
                 Some((other, _)) => bail!("unexpected frame from the worker: {other:?}"),
                 None => {
                     let stderr = diagnostics.await.unwrap_or_default();
-                    return Err(infrastructure(anyhow::anyhow!("the worker closed the job session: {}", String::from_utf8_lossy(&stderr).trim())));
+                    let stderr = masker.text(String::from_utf8_lossy(&stderr).trim());
+                    return Err(infrastructure(anyhow::anyhow!("the worker closed the job session: {stderr}")));
                 }
             },
             _ = cancelled.changed() => {

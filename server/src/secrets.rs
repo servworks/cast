@@ -346,6 +346,11 @@ impl Masker {
         let pending = std::mem::take(&mut self.pending);
         self.replace(pending)
     }
+
+    /// Masks a complete text, such as an error message, without touching the stream.
+    pub fn text(&self, text: &str) -> String {
+        String::from_utf8_lossy(&self.replace(text.as_bytes().to_vec())).into_owned()
+    }
 }
 
 #[cfg(test)]
@@ -369,6 +374,12 @@ mod tests {
         output.extend(masker.finish());
         let text = String::from_utf8(output).unwrap();
         assert_eq!(text, "before *** after *** end");
+        assert_eq!(
+            masker.text("step failed: curl -H 'token: hunter2-secret' exited 22"),
+            "step failed: curl -H 'token: ***' exited 22"
+        );
+        let encoded = BTreeMap::from([("TOKEN".to_owned(), "a b/c&d".to_owned())]);
+        assert_eq!(Masker::new(&encoded).text("url ?t=a+b%2Fc%26d"), "url ?t=***");
         assert_eq!(Masker::new(&BTreeMap::new()).push(b"plain"), b"plain");
         assert!(validate_name("GITEA_TOKEN").is_ok());
         for bad in ["token", "1A", "A-B", ""] {
