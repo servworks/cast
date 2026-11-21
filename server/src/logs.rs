@@ -235,4 +235,47 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "decodes 64 MiB several times; run oslo make test-logs"]
+    async fn reading_a_64_mib_log_does_not_hold_up_appends() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let hub = Hub::default();
+        let log = hub
+            .create("big", root.path().join("big"), 128 * 1024 * 1024)
+            .await?;
+        let line: Vec<u8> = (0..1024 * 1024).map(|n| b'a' + (n % 26) as u8).collect();
+        for _ in 0..64 {
+            log.append(line.clone()).await?;
+        }
+        log.flush().await?;
+        let started = std::time::Instant::now();
+        log.append(b"warm\n".to_vec()).await?;
+        let idle = started.elapsed();
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    log.subscribe()
+                        .await
+                        .map(|(snapshot, _)| snapshot.bytes.len())
+                })
+            })
+            .collect();
+        let mut slowest = std::time::Duration::ZERO;
+        for _ in 0..50 {
+            let started = std::time::Instant::now();
+            log.append(b"appended while reading\n".to_vec()).await?;
+            slowest = slowest.max(started.elapsed());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        for reader in readers {
+            assert!(reader.await?? >= 64 * 1024 * 1024);
+        }
+        assert!(
+            slowest < std::time::Duration::from_millis(250) + idle * 10,
+            "an append waited {slowest:?} while readers decoded the log"
+        );
+        Ok(())
+    }
 }

@@ -40,6 +40,9 @@ make.recipe { name = "test-artifacts", desc = "production artifact selection and
 make.recipe { name = "test-lua-worker", desc = "actual isolated Luna worker, offline CLI and process limits",
   run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "recipes", "--", "--include-ignored", "--nocapture") end }
 
+make.recipe { name = "test-logs", desc = "appends stay fast while readers decode a 64 MiB live log",
+  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--lib", "logs::tests", "--", "--include-ignored") end }
+
 make.recipe { name = "test-cli", desc = "CLI parsing, raw log streams, exit codes and executable API workflows",
   run = function() sh.cargo("test", "--locked", "-p", "muros-client", "--all-targets", "--", "--nocapture") end }
 
