@@ -173,6 +173,7 @@ fn package_name(name: &str) -> bool {
 impl JobSpec {
     pub fn from_lua(defaults: &Value, fields: &Value, default_system: &str) -> Result<Self> {
         let mut merged = serde_json::Map::new();
+        let own = |key: &str| fields.get(key).is_some();
         for (source, inherited) in [(defaults, true), (fields, false)] {
             if let Some(object) = source.as_object() {
                 for (key, value) in object {
@@ -180,7 +181,14 @@ impl JobSpec {
                         !(inherited && matches!(key.as_str(), "function" | "run" | "name")),
                         "muros.defaults cannot set {key}"
                     );
-                    merged.insert(key.clone(), value.clone());
+                    let replaced = match key.as_str() {
+                        "shell" => own("packages"),
+                        "packages" => own("shell"),
+                        _ => false,
+                    };
+                    if !(inherited && replaced) {
+                        merged.insert(key.clone(), value.clone());
+                    }
                 }
             }
         }

@@ -167,7 +167,9 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   `packages` add to it, and their tools come first on `PATH`.
 - `system` (default: the server's) and `timeout` (`"90s"`, `"30m"`, `"2h"`;
   default one hour, at most 24 hours).
-- `muros.defaults` is a table every job inherits field by field.
+- `muros.defaults` is a table every job inherits field by field. A job that
+  sets `packages` drops an inherited `shell`, and one that sets `shell` drops
+  inherited `packages`.
 - `needs = { "build", "static" }` names jobs or recipes that must finish first.
   A recipe has finished when all its derivations have; it succeeded when they
   all built or were cached.

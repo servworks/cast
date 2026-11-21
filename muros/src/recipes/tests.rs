@@ -452,9 +452,28 @@ fn jobs_register_by_name_inherit_defaults_and_survive_snapshots() -> Result<()> 
         muros.recipe { name = "static", attribute = "packages" }
         muros.job { name = "test", run = "cargo test" }
         muros.job { name = "test", run = "cargo test --locked" }
-        muros.job { name = "hello", run = "hello", shell = nil, packages = { "hello" } }
-    "#);
-    let error = config.err().map(|error| format!("{error:#}"));
+        muros.job { name = "hello", run = "hello", packages = { "hello" } }
+    "#)?;
+    let jobs = config.jobs.unwrap();
+    assert_eq!(jobs[0].shell.as_deref(), Some(".#ci"));
+    assert_eq!(jobs[1].shell, None, "packages replaces an inherited shell");
+    assert_eq!(jobs[1].packages, ["hello"]);
+    assert_eq!(jobs[1].timeout_seconds, 1200);
+    let inherited = run(r#"
+        local muros = require("muros")
+        muros.defaults = { packages = { "hello" } }
+        muros.recipe { name = "static", attribute = "packages" }
+        muros.job { name = "test", shell = ".#ci", run = "cargo test" }
+    "#)?;
+    let job = &inherited.jobs.unwrap()[0];
+    assert!(job.packages.is_empty() && job.shell.as_deref() == Some(".#ci"));
+    let error = run(r#"
+        local muros = require("muros")
+        muros.recipe { name = "static", attribute = "packages" }
+        muros.job { name = "both", run = "true", shell = ".#ci", packages = { "hello" } }
+    "#)
+    .err()
+    .map(|error| format!("{error:#}"));
     assert!(
         error
             .as_deref()
