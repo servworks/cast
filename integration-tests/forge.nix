@@ -89,10 +89,10 @@ in pkgs.testers.runNixOSTest {
       services.murosd = {
         enable = true; inherit package;
         database.createLocally = true;
+        secretsKeyFile = "/run/muros-fixture-secrets";
         credentials = {
           token-secret = "/run/muros-fixture-token";
           builder-key = "/run/muros-fixture-ssh";
-          secrets-key = "/run/muros-fixture-secrets";
         };
         settings = {
           listen = "127.0.0.1:8090";
@@ -100,7 +100,6 @@ in pkgs.testers.runNixOSTest {
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
           build = { max-concurrent = 1; timeout = "60s"; max-silent-time = "45s"; cancel-running = true; ssh-key-file = "/run/credentials/murosd.service/builder-key"; default-nixpkgs = "path:${pkgs.path}"; };
           token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
-          secrets.key-file = "/run/credentials/murosd.service/secrets-key";
         };
       };
       services.muros-forge = {

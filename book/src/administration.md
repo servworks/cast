@@ -86,8 +86,10 @@ their durable queues independently.
 
 ## Job secrets
 
-Set `secrets.key-file` to a runtime file holding 32 random bytes as hex or
-base64, for example `/run/credentials/murosd.service/secrets-key`. Secrets are
+On NixOS set `services.murosd.secretsKeyFile` to a runtime file holding 32
+random bytes as hex or base64; the module passes it to murosd as the systemd
+credential `secrets-key` and points `secrets.key-file` at it. Elsewhere set
+`secrets.key-file` to such a file yourself. Secrets are
 encrypted with ChaCha20-Poly1305, bound to their name and scope, and never
 returned by the API.
 

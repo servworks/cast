@@ -65,6 +65,12 @@ in {
       default = 8192;
       description = "TasksMax for murosd and its evaluator and Git subprocesses.";
     };
+    secretsKeyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/var/lib/murosd-secrets/key";
+      description = "Runtime file with the 32-byte job secrets key, passed to murosd as the systemd credential secrets-key.";
+    };
     stepPackages = lib.mkOption {
       type = lib.types.attrsOf lib.types.package;
       default = { };
@@ -99,6 +105,12 @@ in {
         "postgresql:///murosd?host=/run/postgresql&user=murosd"
         else "sqlite://${state}/server.db?mode=rwc");
       jobs.muros-step = lib.mapAttrs (_: package: "${package}/bin/muros-step") cfg.stepPackages;
+      secrets = lib.mkIf (cfg.secretsKeyFile != null) {
+        key-file = "/run/credentials/murosd.service/secrets-key";
+      };
+    };
+    services.murosd.credentials = lib.mkIf (cfg.secretsKeyFile != null) {
+      secrets-key = cfg.secretsKeyFile;
     };
     users.groups.murosd = { };
     users.users.murosd = { isSystemUser = true; group = "murosd"; home = state; };
