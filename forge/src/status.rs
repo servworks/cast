@@ -257,6 +257,9 @@ impl Follower {
             }
             Page::Events { events, cursor } => (events, cursor),
         };
+        if !events.is_empty() {
+            self.repos.clear();
+        }
         for event in &events {
             if let Err(error) = self.handle(event).await {
                 tracing::warn!(seq = %event["seq"], %error, "handling a feed event");
