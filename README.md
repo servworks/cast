@@ -352,7 +352,7 @@ with `nix develop -c oslo make docs` or `nix build .#book`.
 
 The root `.muros.lua` registers a `build` recipe selecting `artifacts.x86_64-linux`:
 one native package containing `muros`, `murosd` and `murosadm`. Publication uses
-the server's default cache (`packages` on Hive). It does not schedule ARM jobs,
+the server's default cache (`packages` unless configured). It does not schedule ARM jobs,
 test-only outputs, static variants or worker helpers.
 
 `oslo make test-nix` runs the separate `ci.x86_64-linux` crane tests, Clippy and

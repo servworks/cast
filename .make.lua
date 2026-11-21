@@ -40,22 +40,6 @@ make.recipe { name = "test-artifacts", desc = "production artifact selection and
 make.recipe { name = "test-lua-worker", desc = "actual isolated Luna worker, offline CLI and process limits",
   run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "recipes", "--", "--include-ignored", "--nocapture") end }
 
-make.recipe { name = "test-hive-sudo", desc = "temporary sudoers validation, private bind mount, revoke and failure cleanup",
-  run = function() script("tests/hive-temporary-sudo.sh") end }
-
-make.recipe { name = "test-hive-ui", desc = "read-only browser checks against the live Hive deployment",
-  run = function()
-    assert(oslo.run { assert(os.getenv("MUROS_TEST_NODE")), "tests/hive-browser.cjs" }.ok)
-  end }
-
-make.recipe { name = "test-hive-parity", desc = "original Hive pages, pixel comparisons, real Muros controls and CSRF",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "ui", "hive_parity", "--", "--ignored", "--nocapture") end }
-
-make.recipe { name = "test-hive-live-parity", desc = "compare active Hive HTML with the original read-only renderer",
-  run = function()
-    assert(oslo.run { assert(os.getenv("MUROS_TEST_NODE")), "tests/hive-live-parity.cjs" }.ok)
-  end }
-
 make.recipe { name = "test-cli", desc = "CLI parsing, raw log streams, exit codes and executable API workflows",
   run = function() sh.cargo("test", "--locked", "-p", "muros-client", "--all-targets", "--", "--nocapture") end }
 
