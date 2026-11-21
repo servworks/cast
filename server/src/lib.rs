@@ -35,6 +35,8 @@ use sea_orm::DatabaseConnection;
 pub struct AppState {
     pub config: Arc<config::Config>,
     pub db: DatabaseConnection,
+    /// Read-only connections for pages and listings; the same pool as `db` except on SQLite files.
+    pub reader: DatabaseConnection,
     pub token_key: Option<muros_token::TokenKey>,
     pub(crate) builders_lock: Arc<tokio::sync::Mutex<()>>,
     pub logs: Arc<logs::Hub>,
@@ -67,10 +69,12 @@ impl AppState {
         }
         let token_key = config.token_key()?;
         let db = database::connect(&config.database.url).await?;
+        let reader = database::reader(&config.database.url, &db).await?;
         let streams = (config.api.max_log_streams, config.api.admin_log_streams);
         let state = Self {
             config: Arc::new(config),
             db,
+            reader,
             token_key,
             builders_lock: Arc::new(tokio::sync::Mutex::new(())),
             logs: Arc::new(logs::Hub::default()),

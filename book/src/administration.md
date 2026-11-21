@@ -5,7 +5,9 @@
 Use `services.murosd.settings` for TOML values and `services.murosd.credentials`
 for runtime `LoadCredential` sources. `database.createLocally = true` provisions
 a local PostgreSQL database and owner named `murosd`, authenticated over its Unix
-socket. Otherwise the module uses SQLite under the state directory.
+socket. Otherwise the module uses SQLite under the state directory, in WAL mode
+with one writing connection and four read-only ones for pages and listings, so
+heavy browsing does not hold up the scheduler.
 
 The service runs as `murosd`, with a private runtime directory, restricted writes,
 private temporary files, no capabilities and delegated memory control. It needs

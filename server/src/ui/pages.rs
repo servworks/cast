@@ -59,14 +59,14 @@ pub async fn repos(
         .order_by_asc(repo::Column::Name)
         .offset(query.offset()?)
         .limit(101)
-        .all(&state.db)
+        .all(&state.reader)
         .await?;
     let more = repos.len() > 100;
     repos.truncate(100);
     let latest: HashMap<_, _> = run::Entity::find()
         .filter(run::Column::RepoId.is_in(repos.iter().map(|repo| repo.id.clone())))
         .filter(Expr::cust("NOT EXISTS (SELECT 1 FROM run AS newer WHERE newer.repo_id = run.repo_id AND (newer.created_at > run.created_at OR (newer.created_at = run.created_at AND newer.id > run.id)))"))
-        .all(&state.db).await?.into_iter().map(|run| (run.repo_id.clone(), run)).collect();
+        .all(&state.reader).await?.into_iter().map(|run| (run.repo_id.clone(), run)).collect();
     let rows = repos
         .into_iter()
         .map(|repo| {
@@ -120,7 +120,7 @@ pub async fn repository(
     Path((owner, name)): Path<(String, String)>,
     Query(query): Query<PageQuery>,
 ) -> Result<Response, Error> {
-    let repo = database::find_repo(&state.db, &owner, &name)
+    let repo = database::find_repo(&state.reader, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
     let mut runs = run::Entity::find()
@@ -129,7 +129,7 @@ pub async fn repository(
         .order_by_desc(run::Column::Id)
         .offset(query.offset()?)
         .limit(101)
-        .all(&state.db)
+        .all(&state.reader)
         .await?;
     let more = runs.len() > 100;
     runs.truncate(100);
@@ -195,30 +195,30 @@ pub async fn run(
     Path(id): Path<String>,
 ) -> Result<Response, Error> {
     let run = run::Entity::find_by_id(&id)
-        .one(&state.db)
+        .one(&state.reader)
         .await?
         .ok_or(ApiError::NotFound)?;
     let repo = repo::Entity::find_by_id(&run.repo_id)
-        .one(&state.db)
+        .one(&state.reader)
         .await?
         .ok_or(ApiError::NotFound)?;
     let jobs = job::Entity::find()
         .filter(job::Column::RunId.eq(&id))
         .order_by_asc(job::Column::Attr)
         .order_by_asc(job::Column::System)
-        .all(&state.db)
+        .all(&state.reader)
         .await?;
     let ids: Vec<_> = jobs.iter().map(|job| job.id.clone()).collect();
     let mut metadata: HashMap<_, _> = job_eval::Entity::find()
         .filter(job_eval::Column::Id.is_in(ids.clone()))
-        .all(&state.db)
+        .all(&state.reader)
         .await?
         .into_iter()
         .map(|row| (row.id, row.warnings))
         .collect();
     let mut sources: HashMap<_, _> = job_reuse::Entity::find()
         .filter(job_reuse::Column::Id.is_in(ids.clone()))
-        .all(&state.db)
+        .all(&state.reader)
         .await?
         .into_iter()
         .map(|row| (row.id.clone(), row))
@@ -227,7 +227,7 @@ pub async fn run(
     for item in publish_queue::Entity::find()
         .filter(publish_queue::Column::JobId.is_in(ids))
         .order_by_asc(publish_queue::Column::TargetCache)
-        .all(&state.db)
+        .all(&state.reader)
         .await?
     {
         publications
@@ -292,7 +292,7 @@ pub async fn eval_log(
     Path(id): Path<String>,
 ) -> Result<Response, Error> {
     let run = run::Entity::find_by_id(&id)
-        .one(&state.db)
+        .one(&state.reader)
         .await?
         .ok_or(ApiError::NotFound)?;
     render(&state, identity, "Evaluation log", "repos", |_| {
@@ -313,7 +313,7 @@ pub async fn job_log(
     Path(id): Path<String>,
 ) -> Result<Response, Error> {
     let job = job::Entity::find_by_id(&id)
-        .one(&state.db)
+        .one(&state.reader)
         .await?
         .ok_or(ApiError::NotFound)?;
     render(&state, identity, "Build log", "repos", |_| {
@@ -348,7 +348,7 @@ pub async fn builders(
     identity: Identity,
 ) -> Result<Response, Error> {
     let metadata: HashMap<_, _> = builder::Entity::find()
-        .all(&state.db)
+        .all(&state.reader)
         .await?
         .into_iter()
         .map(|row| (row.name.clone(), row))

@@ -901,3 +901,52 @@ async fn ci_jobs_list_link_and_serve_named_artifacts() -> Result<()> {
     assert!(page.contains("./bin/app\">nix-linked</span>"), "{page}");
     Ok(())
 }
+
+#[tokio::test]
+async fn pages_and_listings_stay_fast_with_100_000_runs() -> Result<()> {
+    use sea_orm::{EntityTrait, TransactionTrait};
+    let fixture = Fixture::new().await?;
+    let repo = database::find_repo(&fixture.state.db, "team", "project")
+        .await?
+        .unwrap();
+    let now = database::now();
+    for batch in 0..100 {
+        let transaction = fixture.state.db.begin().await?;
+        run::Entity::insert_many((0..1000).map(|index| {
+            let number = batch * 1000 + index;
+            run::ActiveModel {
+                id: Set(format!("bulk-{number:06}")),
+                repo_id: Set(repo.id.clone()),
+                branch: Set(format!("branch-{}", number % 50)),
+                commit: Set(format!("{number:040x}")),
+                tree_hash: Set(None),
+                status: Set("succeeded".into()),
+                created_at: Set(now - i64::from(number)),
+                started_at: Set(None),
+                finished_at: Set(Some(now)),
+                eval_log_id: Set(None),
+                config: Set(json!({})),
+                error: Set(None),
+            }
+        }))
+        .exec(&transaction)
+        .await?;
+        transaction.commit().await?;
+    }
+    for path in [
+        "/",
+        "/repos/team/project",
+        "/api/v1/runs",
+        "/api/v1/repos/team/project/runs",
+    ] {
+        let started = std::time::Instant::now();
+        let response = fixture.request("GET", path, &[], &[]).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{path} took {elapsed:?}"
+        );
+    }
+    Ok(())
+}

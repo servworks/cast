@@ -37,6 +37,24 @@ pub async fn connect(url: &str) -> Result<DatabaseConnection> {
     Ok(db)
 }
 
+/// A read-only pool for pages and listings, so heavy reads never wait for the single
+/// SQLite writer; other databases and in-memory SQLite share the writer's pool.
+pub async fn reader(url: &str, writer: &DatabaseConnection) -> Result<DatabaseConnection> {
+    if !url.starts_with("sqlite:") || url.contains(":memory:") || url.contains("mode=memory") {
+        return Ok(writer.clone());
+    }
+    let mut options = ConnectOptions::new(url);
+    options
+        .max_connections(4)
+        .sqlx_logging(false)
+        .map_sqlx_sqlite_opts(|options| {
+            options
+                .read_only(true)
+                .busy_timeout(std::time::Duration::from_secs(5))
+        });
+    Ok(Database::connect(options).await?)
+}
+
 pub async fn add_repo(
     db: &DatabaseConnection,
     input: muros::api::AddRepo,

@@ -181,7 +181,7 @@ async fn repos(
     repo::Entity::find()
         .order_by_asc(repo::Column::Owner)
         .order_by_asc(repo::Column::Name)
-        .all(&state.db)
+        .all(&state.reader)
         .await?
         .into_iter()
         .map(|repo| public_repo(&state, &identity, repo))
@@ -206,7 +206,7 @@ async fn runs(
         select
             .order_by_desc(run::Column::CreatedAt)
             .limit(100)
-            .all(&state.db)
+            .all(&state.reader)
             .await?,
     ))
 }
@@ -216,7 +216,7 @@ async fn repo_runs(
     Path((owner, name)): Path<(String, String)>,
     Query(query): Query<RunQuery>,
 ) -> Result<Json<Vec<run::Model>>, ApiError> {
-    let repo = database::find_repo(&state.db, &owner, &name)
+    let repo = database::find_repo(&state.reader, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
     let mut select = run::Entity::find().filter(run::Column::RepoId.eq(repo.id));
@@ -227,7 +227,7 @@ async fn repo_runs(
         select
             .order_by_desc(run::Column::CreatedAt)
             .limit(100)
-            .all(&state.db)
+            .all(&state.reader)
             .await?,
     ))
 }
@@ -237,7 +237,7 @@ async fn get_run(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let record = run::Entity::find_by_id(&id)
-        .one(&state.db)
+        .one(&state.reader)
         .await?
         .ok_or(ApiError::NotFound)?;
     let mut value = serde_json::to_value(record).map_err(|e| ApiError::Internal(e.into()))?;
@@ -252,14 +252,18 @@ async fn run_manifests(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if run::Entity::find_by_id(&id).one(&state.db).await?.is_none() {
+    if run::Entity::find_by_id(&id)
+        .one(&state.reader)
+        .await?
+        .is_none()
+    {
         return Err(ApiError::NotFound);
     }
     let rows = run_manifest::Entity::find()
         .filter(run_manifest::Column::RunId.eq(id))
         .order_by_desc(run_manifest::Column::CreatedAt)
         .order_by_desc(run_manifest::Column::Id)
-        .all(&state.db)
+        .all(&state.reader)
         .await?;
     Ok(Json(json!(rows)))
 }
@@ -268,14 +272,18 @@ async fn job_attempts(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if job::Entity::find_by_id(&id).one(&state.db).await?.is_none() {
+    if job::Entity::find_by_id(&id)
+        .one(&state.reader)
+        .await?
+        .is_none()
+    {
         return Err(ApiError::NotFound);
     }
     let rows = build_attempt::Entity::find()
         .filter(build_attempt::Column::JobId.eq(id))
         .order_by_asc(build_attempt::Column::StartedAt)
         .order_by_asc(build_attempt::Column::Id)
-        .all(&state.db)
+        .all(&state.reader)
         .await?;
     Ok(Json(json!(rows)))
 }
@@ -300,7 +308,7 @@ async fn attempt_observations(
         return Err(ApiError::BadRequest("invalid observation page".into()));
     }
     if build_attempt::Entity::find_by_id(&id)
-        .one(&state.db)
+        .one(&state.reader)
         .await?
         .is_none()
     {
@@ -311,7 +319,7 @@ async fn attempt_observations(
         .filter(build_observation::Column::Sequence.gt(page.after))
         .order_by_asc(build_observation::Column::Sequence)
         .limit(page.limit)
-        .all(&state.db)
+        .all(&state.reader)
         .await?;
     Ok(Json(
         json!({"records":rows,"next_after":rows.last().map(|row| row.sequence)}),
@@ -322,17 +330,21 @@ async fn run_jobs(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
-    if run::Entity::find_by_id(&id).one(&state.db).await?.is_none() {
+    if run::Entity::find_by_id(&id)
+        .one(&state.reader)
+        .await?
+        .is_none()
+    {
         return Err(ApiError::NotFound);
     }
     let jobs = job::Entity::find()
         .filter(job::Column::RunId.eq(id))
         .order_by_asc(job::Column::Attr)
-        .all(&state.db)
+        .all(&state.reader)
         .await?;
     let metadata = job_eval::Entity::find()
         .filter(job_eval::Column::Id.is_in(jobs.iter().map(|job| job.id.clone())))
-        .all(&state.db)
+        .all(&state.reader)
         .await?
         .into_iter()
         .map(|metadata| (metadata.id.clone(), metadata))
@@ -340,7 +352,7 @@ async fn run_jobs(
     let mut publications = std::collections::HashMap::<String, Vec<publish_queue::Model>>::new();
     let reuse = job_reuse::Entity::find()
         .filter(job_reuse::Column::Id.is_in(jobs.iter().map(|job| job.id.clone())))
-        .all(&state.db)
+        .all(&state.reader)
         .await?
         .into_iter()
         .map(|source| (source.id.clone(), source))
@@ -348,7 +360,7 @@ async fn run_jobs(
     for publication in publish_queue::Entity::find()
         .filter(publish_queue::Column::JobId.is_in(jobs.iter().map(|job| job.id.clone())))
         .order_by_asc(publish_queue::Column::Id)
-        .all(&state.db)
+        .all(&state.reader)
         .await?
     {
         publications
@@ -392,7 +404,7 @@ async fn get_repo(
     identity: Identity,
     Path((owner, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let repo = database::find_repo(&state.db, &owner, &name)
+    let repo = database::find_repo(&state.reader, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(Json(public_repo(&state, &identity, repo)?))
