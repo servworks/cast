@@ -134,15 +134,18 @@ Muros moved its own CI this way, and its `.github/workflows` are gone.
   runs `fmt`, `clippy` and `test` in `.#ci`; the PostgreSQL, browser and
   bubblewrap suites as jobs in `.#default` with the `userns` feature; and each
   NixOS VM test as a `vm-*` recipe. Those need a worker with
-  `services.muros-worker.jobs.features = [ "userns" ]` and a builder registered
+  `services.muros-worker.jobs.features = [ "userns" ]` and the `userns` label
+  (`muros builder policy NAME --label userns`), and a builder registered
   with `--features kvm,nixos-test,big-parallel`.
 - **Release.** `release.yml` built the static binaries on a GitHub release.
   On `v*` tags, `.muros.lua` builds static recipes for `x86_64-linux` and
   `aarch64-linux`, runs a `verify-*` job on a worker of each system with
   `tests/check-static.sh` and `tests/smoke.sh` in the small `.#release` shell,
   and has a `release` job emit a release with the `muros-linux-amd64` and
-  `muros-linux-arm64` artifacts for `muros-forge` to attach. The aarch64 jobs
-  need an aarch64 worker and `services.murosd.stepPackages.aarch64-linux`.
+  `muros-linux-arm64` artifacts for `muros-forge` to attach. The `verify-*`
+  jobs run bubblewrap, so they need the `userns` feature and label on both
+  workers; the aarch64
+  one also needs `services.murosd.stepPackages.aarch64-linux`.
   `oslo make test-release` runs this block in a VM test with an x86 worker and
   an emulated aarch64 one; the host needs aarch64 emulation or an aarch64
   builder.

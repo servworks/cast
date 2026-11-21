@@ -53,6 +53,7 @@ if muros.context.event == "tag" then
             name = "verify-" .. arch,
             system = system,
             shell = ".#release",
+            features = { "userns" },
             needs = { "static-" .. arch },
             run = function(step)
                 local bin = step.inputs["static-" .. arch].out .. "/bin"
