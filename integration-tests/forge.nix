@@ -188,17 +188,18 @@ in pkgs.testers.runNixOSTest {
         server.wait_until_succeeds("curl -fsS " + muros + "runs | jq -e " + shlex.quote(selector), timeout=120)
         return next(run for run in api("GET", "runs") if run["commit"] == commit)
 
+    # The aggregate `muros` statuses of a commit, newest first; recipes and jobs have their own contexts.
     def wait_status(commit, expected):
         path = "repos/fixture/project/statuses/" + commit + "?sort=leastindex"
         endpoint = base + path
-        selector = '.[0].context == "muros" and .[0].status == "' + expected + '"'
+        selector = 'map(select(.context == "muros")) | .[0].status == "' + expected + '"'
         try:
             server.wait_until_succeeds("curl -fsS " + endpoint + " | jq -e " + shlex.quote(selector), timeout=120)
         except Exception:
             print("STATUSES", json.dumps(request(base, "GET", path)))
             print(server.succeed("journalctl -u muros-forge --no-pager -n 60"))
             raise
-        return request(base, "GET", path)
+        return [item for item in request(base, "GET", path) if item["context"] == "muros"]
 
     with subtest("Real signed push, remote build, pending and success status"):
         commit = push("${good}", "test:successful forge build")
