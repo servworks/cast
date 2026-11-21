@@ -763,6 +763,21 @@ mod tests {
         config.state.path = directory.path().join("state");
         config.build.gc_roots = directory.path().join("roots");
         config.database.url = "sqlite::memory:".into();
+        if let Ok(base) = std::env::var("MUROS_TEST_FORGE_POSTGRES") {
+            use sea_orm::{ConnectionTrait, Database, Statement};
+            let admin = Database::connect(&base).await?;
+            let schema = format!("window_test_{}", uuid::Uuid::new_v4().simple());
+            admin
+                .execute(Statement::from_string(
+                    admin.get_database_backend(),
+                    format!("CREATE SCHEMA {schema}"),
+                ))
+                .await?;
+            let mut url = url::Url::parse(&base)?;
+            url.query_pairs_mut()
+                .append_pair("options", &format!("-c search_path={schema}"));
+            config.database.url = url.into();
+        }
         let state = AppState::new(config).await?;
         let repo = database::add_repo(&state.db, serde_json::from_value(serde_json::json!({"url":"https://example.org/team/project", "owner":"team", "name":"project"}))?, "test").await?;
         let parent = crate::pipeline::enqueue(&state, &repo.id, "main", &"a".repeat(40))

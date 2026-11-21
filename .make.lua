@@ -61,7 +61,7 @@ make.recipe { name = "test-import-vm", desc = "SQLite/PostgreSQL imports, SSH so
 make.recipe { name = "test-forge", desc = "muros-forge: signed webhooks to triggers, feed to statuses, release emits, SVG badges",
   run = function() sh.cargo("test", "--locked", "-p", "muros-forge", "-p", "muros-server", "--test", "end_to_end", "--test", "badge", "--", "--nocapture") end }
 
-make.recipe { name = "test-forge-postgres", desc = "trigger admission and repository rules on disposable PostgreSQL",
+make.recipe { name = "test-forge-postgres", desc = "trigger admission, repository rules and the dispatch window on disposable PostgreSQL",
   run = function() script("tests/forge-postgres.sh") end }
 
 make.recipe { name = "test-forge-browser", desc = "render SVG badge states in Chromium on light and dark backgrounds",

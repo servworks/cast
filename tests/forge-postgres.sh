@@ -13,4 +13,5 @@ trap 'cat "$state/postgres.log" 2>/dev/null || true' ERR
 "$postgres/pg_ctl" -D "$state/data" -l "$state/postgres.log" -o "-h '' -k $state -F" -w start
 export MUROS_TEST_FORGE_POSTGRES="postgresql:///postgres?host=$state&user=muros_fixture"
 cargo test --locked -p muros-server --test rules --test api
+cargo test --locked -p muros-server --lib scheduler::tests::dispatch_loads_a_bounded_window_of_the_lowest_ordinals
 echo MUROS_FORGE_POSTGRES_OK
