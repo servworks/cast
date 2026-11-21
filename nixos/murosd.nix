@@ -6,6 +6,10 @@ let
   state = cfg.settings.state.path;
   roots = cfg.settings.build.gc-roots;
   localPostgres = cfg.database.createLocally;
+  grace = cfg.settings.build.shutdown-grace or "0s";
+  graceParts = builtins.match "([0-9]+)(s|m|min|h)" grace;
+  graceSeconds = if graceParts == null then 0 else
+    lib.toInt (builtins.elemAt graceParts 0) * { s = 1; m = 60; min = 60; h = 3600; }.${builtins.elemAt graceParts 1};
   health = pkgs.writeShellScript "murosd-health" ''
     exec ${pkgs.curl}/bin/curl --fail --silent --show-error \
       --retry 30 --retry-delay 1 --retry-connrefused \
@@ -74,6 +78,10 @@ in {
       {
         assertion = cfg.environmentFile == null || !lib.hasPrefix "/nix/store/" cfg.environmentFile;
         message = "murosd environmentFile must not be in the Nix store.";
+      }
+      {
+        assertion = graceParts != null;
+        message = "services.murosd.settings.build.shutdown-grace must be a whole number of s, m, min or h, so the module can give systemd a longer stop timeout.";
       }
       {
         assertion = lib.all (path: lib.hasPrefix "/" path && !lib.hasPrefix "/nix/store/" path) (builtins.attrValues cfg.credentials);
@@ -153,7 +161,10 @@ in {
         RestrictRealtime = true;
         RestrictSUIDSGID = true;
         SystemCallArchitectures = "native";
+        SystemCallFilter = [ "@system-service" "@mount" "unshare" "setns" "sethostname" ];
+        SystemCallErrorNumber = "EPERM";
         RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK" ];
+        TimeoutStopSec = graceSeconds + 30;
       };
     };
   };

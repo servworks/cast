@@ -79,7 +79,9 @@ one per repository, and each evaluation gets its own `eval.memory-limit` cgroup,
 so `memoryMax` must exceed `eval.concurrency × eval.memory-limit` plus the
 daemon's own use. It also sets `ProtectKernelModules`, `ProtectClock`,
 `LockPersonality`, `RestrictRealtime`, `RestrictSUIDSGID`,
-`SystemCallArchitectures=native` and `RestrictAddressFamilies`. It does not set
+`SystemCallArchitectures=native`, `RestrictAddressFamilies` and a
+`SystemCallFilter` of `@system-service` and `@mount` plus `unshare`, `setns` and
+`sethostname`, which the bwrap sandbox needs; other calls fail with `EPERM`. It does not set
 `ProtectKernelTunables`, `ProtectKernelLogs` or `ProtectHostname`: each
 overmounts part of `/proc`, and Linux then refuses ("mount too revealing") the
 fresh procfs that the bwrap evaluation sandbox mounts. Nor does it set `ProtectControlGroups`, which conflicts with

@@ -75,7 +75,8 @@ the queue and are evaluated again, and builds it interrupts record an
 `interrupted` attempt and are queued again, so a deploy leaves runs pending
 rather than red. A job interrupted three times fails instead of looping.
 `build.shutdown-grace` (default `0s`) lets running builds finish before a stop
-kills them; keep it below the unit's `TimeoutStopSec`. Eligible transport failures receive one build retry;
+kills them. The NixOS module sets the unit's `TimeoutStopSec` to the grace plus 30
+seconds; elsewhere keep the grace below it. Eligible transport failures receive one build retry;
 ordinary failed derivations do not. A cached output that cannot be downloaded
 gets one more attempt that tries the cache again and otherwise builds it on a
 worker. Publication and forge delivery retry from
