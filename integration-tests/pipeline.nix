@@ -201,6 +201,15 @@ in pkgs.testers.runNixOSTest {
     requeued = next(j for j in api("GET", f"runs/{running['id']}/jobs") if j["id"] == job["id"])
     assert requeued["status"] in ("queued", "building") and requeued["error"] is None, requeued
     assert api("GET", f"runs/{running['id']}")["status"] == "building"
+    server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{job['id']}/attempts | jq -e 'length == 3 and .[2].status == \"running\"'", timeout=60)
+    server.succeed("systemctl restart murosd.service")
+    server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/health", timeout=30)
+    server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{job['id']}/attempts | jq -e 'length == 4'", timeout=60)
+    stopped_attempts = api("GET", f"jobs/{job['id']}/attempts")
+    assert stopped_attempts[2]["status"] == "interrupted", stopped_attempts
+    stopped = next(j for j in api("GET", f"runs/{running['id']}/jobs") if j["id"] == job["id"])
+    assert stopped["status"] in ("queued", "building") and stopped["error"] is None, stopped
+    assert api("GET", f"runs/{running['id']}")["status"] == "building", "a graceful stop requeues instead of failing"
     assert api("GET", f"attempts/{cancelled_attempts[0]['id']}/observations")["records"] == cancelled_records
     server.succeed(cli + f" run cancel {running['id']}")
     server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{running['id']} | jq -e '.status == \"cancelled\"'", timeout=30)
