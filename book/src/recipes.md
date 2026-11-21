@@ -210,7 +210,7 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   repository at a time; the others wait in the queue.
 - `cancel = false` lets a started job finish when a newer push supersedes its
   run, for jobs with effects such as deployments. An explicit cancel still
-  stops it. If the server stops while such a job runs, it ends `interrupted`
+  stops it. If the server stops or crashes while such a job runs, it ends `interrupted`
   instead of being run again, and its run stays pending until someone checks
   the effects and restarts the job with "Restart job" on the run page or
   `muros job restart JOB_ID`. Other jobs interrupted by a stop are simply

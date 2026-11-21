@@ -383,6 +383,29 @@ async fn terminal(state: &AppState, id: &str, status: &str, error: Option<String
     Ok(())
 }
 
+/// Ends a started `cancel = false` CI job that a server crash interrupted, and reports
+/// whether it did; other rows are left for the caller to requeue.
+pub(crate) async fn interrupt_uncancellable(state: &AppState, row: &job::Model) -> Result<bool> {
+    let Some(name) = job_name(&row.attr) else {
+        return Ok(false);
+    };
+    let Some(parent) = run::Entity::find_by_id(&row.run_id).one(&state.db).await? else {
+        return Ok(false);
+    };
+    let cancellable = RepoConfig::from_snapshot(parent.config)?
+        .jobs
+        .unwrap_or_default()
+        .into_iter()
+        .find(|spec| spec.name == name)
+        .is_none_or(|spec| spec.cancel);
+    if cancellable {
+        return Ok(false);
+    }
+    let reason = "the server stopped while this job ran; check its effects, then restart it";
+    terminal(state, &row.id, "interrupted", Some(reason.into())).await?;
+    Ok(true)
+}
+
 /// Ends the queued work of a cancelled run: CI jobs as `cancelled`, builds as `skipped`.
 pub async fn cancel_queued<C: sea_orm::ConnectionTrait>(
     db: &C,

@@ -77,6 +77,9 @@ pub async fn recover(state: &AppState) -> Result<()> {
         if let Some(id) = &row.log_id {
             crate::logs::recover(state, id).await?;
         }
+        if crate::ci::interrupt_uncancellable(state, &row).await? {
+            continue;
+        }
         requeue(state, &row.id, "build interrupted by server restart").await?;
     }
     let metadata: HashSet<_> = job_runtime::Entity::find()
@@ -700,6 +703,66 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_crash_interrupts_started_uncancellable_jobs_and_requeues_the_rest() -> Result<()> {
+        use muros::jobs::JobSpec;
+        let directory = tempfile::tempdir()?;
+        let mut config = crate::config::Config::default();
+        config.state.path = directory.path().join("state");
+        config.build.gc_roots = directory.path().join("roots");
+        config.database.url = "sqlite::memory:".into();
+        let state = AppState::new(config).await?;
+        let repo = database::add_repo(&state.db, serde_json::from_value(serde_json::json!({"url":"https://example.org/team/project", "owner":"team", "name":"project"}))?, "test").await?;
+        let parent = crate::pipeline::enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        let spec = |fields: Value| JobSpec::from_lua(&Value::Null, &fields, "x86_64-linux");
+        let plan = muros::repo_config::RepoConfig {
+            jobs: Some(vec![
+                spec(serde_json::json!({"name": "deploy", "run": "true", "cancel": false}))?,
+                spec(serde_json::json!({"name": "test", "run": "true"}))?,
+            ]),
+            ..Default::default()
+        };
+        run::Entity::update_many()
+            .col_expr(run::Column::Status, Expr::value("building"))
+            .col_expr(run::Column::Config, Expr::value(plan.snapshot()?))
+            .exec(&state.db)
+            .await?;
+        for name in ["deploy", "test"] {
+            job::ActiveModel {
+                id: Set(name.into()),
+                run_id: Set(parent.clone()),
+                attr: Set(format!("@job::{name}")),
+                system: Set("x86_64-linux".into()),
+                drv_path: Set(String::new()),
+                outputs: Set(Value::Null),
+                cache_status: Set("notBuilt".into()),
+                status: Set("building".into()),
+                builder: Set(Some("worker".into())),
+                started_at: Set(Some(database::now())),
+                finished_at: Set(None),
+                log_id: Set(None),
+                error: Set(None),
+                attempts: Set(0),
+            }
+            .insert(&state.db)
+            .await?;
+        }
+        recover(&state).await?;
+        let status = |id: &'static str| {
+            let db = state.db.clone();
+            async move { job::Entity::find_by_id(id).one(&db).await.map(|row| row.unwrap()) }
+        };
+        let deploy = status("deploy").await?;
+        assert_eq!(deploy.status, "interrupted");
+        assert!(deploy.error.unwrap().contains("check its effects"));
+        assert_eq!(status("test").await?.status, "queued");
+        let run = run::Entity::find_by_id(&parent).one(&state.db).await?.unwrap();
+        assert_eq!(run.status, "building");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn interrupted_builds_requeue_until_the_crash_loop_guard() -> Result<()> {
