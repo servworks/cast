@@ -116,6 +116,7 @@
               git nix nix-eval-jobs bubblewrap openssh zstd mdbook curl jq binutils sudo util-linux
             ];
           };
+          release = import ./release-shell.nix pkgs;
           ci = pkgs.mkShell {
             MUROS_TEST_SHELL = "${pkgs.bash}/bin/bash";
             packages = with pkgs; [ cargo rustc rustfmt clippy pkg-config git zstd curl jq ];

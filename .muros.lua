@@ -30,7 +30,7 @@ if muros.context.event == "tag" then
         muros.job {
             name = "verify-" .. arch,
             system = system,
-            shell = ".#default",
+            shell = ".#release",
             needs = { "static-" .. arch },
             run = function(step)
                 local bin = step.inputs["static-" .. arch].out .. "/bin"
@@ -43,6 +43,7 @@ if muros.context.event == "tag" then
     end
     muros.job {
         name = "release",
+        shell = ".#release",
         needs = needs,
         cancel = false,
         run = function(step)
