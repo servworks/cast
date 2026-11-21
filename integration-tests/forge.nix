@@ -192,7 +192,12 @@ in pkgs.testers.runNixOSTest {
         path = "repos/fixture/project/statuses/" + commit + "?sort=leastindex"
         endpoint = base + path
         selector = '.[0].context == "muros" and .[0].status == "' + expected + '"'
-        server.wait_until_succeeds("curl -fsS " + endpoint + " | jq -e " + shlex.quote(selector), timeout=120)
+        try:
+            server.wait_until_succeeds("curl -fsS " + endpoint + " | jq -e " + shlex.quote(selector), timeout=120)
+        except Exception:
+            print("STATUSES", json.dumps(request(base, "GET", path)))
+            print(server.succeed("journalctl -u muros-forge --no-pager -n 60"))
+            raise
         return request(base, "GET", path)
 
     with subtest("Real signed push, remote build, pending and success status"):
