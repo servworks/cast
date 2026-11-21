@@ -272,8 +272,8 @@ in pkgs.testers.runNixOSTest {
         jobs = api("GET", "runs/" + tag_run()["id"] + "/jobs")
         publish = next(job for job in jobs if job["attr"] == "@job::publish")
         assert publish["status"] == "succeeded" and publish["builder"] == "remote", publish
-        log = server.succeed("curl -fsS " + muros + "jobs/" + publish["id"] + "/log")
-        assert "signing with ***" in log and secret not in log, log
+        job_log = server.succeed("curl -fsS " + muros + "jobs/" + publish["id"] + "/log")
+        assert "signing with ***" in job_log and secret not in job_log, job_log
         server.wait_until_succeeds("curl -fsS " + base + "repos/fixture/project/releases/tags/v1.0.0 | jq -e '.assets | length == 1'", timeout=120)
         release = request(base, "GET", "repos/fixture/project/releases/tags/v1.0.0")
         assert release["body"] == "released by muros" and release["target_commitish"] == commit, release
