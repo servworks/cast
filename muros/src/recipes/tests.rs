@@ -434,6 +434,18 @@ fn runtime_and_module_errors_include_the_source_line() -> Result<()> {
             "local x = 1\nmuros.recipe { name = '../invalid' }",
             ".muros.lua:2:",
         ),
+        (
+            "local x = 1\nmuros.job { name = 'a', run = 'true', timout = '5m' }",
+            ".muros.lua:2:",
+        ),
+        (
+            "local x = 1\n\nmuros.job { name = 'a', run = 'true', shell = 3 }",
+            ".muros.lua:3:",
+        ),
+        (
+            "local x = 1\nmuros.defaults = { conccurency = 'x' }",
+            ".muros.lua:2:",
+        ),
     ] {
         std::fs::write(root.path().join(".muros.lua"), source)?;
         let error = evaluate(root.path(), ".muros.lua", &context(), &Limits::default())

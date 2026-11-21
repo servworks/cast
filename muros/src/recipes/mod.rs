@@ -377,6 +377,12 @@ fn evaluate_inner(
                         RuntimeError::new(anyhow::anyhow!("job requires a string name"))
                     })?
                     .to_owned();
+                let mut own = value.clone();
+                if function.is_some() {
+                    own["function"] = Json::Bool(true);
+                }
+                crate::jobs::JobSpec::from_lua(&Json::Null, &own, &native_system())
+                    .map_err(|error| RuntimeError::new(anyhow::anyhow!("job {name}: {error:#}")))?;
                 validate_recipe_name(&name).map_err(RuntimeError::new)?;
                 let mut jobs = job_registration.borrow_mut();
                 if !jobs.contains_key(&name) && jobs.len() >= 256 {
@@ -531,6 +537,10 @@ fn evaluate_inner(
                             "muros.defaults must be a table"
                         ))
                         .into());
+                    }
+                    if let Value::Table(_) = value {
+                        let defaults = value::to_json(ctx, value).map_err(RuntimeError::new)?;
+                        crate::jobs::validate_defaults(&defaults).map_err(RuntimeError::new)?;
                     }
                     target.set(ctx, key, value)?;
                     stack.clear();

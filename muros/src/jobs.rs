@@ -170,6 +170,14 @@ fn package_name(name: &str) -> bool {
         })
 }
 
+/// Checks `muros.defaults` on its own: known fields with valid values, nothing a job alone sets.
+pub fn validate_defaults(defaults: &Value) -> Result<()> {
+    let probe = serde_json::json!({ "name": "defaults", "run": "true" });
+    JobSpec::from_lua(defaults, &probe, "x86_64-linux")
+        .map(|_| ())
+        .context("muros.defaults")
+}
+
 impl JobSpec {
     pub fn from_lua(defaults: &Value, fields: &Value, default_system: &str) -> Result<Self> {
         let mut merged = serde_json::Map::new();
@@ -221,6 +229,15 @@ impl JobSpec {
                 ]
                 .contains(&key.as_str()),
                 "unknown job field {key:?}"
+            );
+        }
+        for key in ["name", "shell", "system", "concurrency"]
+            .into_iter()
+            .chain((!function).then_some("run"))
+        {
+            ensure!(
+                merged.get(key).is_none_or(Value::is_string),
+                "job field {key} must be a string"
             );
         }
         let text = |key: &str| merged.get(key).and_then(Value::as_str).map(str::to_owned);
