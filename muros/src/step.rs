@@ -242,6 +242,7 @@ async fn run(
         Some(context) => {
             let session = Session {
                 job: job.clone(),
+                declares: !artifacts.is_empty(),
                 config_root,
                 environment: environment.clone(),
                 workspace: workspace.to_owned(),
@@ -509,6 +510,7 @@ impl Stop {
 
 struct Session {
     job: String,
+    declares: bool,
     config_root: PathBuf,
     environment: PathBuf,
     workspace: PathBuf,
@@ -518,6 +520,7 @@ struct Session {
 
 struct Worker {
     job: String,
+    declares: bool,
     environment: PathBuf,
     workspace: PathBuf,
     secrets: BTreeMap<String, String>,
@@ -684,7 +687,7 @@ impl runtime::Host for Worker {
     fn artifact(&self, name: &str, patterns: &[String]) -> Result<()> {
         crate::artifacts::validate_name(name)?;
         ensure!(
-            name != self.job,
+            name != self.job || !self.declares,
             "step.artifact {name}: the job's own name is reserved for its declared artifacts"
         );
         let upload = self.workspace.join("upload");
@@ -764,6 +767,7 @@ async fn lua_job(
         };
         let host = Rc::new(Worker {
             job: session.job,
+            declares: session.declares,
             environment: session.environment,
             workspace: session.workspace,
             secrets: session.secrets,
@@ -1014,6 +1018,19 @@ mod tests {
         cache: Option<crate::jobs::Cache>,
         caches: Caches,
     ) -> Result<Ran> {
+        let job = ("test", vec!["input.txt".to_owned()]);
+        cached_as(job, script, timeout_seconds, files, lua, cache, caches).await
+    }
+
+    async fn cached_as(
+        (job, artifacts): (&str, Vec<String>),
+        script: &str,
+        timeout_seconds: u64,
+        files: &[(&str, &str)],
+        lua: Option<LuaJob>,
+        cache: Option<crate::jobs::Cache>,
+        caches: Caches,
+    ) -> Result<Ran> {
         let store = tempfile::tempdir()?;
         let environment = store
             .path()
@@ -1053,11 +1070,11 @@ mod tests {
         });
         let spec = Frame::Spec {
             version: job_protocol::VERSION,
-            job: "test".into(),
+            job: job.into(),
             environment: environment.display().to_string(),
             timeout_seconds,
             inputs: Vec::new(),
-            artifacts: vec!["input.txt".into()],
+            artifacts,
             lua: lua.is_some(),
             base: false,
             cache,
@@ -1177,8 +1194,12 @@ muros.job {
 "#;
 
     fn planned(files: &[(&str, &str)]) -> Result<LuaJob> {
+        planned_from(LUA, files)
+    }
+
+    fn planned_from(lua: &str, files: &[(&str, &str)]) -> Result<LuaJob> {
         let source = tempfile::tempdir()?;
-        std::fs::write(source.path().join(".muros.lua"), LUA)?;
+        std::fs::write(source.path().join(".muros.lua"), lua)?;
         for (name, content) in files {
             std::fs::write(source.path().join(name), content)?;
         }
@@ -1200,7 +1221,7 @@ muros.job {
             .jobs
             .unwrap_or_default()
             .remove(0);
-        assert!(spec.function && spec.secrets == ["TOKEN"]);
+        assert!(spec.function);
         Ok(LuaJob {
             source: ".muros.lua".into(),
             context,
@@ -1268,6 +1289,44 @@ muros.job {
         let ran = session("", 1, &files, Some(planned(&files)?)).await?;
         assert!(
             matches!(&ran.result, Frame::Result { error: Some(error), .. } if error.contains("timed out")),
+            "{:?}",
+            ran.result
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_job_without_declared_artifacts_may_name_one_after_itself() -> Result<()> {
+        const RELEASE: &str = r#"local muros = require("muros")
+muros.job {
+    name = "release",
+    run = function(step)
+        step.artifact("release", { "input.txt" })
+    end,
+}
+"#;
+        let files = [(".muros.lua", RELEASE)];
+        let lua = Some(planned_from(RELEASE, &files)?);
+        let job = ("release", Vec::new());
+        let ran = cached_as(job, "", 30, &files, lua, None, Caches::default()).await?;
+        assert_eq!(
+            ran.result,
+            Frame::Result {
+                code: Some(0),
+                error: None
+            }
+        );
+        assert_eq!(ran.artifacts.keys().collect::<Vec<_>>(), ["release"]);
+        assert_eq!(listing(&ran.artifacts["release"])?, ["input.txt"]);
+
+        let own = LUA.replace(
+            "step.artifact(\"dist\", { \"input.txt\" })",
+            "step.artifact(\"test\", { \"input.txt\" })",
+        );
+        let files = [(".muros.lua", own.as_str())];
+        let ran = session("", 30, &files, Some(planned_from(&own, &files)?)).await?;
+        assert!(
+            matches!(&ran.result, Frame::Result { error: Some(error), .. } if error.contains("reserved for its declared artifacts")),
             "{:?}",
             ran.result
         );
