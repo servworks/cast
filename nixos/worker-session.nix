@@ -84,6 +84,10 @@ in pkgs.writeShellApplication {
             esac
           done
         fi
+        session=$(${pkgs.coreutils}/bin/basename "$(${pkgs.coreutils}/bin/cut -d: -f3 /proc/self/cgroup)")
+        if [[ "$session" =~ ^(session-[0-9a-z]+\.scope|sshd@[0-9a-zA-Z:.-]+\.service)$ ]]; then
+          limits+=("--property=BindsTo=$session" "--property=After=$session")
+        fi
         cache=()
         if [[ "$own" != - ]]; then
           cache+=("--property=CacheDirectory=muros/$own")

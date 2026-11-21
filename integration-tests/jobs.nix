@@ -58,6 +58,9 @@ let
       end,
     }
     muros.job { name = "bundled", needs = { "scripted" }, run = "test \"$(cat .muros/needs/scripted/bundle/marker)\" = from-repository" }
+    if muros.files.exists("sleep") then
+      muros.job { name = "sleeper", run = "sleep 300" }
+    end
     if muros.files.exists("fail") then
       muros.job { name = "broken", packages = { "hello" }, run = "echo before-failure; exit 3" }
       muros.job { name = "after", needs = { "broken" }, run = "echo should-not-run" }
@@ -255,6 +258,27 @@ in pkgs.testers.runNixOSTest {
     inspected = api("POST", "builders/remote/inspect")
     caches = inspected["caches"]
     assert caches["evicted_entries"] == 2 and caches["entries"] >= 1 and caches["limit_bytes"] == 100 * 1024 * 1024, inspected
+
+    builder.succeed("cd /srv/git/project && touch sleep && git add sleep && git commit -qm 'test:long job'")
+    sleeping = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
+    def only_sleeper(_):
+        matching = [run for run in api("GET", "runs") if run["commit"] == sleeping]
+        if not matching:
+            return False
+        rows = api("GET", f"runs/{matching[0]['id']}/jobs")
+        running = [row["attr"] for row in rows if row["status"] in ("queued", "building")]
+        return running == ["@job::sleeper"] and any(row["attr"] == "@job::sleeper" and row["status"] == "building" for row in rows)
+    retry(only_sleeper, timeout=300)
+    unit = builder.wait_until_succeeds(
+        "test \"$(systemctl list-units --plain --no-legend 'muros-job-*' | wc -l)\" = 1 && "
+        "systemctl list-units --plain --no-legend 'muros-job-*' | cut -d' ' -f1", timeout=60).strip()
+    bound = builder.succeed(f"systemctl show -p BindsTo --value {unit}").strip()
+    assert bound.startswith(("session-", "sshd@")), bound
+    server.succeed("pkill -f 'muros-worker-v3-job'")
+    builder.wait_until_succeeds(f"! systemctl is-active --quiet {unit}", timeout=60)
+    sleeping_run = next(run for run in api("GET", "runs") if run["commit"] == sleeping)
+    api("POST", f"runs/{sleeping_run['id']}/cancel")
+    builder.wait_until_succeeds("test -z \"$(systemctl list-units --plain --no-legend 'muros-job-*')\"", timeout=120)
     print("MUROS_JOBS_OK")
   '';
 }
