@@ -122,6 +122,9 @@ make.recipe { name = "test-fairness", desc = "three queued repositories rotate t
 make.recipe { name = "test-container", desc = "user-namespaced deployment-style container, sandbox isolation and real SSH build",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.container", "--no-link") end }
 
+make.recipe { name = "test-selfhost-jobs", desc = "Muros runs its own fmt, Clippy and tests as CI jobs on a worker, offline from vendored crates",
+  run = function() script("tests/nix-build.sh", "checks.x86_64-linux.selfhost-jobs", "--no-link") end }
+
 make.recipe { name = "test-selfhost", desc = "Muros runs its actual Rust tests, Clippy and fmt remotely and publishes the results",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.selfhost", "--no-link") end }
 

@@ -28,6 +28,8 @@
           book = import ./book.nix { inherit pkgs; };
         });
 
+      cargoVendor = forAllSystems (system: (buildFor (import nixpkgs { inherit system; })).vendor);
+
       artifacts = forAllSystems (system: {
         muros = self.packages.${system}.muros;
       });
@@ -78,6 +80,14 @@
             source = self.outPath;
             craneSource = crane.outPath;
             checks = self.ci.${system};
+          };
+          selfhost-jobs = import ./integration-tests/selfhost-jobs.nix {
+            inherit pkgs;
+            package = self.packages.${system}.muros;
+            module = self.nixosModules.murosd;
+            source = self.outPath;
+            craneSource = crane.outPath;
+            vendor = self.cargoVendor.${system};
           };
         });
 

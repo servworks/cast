@@ -30,6 +30,7 @@ let
   };
   cargoArtifacts = craneLib.buildDepsOnly common;
 in {
+  vendor = common.cargoVendorDir;
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
     doCheck = false;
