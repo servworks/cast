@@ -642,30 +642,34 @@ async fn release_emits_create_releases_and_upload_job_artifacts() -> Result<()> 
     std::fs::write(index, serde_json::to_vec(&stored)?)?;
     let with_linked = stored.clone();
     stored.pop();
+    let mut later = sea_orm::IntoActiveModel::into_active_model(parent.clone());
+    later.id = Set("later-run-on-the-same-commit".into());
+    let later = later.insert(&f.state.db).await?;
+    muros_server::feed::append(&f.state, &later, "run.created", Map::new()).await?;
     let emit = |fields: Value| muros_server::feed::append(&f.state, &parent, "emit", data(fields));
     emit(
         json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": stored,
-        "data": {"tag": "v1", "body": "notes", "assets": true}}),
+        "data": {"tag": "v1", "body": "notes", "artifacts": true}}),
     )
     .await?;
     emit(
         json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": stored,
-        "data": {"tag": "v3", "assets": ["dist"]}}),
+        "data": {"tag": "v3", "artifacts": ["dist"]}}),
     )
     .await?;
     emit(
         json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": stored,
-        "data": {"tag": "v4", "assets": ["missing"]}}),
+        "data": {"tag": "v4", "artifacts": ["missing"]}}),
     )
     .await?;
     emit(
         json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": with_linked,
-        "data": {"tag": "v5", "assets": true}}),
+        "data": {"tag": "v5", "artifacts": true}}),
     )
     .await?;
     emit(
         json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": with_linked,
-        "data": {"tag": "v6", "assets": ["linked"], "nix_linked": true}}),
+        "data": {"tag": "v6", "artifacts": ["linked"], "nix_linked": true}}),
     )
     .await?;
     let fork = f.fork.clone();

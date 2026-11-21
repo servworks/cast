@@ -129,12 +129,12 @@ errors never include response bodies or tokens.
 A job that calls
 
 ```lua
-step.emit("release", { tag = "v1.2.0", body = "notes", assets = true })
+step.emit("release", { tag = "v1.2.0", body = "notes", artifacts = true })
 ```
 
 and succeeds makes muros-forge create release `v1.2.0` at the run's commit.
-`name`, `draft` and `prerelease` are optional. With `assets = true`, each of
-the job's artifacts is attached as `NAME.tar`; `assets = { "dist" }` attaches
+`name`, `draft` and `prerelease` are optional. With `artifacts = true`, each of
+the job's artifacts is attached as `NAME.tar`; `artifacts = { "dist" }` attaches
 only the listed ones, and an unknown name prevents the release. An artifact
 with [nix-linked](recipes.md#portable-artifacts) files also prevents it, unless
 the emit sets `nix_linked = true`. Emits from untrusted runs are refused, and

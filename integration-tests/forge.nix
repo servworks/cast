@@ -13,7 +13,7 @@ let
         run = function(step)
           step.sh("mkdir -p dist; echo release-payload > dist/app")
           step.artifact("dist", { "dist/app" })
-          step.emit("release", { tag = "v1.0.0", body = "released by muros", assets = true })
+          step.emit("release", { tag = "v1.0.0", body = "released by muros", artifacts = true })
         end,
       }
     end

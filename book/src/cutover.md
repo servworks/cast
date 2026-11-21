@@ -39,7 +39,7 @@ and a generic integration API. A repository moves over in five steps.
 | `secrets.NAME` | `secrets = { "NAME" }`, granted per ref pattern |
 | `concurrency:` | `concurrency = "group"` |
 | deployment jobs | `cancel = false`, secrets limited to `main` or `v*` |
-| release actions | `step.emit("release", { tag = ..., assets = true })` |
+| release actions | `step.emit("release", { tag = ..., artifacts = true })` |
 
 ## A worked example
 
@@ -82,7 +82,7 @@ if ctx.event == "tag" and ctx.tag:match("^v") then
                 local output = step.inputs["static-" .. system].out
                 step.sh("tar -C " .. output .. "/bin -czf app-" .. system .. ".tar.gz app")
             end
-            step.emit("release", { tag = ctx.tag, assets = true })
+            step.emit("release", { tag = ctx.tag, artifacts = true })
         end,
     }
 end

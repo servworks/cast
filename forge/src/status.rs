@@ -142,14 +142,14 @@ struct Target<'a> {
     name: String,
 }
 
-/// The artifact names a release emit attaches: all with `assets = true`, or the listed ones.
+/// The artifact names a release emit attaches: all with `artifacts = true`, or the listed ones.
 fn assets(event: &Value) -> Result<Vec<String>> {
     let available: Vec<&Value> = event["artifacts"]
         .as_array()
         .map(|artifacts| artifacts.iter().collect())
         .unwrap_or_default();
     let find = |name: &str| available.iter().find(|artifact| artifact["name"] == name);
-    let names: Vec<String> = match &event["data"]["assets"] {
+    let names: Vec<String> = match &event["data"]["artifacts"] {
         Value::Null | Value::Bool(false) => Vec::new(),
         Value::Bool(true) => available
             .iter()
@@ -158,7 +158,7 @@ fn assets(event: &Value) -> Result<Vec<String>> {
         Value::Array(wanted) => wanted
             .iter()
             .map(|name| {
-                let name = name.as_str().context("data.assets lists artifact names")?;
+                let name = name.as_str().context("data.artifacts lists artifact names")?;
                 ensure!(
                     find(name).is_some(),
                     "release asset {name} is not an artifact of job {}",
@@ -167,7 +167,7 @@ fn assets(event: &Value) -> Result<Vec<String>> {
                 Ok(name.to_owned())
             })
             .collect::<Result<_>>()?,
-        _ => anyhow::bail!("data.assets must be true or a list of artifact names"),
+        _ => anyhow::bail!("data.artifacts must be true or a list of artifact names"),
     };
     if event["data"]["nix_linked"] != json!(true) {
         for name in &names {
@@ -311,6 +311,9 @@ impl Follower {
         let Some(target) = Self::target(&config, &repo)? else {
             return Ok(());
         };
+        if kind == "emit" {
+            return self.emit(&target, event).await;
+        }
         if kind == "run.created" {
             self.store.own(&commit, &run);
         } else if self
@@ -322,9 +325,6 @@ impl Follower {
             return Ok(());
         } else {
             self.store.own(&commit, &run);
-        }
-        if kind == "emit" {
-            return self.emit(&target, event).await;
         }
         for (context, state, description) in statuses(target.instance, event) {
             let payload = json!({
