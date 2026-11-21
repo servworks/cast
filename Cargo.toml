@@ -24,7 +24,7 @@ humantime-serde = "1"
 indexmap = { version = "2", features = ["serde"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 luna = { git = "https://github.com/onix-os/luna", rev = "8b370fc7975cc9a3fbf18c07d9250d63aa2bbca6", default-features = false }
-nix = { version = "0.29", features = ["signal", "process", "fs", "resource", "dir", "user"] }
+nix = { version = "0.29", features = ["signal", "process", "fs", "resource", "dir", "user", "term"] }
 openidconnect = { version = "4.1", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
 sea-orm = { version = "1.1", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "with-json"] }

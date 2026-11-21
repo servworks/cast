@@ -76,9 +76,10 @@ async fn execute(args: Args) -> Result<u8> {
                     );
                     token
                 }
-                None => std::env::var("MUROS_TOKEN")
-                    .ok()
-                    .filter(|token| !token.is_empty()),
+                None => match std::env::var("MUROS_TOKEN") {
+                    Ok(token) if !token.is_empty() => Some(token),
+                    _ => config::prompt_token()?,
+                },
             };
             config
                 .servers

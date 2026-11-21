@@ -92,6 +92,32 @@ pub fn read_token(mut input: impl std::io::BufRead) -> Result<String> {
     Ok(token)
 }
 
+/// Asks for a token on the terminal without echoing it; `None` without a terminal
+/// or when the answer is empty.
+pub fn prompt_token() -> Result<Option<String>> {
+    use std::io::{BufRead, IsTerminal, Write};
+    use std::os::fd::AsFd;
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Ok(None);
+    }
+    eprint!("Token (empty for none): ");
+    std::io::stderr().flush()?;
+    let saved = nix::sys::termios::tcgetattr(stdin.as_fd())?;
+    let mut quiet = saved.clone();
+    quiet
+        .local_flags
+        .remove(nix::sys::termios::LocalFlags::ECHO);
+    nix::sys::termios::tcsetattr(stdin.as_fd(), nix::sys::termios::SetArg::TCSANOW, &quiet)?;
+    let mut line = String::new();
+    let read = stdin.lock().read_line(&mut line);
+    nix::sys::termios::tcsetattr(stdin.as_fd(), nix::sys::termios::SetArg::TCSANOW, &saved)?;
+    eprintln!();
+    read?;
+    let token = line.trim_end_matches(['\r', '\n']).to_owned();
+    Ok((!token.is_empty()).then_some(token))
+}
+
 impl Server {
     pub fn new(mut url: url::Url, token: Option<String>) -> Result<Self> {
         ensure!(
