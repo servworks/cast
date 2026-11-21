@@ -135,7 +135,7 @@ in pkgs.testers.runNixOSTest {
         controller.succeed(f"rm -rf {path}.sock {path}.d && mkdir {path}.d && {{ socat UNIX-LISTEN:{path}.sock,fork SYSTEM:'cat > {path}.d/$$' >/dev/null 2>&1 & echo $! > {path}.reader; }} && while [ ! -S {path}.sock ]; do sleep 0.1; done")
     def collected(path):
         controller.succeed(f"sleep 1; reader=$(cat {path}.reader); kill $reader; while kill -0 $reader 2>/dev/null; do sleep 0.1; done")
-        controller.wait_until_succeeds(f"! pgrep -f 'cat > {path}.d/'", timeout=30)
+        controller.wait_until_succeeds(f"! pgrep -f '[c]at > {path}.d/'", timeout=30)
         records = []
         for name in controller.succeed(f"ls {path}.d").split():
             for line in controller.succeed(f"cat {path}.d/{name}").splitlines():
