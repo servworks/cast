@@ -49,7 +49,7 @@ make.recipe { name = "test-exec", desc = "muros exec: sandboxed Lua, discovered 
 make.recipe { name = "test-import", desc = "state snapshot validation, atomic import and executable admin workflows",
   run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "import_state", "--", "--nocapture") end }
 
-make.recipe { name = "test-import-postgres", desc = "atomic state imports and conflicts on disposable PostgreSQL",
+make.recipe { name = "test-import-postgres", desc = "atomic state imports, conflicts and the frozen schema on disposable PostgreSQL",
   run = function() script("tests/import-postgres.sh") end }
 
 make.recipe { name = "test-import-vm", desc = "SQLite/PostgreSQL imports, SSH source preservation and actual remote builds",
