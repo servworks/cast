@@ -185,12 +185,16 @@ pub async fn load_with(
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: Report =
+    let mut report: Report =
         serde_json::from_slice(&output.stdout).context("invalid Lua worker report")?;
     if report.error.is_none() {
-        let config = report.config()?;
-        config.validate()?;
-        config.validate_source()?;
+        let checked = report.config().and_then(|config| {
+            config.validate()?;
+            config.validate_source()
+        });
+        if let Err(error) = checked {
+            report.error = Some(format!("{error:#}"));
+        }
     }
     Ok(report)
 }
