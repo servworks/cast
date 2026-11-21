@@ -64,7 +64,7 @@ pub fn select(
         let system = nix_string(&job.system);
         let shell = if let Some(shell) = &job.shell {
             let attribute = shell.trim_start_matches(".#");
-            format!("f.outputs.devShells.{system}.{}", nix_string(attribute))
+            format!("(withBase {system} f.outputs.devShells.{system}.{})", nix_string(attribute))
         } else {
             let mut packages = Vec::new();
             for package in &job.packages {
@@ -84,7 +84,7 @@ pub fn select(
                 }
             }
             format!(
-                "(let pkgs = nixpkgs.legacyPackages.{system}; in pkgs.mkShell {{ packages = base pkgs ++ [ {} ]; }})",
+                "(let pkgs = nixpkgs.legacyPackages.{system}; in pkgs.mkShell {{ packages = [ {} ] ++ base pkgs; }})",
                 packages.join(" ")
             )
         };
@@ -95,6 +95,9 @@ pub fn select(
   nixpkgs = f.inputs.nixpkgs or ({fallback});
   pick = pkgs: path: builtins.foldl' (set: name: set.${{name}}) pkgs (builtins.filter builtins.isString (builtins.split \"[.]\" path));
   base = pkgs: map (name: pkgs.${{name}}) [ {} ];
+  withBase = system: shell: shell.overrideAttrs (old: {{
+    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ base nixpkgs.legacyPackages.${{system}};
+  }});
   dump = name: shell: shell.overrideAttrs (_: {{
     name = \"muros-env-${{name}}\";
     outputs = [ \"out\" ];
@@ -157,7 +160,9 @@ mod tests {
         assert!(select(&jobs, None, &BTreeMap::new()).is_err());
         let locked = BTreeMap::from([("github:owner/tool".into(), "github:owner/tool/abc".into())]);
         let expression = select(&jobs, Some("github:NixOS/nixpkgs/def"), &locked)?;
-        assert!(expression.contains("f.outputs.devShells.\"x86_64-linux\".\"ci\""));
+        assert!(
+            expression.contains("(withBase \"x86_64-linux\" f.outputs.devShells.\"x86_64-linux\".\"ci\")")
+        );
         assert!(expression.contains("(pick pkgs \"python3Packages.pytest\")"));
         assert!(expression.contains("builtins.getFlake \"github:owner/tool/abc\""));
         assert!(expression.contains("builtins.getFlake \"github:NixOS/nixpkgs/def\""));

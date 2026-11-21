@@ -162,8 +162,9 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   from the flake's `nixpkgs` input, or from `build.default-nixpkgs` when the
   repository has no flake or no such input. A repository without a flake can
   still run `packages` jobs.
-- Without either, a job gets the base set: bash, coreutils, findutils, grep,
-  sed, tar, gzip, git and curl.
+- Every job gets the base set: bash, coreutils, findutils, grep, sed, tar,
+  gzip, git and curl, from the same nixpkgs as `packages`. `shell` and
+  `packages` add to it, and their tools come first on `PATH`.
 - `system` (default: the server's) and `timeout` (`"90s"`, `"30m"`, `"2h"`;
   default one hour, at most 24 hours).
 - `muros.defaults` is a table every job inherits field by field.
