@@ -228,7 +228,7 @@ in pkgs.testers.runNixOSTest {
     assert timed_out["status"] == "failed" and timed_out["attempts"] == 1, timed_out
     assert "silent" in timed_out["error"] or "silence" in timed_out["error"], timed_out
     timeout_attempts = api("GET", f"jobs/{job['id']}/attempts")
-    assert len(timeout_attempts) == 4 and timeout_attempts[3]["status"] == "failed", timeout_attempts
+    assert len(timeout_attempts) == 5 and timeout_attempts[4]["status"] == "failed", timeout_attempts
     assert 5000 <= timed_out["finished_at"] - timed_out["started_at"] < 20000, timed_out
     assert server.succeed("find /nix/var/nix/gcroots/per-user/muros/latest -type l -printf '%l\\n'") == old_roots
 
