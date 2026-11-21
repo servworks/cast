@@ -171,13 +171,13 @@ in pkgs.testers.runNixOSTest {
     assert jobs["@job::verify-arm64"]["builder"] == "arm", jobs["@job::verify-arm64"]
     assert jobs["@job::verify-amd64"]["builder"] == "remote", jobs["@job::verify-amd64"]
 
-    def log(name):
+    def job_log(name):
         return server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{jobs[name]['id']}/log")
 
-    arm_log = log("@job::verify-arm64")
+    arm_log = job_log("@job::verify-arm64")
     for line in ["murosd: aarch64 static ELF", "aarch64: isolated upstream Luna worker", "MUROS_SMOKE_OK"]:
         assert line in arm_log, arm_log
-    assert "murosd: x86_64 static ELF" in log("@job::verify-amd64")
+    assert "murosd: x86_64 static ELF" in job_log("@job::verify-amd64")
     release = jobs["@job::release"]
     stored = sorted(item["name"] for item in api("GET", f"jobs/{release['id']}/artifacts"))
     assert stored == ["muros-linux-amd64", "muros-linux-arm64"], stored
