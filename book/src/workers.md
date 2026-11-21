@@ -144,7 +144,10 @@ availability is not a claim of acceptance on all systemd distributions or versio
 Configure `build.ssh-key-file` and `build.probe-expression` on the coordinator.
 The NixOS service module supplies the pinned `muros-probe` expression package.
 Other installations must supply the same expression explicitly; an arbitrary
-user-provided expression is not an equivalent execution test.
+user-provided expression is not an equivalent execution test. Builds reach
+workers through the coordinator's nix-daemon, so on a coordinator outside NixOS
+set `NIX_SSHOPTS` (batch mode, strict host keys, only the given identity) on the
+nix-daemon service rather than on murosd; the NixOS module does this for you.
 
 ```sh
 muros builder add remote --address builder.example.org \

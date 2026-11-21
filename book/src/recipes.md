@@ -108,7 +108,7 @@ paths, symlinks, special files and paths below a file.
 
 `muros.context` is read-only and contains `branch`, `commit`, `default_branch`,
 `event`, `tag`, `schedule`, `inputs`, `change` (see [changes](integrations.md#changes-and-trust)),
-`is_default_branch` and `changed_files`. Changed paths are compared against the
+`is_default_branch`, `changed_files` and `changed_complete`. Changed paths are compared against the
 commit's **first parent**, including deleted files and both sides of renames.
 A root commit lists every tracked file. This is not a comparison against the last
 successful CI run, and it is the same for every event, including Build now. Git
@@ -441,7 +441,8 @@ new pushes do not cancel tag builds.
 
 Push path filters compare against the previous observed head, covering multiple
 commits between polls. Tag filters compare against the previous processed release.
-The first comparison uses all tracked files. A skipped change advances that
+The first comparison on a branch uses its head's first parent, and only a root commit
+lists all tracked files. A skipped change advances that
 comparison baseline. Git references and policy decisions survive daemon restarts.
 
 `Build now` bypasses path filters, but respects branch selection, tag-only mode

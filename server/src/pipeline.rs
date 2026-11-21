@@ -992,8 +992,11 @@ async fn requeue_run(state: &AppState, id: &str) -> Result<()> {
 }
 
 async fn fail_run(state: &AppState, id: &str, error: &str) -> Result<()> {
-    let error: String = error.chars().take(4096).collect();
-    let error = error.as_str();
+    let mut end = error.len().min(4096);
+    while !error.is_char_boundary(end) {
+        end -= 1;
+    }
+    let error = &error[..end];
     let transaction = state.db.begin().await?;
     let Some(current) = run::Entity::find_by_id(id).one(&transaction).await? else {
         return Ok(());
@@ -1488,10 +1491,14 @@ mod tests {
             .filter(run::Column::Id.eq(&id))
             .exec(&state.db)
             .await?;
-        fail_run(&state, &id, &"x".repeat(10_000)).await?;
+        fail_run(&state, &id, &format!("x{}", "é".repeat(5_000))).await?;
         let current = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
         assert_eq!(current.status, "failed");
-        assert_eq!(current.error.unwrap().len(), 4096);
+        assert_eq!(
+            current.error.unwrap().len(),
+            4095,
+            "4 KiB, cut on a character boundary"
+        );
         Ok(())
     }
 
