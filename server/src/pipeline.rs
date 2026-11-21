@@ -471,13 +471,7 @@ async fn eval_loop(
         }
         while tasks.len() < state.config.eval.concurrency {
             let busy = repositories.values().cloned().collect::<Vec<_>>();
-            let next = run::Entity::find()
-                .filter(run::Column::Status.eq("queued"))
-                .filter(run::Column::RepoId.is_not_in(busy))
-                .order_by_asc(run::Column::CreatedAt)
-                .one(&state.db)
-                .await;
-            let run = match next {
+            let run = match next_evaluation(&state, busy).await {
                 Ok(Some(run)) => run,
                 Ok(None) => break,
                 Err(error) => {
@@ -496,6 +490,16 @@ async fn eval_loop(
         }
     }
     while tasks.join_next().await.is_some() {}
+}
+
+/// The oldest queued run of a repository that has no evaluation running.
+async fn next_evaluation(state: &AppState, busy: Vec<String>) -> Result<Option<run::Model>> {
+    Ok(run::Entity::find()
+        .filter(run::Column::Status.eq("queued"))
+        .filter(run::Column::RepoId.is_not_in(busy))
+        .order_by_asc(run::Column::CreatedAt)
+        .one(&state.db)
+        .await?)
 }
 
 async fn evaluate_one(
@@ -1452,6 +1456,42 @@ mod tests {
         assert_eq!(
             manifest["jobs"][0]["error_sha256"].as_str().map(str::len),
             Some(64)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_evaluations_never_take_two_runs_of_one_repository() -> Result<()> {
+        let (_root, state, first) = fixture().await?;
+        let second = database::add_repo(
+            &state.db,
+            serde_json::from_value(
+                json!({"url":"https://example.org/team/other", "owner":"team", "name":"other"}),
+            )?,
+            "test",
+        )
+        .await?;
+        let older = enqueue(&state, &first.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        enqueue(&state, &first.id, "feature", &"b".repeat(40))
+            .await?
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let other = enqueue(&state, &second.id, "main", &"c".repeat(40))
+            .await?
+            .unwrap();
+        let next = next_evaluation(&state, Vec::new()).await?.unwrap();
+        assert_eq!(next.id, older, "the oldest queued run goes first");
+        let next = next_evaluation(&state, vec![first.id.clone()])
+            .await?
+            .unwrap();
+        assert_eq!(next.id, other, "a busy repository's next run waits");
+        assert!(
+            next_evaluation(&state, vec![first.id.clone(), second.id.clone()])
+                .await?
+                .is_none()
         );
         Ok(())
     }
