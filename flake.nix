@@ -81,6 +81,12 @@
             craneSource = crane.outPath;
             checks = self.ci.${system};
           };
+          release = import ./integration-tests/release.nix {
+            inherit pkgs;
+            package = self.packages.${system}.muros;
+            module = self.nixosModules.murosd;
+            static = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (target: self.packages.${target}.muros-static);
+          };
           selfhost-jobs = import ./integration-tests/selfhost-jobs.nix {
             inherit pkgs;
             package = self.packages.${system}.muros;
