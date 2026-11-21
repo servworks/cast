@@ -438,6 +438,7 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
     let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let probing = Probing::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut last = None;
     loop {
         tokio::select! {
             _ = stopped.changed() => break,
@@ -450,7 +451,7 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
                 }
             }
             _ = tick.tick() => {
-                if let Err(error) = dispatch(&state, &mut active, &mut tasks, &stopping, &probing).await {
+                if let Err(error) = dispatch(&state, &mut active, &mut tasks, &stopping, &probing, &mut last).await {
                     tracing::error!(%error, "dispatching jobs");
                 }
             }
@@ -481,6 +482,7 @@ async fn dispatch(
     tasks: &mut JoinSet<(String, String)>,
     stopping: &Arc<std::sync::atomic::AtomicBool>,
     probing: &Probing,
+    last: &mut Option<String>,
 ) -> Result<()> {
     for (id, entry) in active.iter() {
         let parent = run::Entity::find_by_id(&entry.run).one(&state.db).await?;
@@ -503,10 +505,12 @@ async fn dispatch(
         .collect();
     let queued = job::Entity::find()
         .filter(job::Column::Status.eq("queued"))
-        .filter(job::Column::RunId.is_in(runs))
+        .filter(job::Column::RunId.is_in(runs.clone()))
         .filter(job::Column::Attr.like(format!("{JOB}::%")))
+        .order_by_asc(job::Column::Id)
         .all(&state.db)
         .await?;
+    let queued = rotate(&runs, queued, last.as_deref());
     let mut plans = HashMap::<String, (Vec<JobSpec>, Vec<job::Model>)>::new();
     for target in queued {
         if active.len() >= state.config.build.max_concurrent {
@@ -617,6 +621,7 @@ async fn dispatch(
         if claimed.rows_affected != 1 {
             continue;
         }
+        *last = Some(target.run_id.clone());
         let (cancel, cancelled) = watch::channel(false);
         active.insert(
             target.id.clone(),
@@ -646,6 +651,34 @@ async fn dispatch(
         });
     }
     Ok(())
+}
+
+/// Orders queued jobs round-robin across runs, oldest run first, starting with the
+/// run after the one that was served last.
+fn rotate(runs: &[String], queued: Vec<job::Model>, last: Option<&str>) -> Vec<job::Model> {
+    let start = last
+        .and_then(|last| runs.iter().position(|run| run == last))
+        .map_or(0, |index| index + 1);
+    let mut lanes: Vec<std::collections::VecDeque<job::Model>> = runs
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(runs.len())
+        .map(|run| {
+            queued
+                .iter()
+                .filter(|job| &job.run_id == run)
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let mut ordered = Vec::with_capacity(queued.len());
+    while lanes.iter().any(|lane| !lane.is_empty()) {
+        for lane in &mut lanes {
+            ordered.extend(lane.pop_front());
+        }
+    }
+    ordered
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1450,6 +1483,40 @@ mod tests {
             error: None,
             attempts: 0,
         }
+    }
+
+    #[test]
+    fn queued_jobs_rotate_across_runs_after_the_last_served() {
+        let job = |run: &str, name: &str| job::Model {
+            run_id: run.into(),
+            ..row(&format!("{JOB}::{run}-{name}"), "queued")
+        };
+        let runs = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let queued = vec![
+            job("a", "1"),
+            job("a", "2"),
+            job("a", "3"),
+            job("b", "1"),
+            job("c", "1"),
+        ];
+        let names = |ordered: Vec<job::Model>| -> Vec<String> {
+            ordered
+                .into_iter()
+                .map(|job| job.id[6..].to_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(rotate(&runs, queued.clone(), None)),
+            ["a-1", "b-1", "c-1", "a-2", "a-3"]
+        );
+        assert_eq!(
+            names(rotate(&runs, queued.clone(), Some("a"))),
+            ["b-1", "c-1", "a-1", "a-2", "a-3"]
+        );
+        assert_eq!(
+            names(rotate(&runs, queued, Some("gone"))),
+            ["a-1", "b-1", "c-1", "a-2", "a-3"]
+        );
     }
 
     fn spec(needs: &[&str], when: muros::jobs::When) -> JobSpec {
