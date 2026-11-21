@@ -124,5 +124,6 @@ in pkgs.testers.runNixOSTest {
         if machine == postgres:
             machine.succeed("sudo -u postgres psql murosd -tAc 'SELECT count(*) FROM web_session' | grep '^0$'")
             machine.succeed("sudo -u postgres psql murosd -tAc 'SELECT max(version) FROM seaql_migrations' | grep '^m0023_forge_free$'")
+    print("MUROS_PROXY_AUTH_OK")
   '';
 }

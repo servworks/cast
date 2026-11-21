@@ -145,5 +145,6 @@ in pkgs.testers.runNixOSTest {
     for job in pending:
         for output in job["outputs"]:
             server.fail("nix path-info " + shlex.quote(output))
+    print("MUROS_PUBLISH_QUEUE_OK")
   '';
 }

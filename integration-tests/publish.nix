@@ -283,5 +283,6 @@ in pkgs.testers.runNixOSTest {
     assert len([e for e in events() if e["kind"] == "upload"]) == upload_count
     assert set(pins()) == {pin_name} and pins()[pin_name]["storePath"] == final_pin
     server.wait_until_succeeds("test -z \"$(find /nix/var/nix/gcroots/per-user/muros/publish -type l)\"")
+    print("MUROS_PUBLISH_OK")
   '';
 }
