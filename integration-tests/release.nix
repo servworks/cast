@@ -23,7 +23,7 @@ let
           name = "muros-static";
           inherit system;
           builder = "''${pkgs.bash}/bin/bash";
-          args = [ "-c" "''${pkgs.coreutils}/bin/mkdir -p $out/bin && ''${pkgs.coreutils}/bin/cp ''${prebuilt}/bin/muros ''${prebuilt}/bin/murosd ''${prebuilt}/bin/murosadm $out/bin/" ];
+          args = [ "-c" "''${pkgs.coreutils}/bin/mkdir -p $out/bin && for name in muros murosd murosadm; do ''${pkgs.coreutils}/bin/cp ''${prebuilt}/bin/$name $out/bin/ || exit 1; done" ];
         };
         shell = system: import ./release-shell.nix nixpkgs.legacyPackages.''${system};
       in {
