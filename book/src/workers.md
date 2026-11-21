@@ -41,8 +41,10 @@ reports these ceilings and its `jobs.features`, so the server sends a job only
 to workers whose ceilings fit it and says which ceiling refused it otherwise.
 
 Before a worker gets its first job, the server probes it: it starts a job unit
-that only reports the UID it runs as, and the worker is used for jobs only if
-that UID is a `DynamicUser`. A failed probe is retried after ten minutes.
+that only reports the UID it runs as, its `muros-step` version and the native
+system it runs on, and the worker is used for jobs only if
+that UID is a `DynamicUser`, the version is the server's and the system is the
+worker's own. A failed probe is retried after ten minutes.
 `muros builder probe-jobs NAME` probes at once, and
 `GET /api/v1/builders/{name}/policy` shows the result. A worker runs as many
 jobs at once as its Nix `jobs` count, or `muros builder policy NAME --slots N`.
