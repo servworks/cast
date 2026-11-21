@@ -162,7 +162,7 @@ async fn trigger(
     State(state): State<AppState>,
     identity: Identity,
     Path((owner, name)): Path<(String, String)>,
-    Json(trigger): Json<Trigger>,
+    body: axum::body::Body,
 ) -> Result<Response, ApiError> {
     access::require(
         &identity,
@@ -171,10 +171,24 @@ async fn trigger(
         muros_token::Permission::Trigger,
     )
     .await?;
+    let reading = state
+        .trigger_bodies
+        .try_acquire()
+        .map_err(|_| ApiError::TooManyRequests)?;
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(3),
+        axum::body::to_bytes(body, 64 * 1024),
+    )
+    .await
+    .map_err(|_| ApiError::BadRequest("trigger body timed out".into()))?
+    .map_err(|_| ApiError::BadRequest("trigger body exceeds 64 KiB or could not be read".into()))?;
+    drop(reading);
     let _permit = state
         .hook_limit
         .try_acquire()
         .map_err(|_| ApiError::TooManyRequests)?;
+    let trigger: Trigger = serde_json::from_slice(&bytes)
+        .map_err(|error| ApiError::BadRequest(format!("invalid trigger: {error}")))?;
     let repository = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;

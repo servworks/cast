@@ -1421,6 +1421,82 @@ async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()
 }
 
 #[tokio::test]
+async fn slow_trigger_bodies_time_out_and_are_bounded_before_reading() -> Result<()> {
+    let (_root, state) = app().await?;
+    database_repo(&state).await?;
+    let (token, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            trigger: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let app = router(state.clone());
+    let slow = |token: String| {
+        let app = app.clone();
+        async move {
+            let body = Body::from_stream(async_stream::stream! {
+                yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{\"kind\""));
+                std::future::pending::<()>().await;
+            });
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/repos/team/project/triggers")
+                .header("host", "localhost:8090")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(body)?;
+            Ok::<_, anyhow::Error>(app.oneshot(request).await?.status())
+        }
+    };
+    let started = std::time::Instant::now();
+    assert_eq!(slow(token.clone()).await?, StatusCode::BAD_REQUEST);
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        started.elapsed()
+    );
+    let held: Vec<_> = (0..64).map(|_| tokio::spawn(slow(token.clone()))).collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        slow(token.clone()).await?,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a 65th slow body is refused without being read"
+    );
+    for request in held {
+        assert_eq!(request.await??, StatusCode::BAD_REQUEST);
+    }
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/api/v1/repos/team/project/triggers",
+            Some(&token),
+            json!({"kind": "push", "ref": "refs/heads/main", "commit": "x"}),
+        ))
+        .await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "the pool is free again"
+    );
+    Ok(())
+}
+
+async fn database_repo(state: &AppState) -> Result<()> {
+    muros_server::database::add_repo(
+        &state.db,
+        serde_json::from_value(
+            json!({"url":"https://example.org/team/project", "owner":"team", "name":"project"}),
+        )?,
+        "fixture",
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn integration_scopes_register_and_trigger_without_control() -> Result<()> {
     let (_root, state) = app().await?;
     let (register, _) = issue(

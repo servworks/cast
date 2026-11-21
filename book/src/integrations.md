@@ -44,8 +44,10 @@ repository.
   or a tag) answer `{"ignored": true}`.
 - The same trigger from the same integration is deduplicated and answers
   `{"duplicate": true}`.
-- Admission shares the webhook bounds: eight requests at a time, 10,000
-  pending triggers and 100,000 retained receipts. Beyond that the answer is 429.
+- Admission shares the webhook bounds: at most 64 bodies are read at once,
+  each within 3 seconds and 64 KiB, then eight requests are handled at a time,
+  with 10,000 pending triggers and 100,000 retained receipts. Beyond that the
+  answer is 429.
 - Polling keeps working without any integration. A trigger only makes a build
   start sooner.
 
