@@ -258,8 +258,9 @@ async fn run(
                 secrets,
                 timeout,
             };
-            lua_job(input, output, session, context).await?;
-            Some(0)
+            lua_job(input, output, session, context)
+                .await
+                .map(|()| Some(0))
         }
         None => {
             shell_job(
@@ -271,17 +272,17 @@ async fn run(
                 &secrets,
                 timeout,
             )
-            .await?
+            .await
         }
     };
-    if code == Some(0)
-        && let Some(cache) = &cache
-    {
+    let succeeded = matches!(code, Ok(Some(0)));
+    if succeeded && let Some(cache) = &cache {
         save(output, caches, cache, &environment, workspace).await?;
     }
-    if code == Some(0) {
-        upload(output, &environment, workspace, &job, &artifacts).await?;
-    }
+    let declared: &[String] = if succeeded { &artifacts } else { &[] };
+    let uploaded = upload(output, &environment, workspace, &job, declared).await;
+    let code = code?;
+    uploaded?;
     Ok(code)
 }
 
@@ -1315,7 +1316,11 @@ muros.job {
             error.contains(".muros.lua:") && error.contains("step.sh exited with code 1"),
             "{error}"
         );
-        assert!(ran.artifacts.is_empty());
+        assert_eq!(
+            ran.artifacts.keys().collect::<Vec<_>>(),
+            ["dist"],
+            "step.artifact files survive a later failure; declared ones need success"
+        );
 
         let mut changed = planned(&files)?;
         changed.digest = "0".repeat(64);

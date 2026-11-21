@@ -297,7 +297,7 @@ muros.job {
 | `needs.NAME` | `{ status, outputs, artifacts }` for each entry in `needs`. `artifacts` is the directory where the job's artifacts were unpacked, if it has any. |
 | `inputs.RECIPE` | Output paths of a needed recipe, such as `step.inputs.static.out`, copied to the worker. A recipe with several derivations maps each attribute to its outputs. |
 | `set(key, value)` | Stores a string output, at most 64 KiB in all, that dependents read through `step.needs.NAME.outputs`. |
-| `artifact(name, patterns)` | Stores the matching files as artifact `name`, which dependents find under `.muros/needs/JOB/NAME/`. A job has at most 32 named artifacts. The job's own name is reserved for its declared `artifacts` when it has any; otherwise `step.artifact` may use it, and dependents find it under `.muros/needs/JOB/`. |
+| `artifact(name, patterns)` | Stores the matching files as artifact `name`, which dependents find under `.muros/needs/JOB/NAME/`. It is uploaded even if the job fails afterwards, so `when = "failure"` and `"always"` jobs can read it; declared `artifacts` are collected only from a job that succeeds. A job has at most 32 named artifacts. The job's own name is reserved for its declared `artifacts` when it has any; otherwise `step.artifact` may use it, and dependents find it under `.muros/needs/JOB/`. |
 | `secret(name)`, `secret_file(name)` | A granted secret's value, or the path of its 0600 file. |
 | `emit(event, data)` | Publishes a message to the [event feed](reference.md#event-feed) when the job succeeds. `event` matches `[a-z0-9.-]{1,64}`, `data` is a table of at most 64 KiB, and a job may emit 100 messages. Data containing a granted secret's value is rejected. |
 
