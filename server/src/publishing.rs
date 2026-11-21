@@ -822,10 +822,23 @@ struct Active {
     task: tokio::task::AbortHandle,
 }
 
-fn conflicts(active: &HashMap<String, Active>, queued: &publish_queue::Model) -> bool {
+/// Whether a queued publication must wait: same job, or the same pin key (endpoint and name).
+fn conflicts(
+    active: &HashMap<String, Active>,
+    queued: &publish_queue::Model,
+    endpoint: Option<&url::Url>,
+) -> bool {
+    let key = |row: &publish_queue::Model| {
+        let name = row.pin_name.as_deref()?;
+        match endpoint {
+            Some(endpoint) => pin_key(endpoint, name).ok().map(|(_, key)| key),
+            None => Some(name.to_owned()),
+        }
+    };
+    let wanted = key(queued);
     active.values().any(|running| {
         running.queued.job_id == queued.job_id
-            || (queued.pin_name.is_some() && running.queued.pin_name == queued.pin_name)
+            || (wanted.is_some() && key(&running.queued) == wanted)
     })
 }
 
@@ -862,7 +875,7 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
                         } else if !active.contains_key(&queued.id)
                             && active.len() < state.config.publish.concurrency
                             && queued.next_attempt_at <= database::now()
-                            && !conflicts(&active, &queued)
+                            && !conflicts(&active, &queued, state.config.publish.pin_endpoint.as_ref().or(state.config.publish.attic_endpoint.as_ref()))
                         {
                             publish_queue::Entity::update_many()
                                 .col_expr(publish_queue::Column::Status, Expr::value(if queued.status == "post-build" { "post-build" } else { "uploading" }))

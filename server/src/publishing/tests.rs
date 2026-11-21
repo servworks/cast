@@ -813,3 +813,41 @@ async fn publications_only_reach_caches_the_repository_may_use() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn publications_sharing_a_pin_key_or_a_job_never_run_together() -> Result<()> {
+    let row = |id: &str, job: &str, pin: Option<&str>| publish_queue::Model {
+        id: id.into(),
+        job_id: job.into(),
+        target_cache: "packages".into(),
+        pin_name: pin.map(str::to_owned),
+        attempts: 0,
+        last_error: None,
+        next_attempt_at: 0,
+        status: "queued".into(),
+    };
+    let idle = tokio::spawn(async {}).abort_handle();
+    let active = HashMap::from([(
+        "running".to_owned(),
+        Active {
+            queued: row("running", "job-a", Some("pkg")),
+            task: idle,
+        },
+    )]);
+    let endpoint: url::Url = "https://cache.example.org/".parse()?;
+    for check in [Some(&endpoint), None] {
+        assert!(conflicts(
+            &active,
+            &row("same-pin", "job-b", Some("pkg")),
+            check
+        ));
+        assert!(conflicts(&active, &row("same-job", "job-a", None), check));
+        assert!(!conflicts(
+            &active,
+            &row("other-pin", "job-c", Some("lib")),
+            check
+        ));
+        assert!(!conflicts(&active, &row("unpinned", "job-d", None), check));
+    }
+    Ok(())
+}
