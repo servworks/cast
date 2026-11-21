@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 
 use anyhow::Result;
 use sea_orm::{
@@ -11,7 +14,7 @@ use crate::{
     AppState,
     access::Identity,
     database,
-    database::entities::{feed, repo, run},
+    database::entities::{feed, job, repo, run},
 };
 
 #[derive(Default)]
@@ -105,6 +108,7 @@ pub async fn record_run<C: ConnectionTrait>(db: &C, id: &str) -> Result<()> {
         "queued" => ("run.created", Map::new()),
         "building" => ("run.planned", plan(&parent.config)),
         "succeeded" | "failed" | "cancelled" => {
+            record_finished(db, &parent).await?;
             let mut data = Map::new();
             data.insert("error".into(), json!(parent.error));
             ("run.finished", data)
@@ -124,31 +128,177 @@ pub async fn append_run(state: &AppState, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn append_job(
-    state: &AppState,
-    job: &str,
-    kind: &str,
-    mut data: Map<String, Value>,
-) -> Result<()> {
-    let Some(row) = database::entities::job::Entity::find_by_id(job)
-        .one(&state.db)
-        .await?
-    else {
-        return Ok(());
-    };
-    let Some(parent) = run::Entity::find_by_id(&row.run_id).one(&state.db).await? else {
-        return Ok(());
-    };
+/// The feed's result for a job or recipe status.
+pub fn result(status: &str) -> &'static str {
+    match status {
+        "succeeded" | "cached" => "success",
+        "cancelled" => "cancelled",
+        "skipped" | "unneeded" => "skipped",
+        "interrupted" => "interrupted",
+        "queued" | "building" => "pending",
+        _ => "failure",
+    }
+}
+
+fn terminal(status: &str) -> bool {
+    !matches!(status, "queued" | "building")
+}
+
+/// The recipe a build row belongs to; CI job and environment rows belong to none.
+fn recipe(row: &job::Model) -> Option<&str> {
+    let (recipe, _) = row.attr.split_once("::")?;
+    (!recipe.starts_with('@')).then_some(recipe)
+}
+
+fn job_data(row: &job::Model, mut data: Map<String, Value>) -> Map<String, Value> {
     let name = row
         .attr
         .split_once("::")
         .map_or(row.attr.as_str(), |(_, name)| name);
     data.insert("job".into(), json!(name));
     data.insert("job_id".into(), json!(row.id));
+    data.insert("type".into(), json!("job"));
     data.insert("status".into(), json!(row.status));
+    data.insert("result".into(), json!(result(&row.status)));
     data.insert("error".into(), json!(row.error));
     data.insert("worker".into(), json!(row.builder));
-    append(state, &parent, kind, data).await?;
+    data
+}
+
+pub async fn append_job(
+    state: &AppState,
+    job: &str,
+    kind: &str,
+    data: Map<String, Value>,
+) -> Result<()> {
+    let Some(row) = job::Entity::find_by_id(job).one(&state.db).await? else {
+        return Ok(());
+    };
+    let Some(parent) = run::Entity::find_by_id(&row.run_id).one(&state.db).await? else {
+        return Ok(());
+    };
+    append(state, &parent, kind, job_data(&row, data)).await?;
+    Ok(())
+}
+
+/// The last status announced by an event of `kind` for each `(type, name)` since the
+/// run was last created.
+async fn announced<C: ConnectionTrait>(
+    db: &C,
+    run: &str,
+    kind: &str,
+) -> Result<HashMap<(String, String), String>> {
+    let rows = feed::Entity::find()
+        .filter(feed::Column::RunId.eq(run))
+        .filter(feed::Column::Kind.is_in([kind, "run.created"]))
+        .order_by_asc(feed::Column::Seq)
+        .all(db)
+        .await?;
+    let mut seen = HashMap::new();
+    for row in rows {
+        if row.kind == "run.created" {
+            seen.clear();
+        } else {
+            let text = |key: &str| row.data[key].as_str().unwrap_or_default().to_owned();
+            seen.insert((text("type"), text("job")), text("status"));
+        }
+    }
+    Ok(seen)
+}
+
+/// Records `job.started` for a recipe the first time one of its builds starts.
+pub async fn append_recipe_started(state: &AppState, row: &job::Model) -> Result<()> {
+    let Some(name) = recipe(row) else {
+        return Ok(());
+    };
+    if announced(&state.db, &row.run_id, "job.started")
+        .await?
+        .contains_key(&("recipe".to_owned(), name.to_owned()))
+    {
+        return Ok(());
+    }
+    let Some(parent) = run::Entity::find_by_id(&row.run_id).one(&state.db).await? else {
+        return Ok(());
+    };
+    let mut data = Map::new();
+    data.insert("job".into(), json!(name));
+    data.insert("type".into(), json!("recipe"));
+    data.insert("status".into(), json!("building"));
+    data.insert("result".into(), json!("pending"));
+    data.insert("worker".into(), json!(row.builder));
+    append(state, &parent, "job.started", data).await?;
+    Ok(())
+}
+
+/// Records `job.finished` for each finished CI job and recipe the feed has not announced.
+pub async fn record_finished<C: ConnectionTrait>(db: &C, parent: &run::Model) -> Result<bool> {
+    let rows = job::Entity::find()
+        .filter(job::Column::RunId.eq(&parent.id))
+        .all(db)
+        .await?;
+    let seen = announced(db, &parent.id, "job.finished").await?;
+    let mut recorded = false;
+    let mut recipes = BTreeMap::<&str, Vec<&job::Model>>::new();
+    for row in &rows {
+        if let Some(name) = recipe(row) {
+            recipes.entry(name).or_default().push(row);
+            continue;
+        }
+        let Some(name) = crate::ci::job_name(&row.attr) else {
+            continue;
+        };
+        let last = seen.get(&("job".to_owned(), name.to_owned()));
+        if terminal(&row.status) && last != Some(&row.status) {
+            record(db, parent, "job.finished", job_data(row, Map::new())).await?;
+            recorded = true;
+        }
+    }
+    for (name, builds) in recipes {
+        if !builds.iter().all(|row| terminal(&row.status)) {
+            continue;
+        }
+        let status = if builds
+            .iter()
+            .all(|row| matches!(row.status.as_str(), "succeeded" | "cached"))
+        {
+            "succeeded"
+        } else if let Some(row) = builds.iter().find(|row| row.status == "failed") {
+            row.status.as_str()
+        } else if parent.status == "cancelled" {
+            "cancelled"
+        } else {
+            "skipped"
+        };
+        if seen.get(&("recipe".to_owned(), name.to_owned())).map(String::as_str) == Some(status) {
+            continue;
+        }
+        let mut data = Map::new();
+        data.insert("job".into(), json!(name));
+        data.insert("type".into(), json!("recipe"));
+        data.insert("status".into(), json!(status));
+        data.insert("result".into(), json!(result(status)));
+        data.insert(
+            "error".into(),
+            json!(builds.iter().find_map(|row| row.error.clone())),
+        );
+        data.insert("builds".into(), json!(builds.len()));
+        record(db, parent, "job.finished", data).await?;
+        recorded = true;
+    }
+    Ok(recorded)
+}
+
+/// Records unannounced finished jobs and recipes of a run outside a transaction.
+pub async fn append_finished(state: &AppState, id: &str) -> Result<()> {
+    let Some(parent) = run::Entity::find_by_id(id).one(&state.db).await? else {
+        return Ok(());
+    };
+    let transaction = state.db.begin().await?;
+    let recorded = record_finished(&transaction, &parent).await?;
+    transaction.commit().await?;
+    if recorded {
+        state.feed.notify();
+    }
     Ok(())
 }
 
@@ -164,6 +314,30 @@ pub async fn expire(state: &AppState, age: Duration) -> Result<u64> {
         .exec(&state.db)
         .await?;
     Ok(deleted.rows_affected)
+}
+
+/// Adds page and artifact download URLs from the server's public origin.
+fn links(origin: &url::Url, event: &mut Map<String, Value>) -> Result<()> {
+    let run = event["run"].as_str().unwrap_or_default().to_owned();
+    let job = event
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let page = match (&job, event["kind"].as_str()) {
+        (Some(job), Some("job.started" | "job.finished")) => format!("jobs/{job}/log"),
+        _ => format!("runs/{run}"),
+    };
+    event.insert("url".into(), json!(origin.join(&page)?));
+    if let (Some(job), Some(Value::Array(artifacts))) = (job, event.get_mut("artifacts")) {
+        for artifact in artifacts.iter_mut() {
+            let Some(name) = artifact["name"].as_str() else {
+                continue;
+            };
+            let url = origin.join(&format!("api/v1/jobs/{job}/artifacts/{name}"))?;
+            artifact["url"] = json!(url);
+        }
+    }
+    Ok(())
 }
 
 pub enum Page {
@@ -232,6 +406,7 @@ pub async fn read(
                     event.entry(key).or_insert(value);
                 }
             }
+            links(&state.config.api_endpoint, &mut event)?;
             events.push(Value::Object(event));
         }
         return Ok(Page::Events { events, cursor });

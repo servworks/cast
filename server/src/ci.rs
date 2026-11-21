@@ -383,6 +383,32 @@ async fn terminal(state: &AppState, id: &str, status: &str, error: Option<String
     Ok(())
 }
 
+/// Ends the queued work of a cancelled run: CI jobs as `cancelled`, builds as `skipped`.
+pub async fn cancel_queued<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    run: &str,
+    reason: &str,
+) -> Result<()> {
+    let now = database::now();
+    job::Entity::update_many()
+        .col_expr(job::Column::Status, Expr::value("cancelled"))
+        .col_expr(job::Column::Error, Expr::value(reason))
+        .col_expr(job::Column::FinishedAt, Expr::value(now))
+        .filter(job::Column::RunId.eq(run))
+        .filter(job::Column::Status.eq("queued"))
+        .filter(job::Column::Attr.starts_with(format!("{JOB}::")))
+        .exec(db)
+        .await?;
+    job::Entity::update_many()
+        .col_expr(job::Column::Status, Expr::value("skipped"))
+        .col_expr(job::Column::FinishedAt, Expr::value(now))
+        .filter(job::Column::RunId.eq(run))
+        .filter(job::Column::Status.eq("queued"))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
     let mut tasks = JoinSet::<(String, String)>::new();
     let mut active = HashMap::<String, Active>::new();
@@ -710,7 +736,7 @@ async fn execute(
                 "the server stopped while this job ran; check its effects, then restart it".into(),
             ),
         ),
-        Err(_) if *cancelled.borrow() => ("skipped", Some("job cancelled".into())),
+        Err(_) if *cancelled.borrow() => ("cancelled", Some("job cancelled".into())),
         Err(error) if error.downcast_ref::<Infrastructure>().is_some() && target.attempts < 1 => (
             "retry",
             Some(format!("{error:#}; retrying once on another worker")),

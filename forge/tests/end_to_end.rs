@@ -502,7 +502,19 @@ async fn feed_events_become_aggregate_and_per_job_statuses() -> Result<()> {
     append(
         &first,
         "run.planned",
-        json!({"status": "building", "jobs": [{"name": "test"}, {"name": "lint"}]}),
+        json!({"status": "building", "jobs": [{"name": "test"}, {"name": "lint"}], "recipes": ["checks"]}),
+    )
+    .await?;
+    append(
+        &first,
+        "job.started",
+        json!({"job": "checks", "type": "recipe", "status": "building", "result": "pending"}),
+    )
+    .await?;
+    append(
+        &first,
+        "job.finished",
+        json!({"job": "checks", "type": "recipe", "status": "succeeded", "result": "success"}),
     )
     .await?;
     append(
@@ -523,6 +535,12 @@ async fn feed_events_become_aggregate_and_per_job_statuses() -> Result<()> {
         json!({"job": "lint", "status": "failed", "error": "job exited with code 3"}),
     )
     .await?;
+    append(
+        &first,
+        "job.finished",
+        json!({"job": "deploy", "status": "cancelled", "result": "cancelled", "error": "run cancelled"}),
+    )
+    .await?;
     let second = muros_server::database::entities::run::ActiveModel {
         id: Set("second".into()),
         ..first.clone().into()
@@ -540,6 +558,9 @@ async fn feed_events_become_aggregate_and_per_job_statuses() -> Result<()> {
             ("muros".into(), "pending".into(), "Build is running".into()),
             ("muros/test".into(), "pending".into(), "Waiting".into()),
             ("muros/lint".into(), "pending".into(), "Waiting".into()),
+            ("muros/checks".into(), "pending".into(), "Waiting".into()),
+            ("muros/checks".into(), "pending".into(), "Running".into()),
+            ("muros/checks".into(), "success".into(), "Succeeded".into()),
             (
                 "muros/test".into(),
                 "pending".into(),
@@ -551,6 +572,7 @@ async fn feed_events_become_aggregate_and_per_job_statuses() -> Result<()> {
                 "failure".into(),
                 "job exited with code 3".into()
             ),
+            ("muros/deploy".into(), "error".into(), "run cancelled".into()),
             ("muros".into(), "pending".into(), "Build is queued".into()),
             (
                 "muros".into(),

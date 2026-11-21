@@ -107,9 +107,9 @@ the pull request when the job succeeds.
 | Feed event | Status |
 |---|---|
 | `run.created` | `muros` pending, "Build is queued" |
-| `run.planned` | `muros` pending, "Build is running"; each CI job `muros/JOB` pending, "Waiting" |
-| `job.started` | `muros/JOB` pending, "Running on WORKER" |
-| `job.finished` | `muros/JOB` success (succeeded or not needed), failure, or error when skipped |
+| `run.planned` | `muros` pending, "Build is running"; each CI job and recipe `muros/NAME` pending, "Waiting" |
+| `job.started` | `muros/NAME` pending, "Running on WORKER" |
+| `job.finished` | `muros/NAME` success (succeeded, cached or not needed), failure, or error when cancelled, skipped or interrupted |
 | `run.finished` | `muros` success, or failure ("Build failed" or "Build cancelled") |
 
 Set `job-statuses = false` to report only the aggregate status. Use a GitHub

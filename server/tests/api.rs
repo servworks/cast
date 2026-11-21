@@ -1421,6 +1421,124 @@ async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()
 }
 
 #[tokio::test]
+async fn cancelling_announces_every_job_and_recipe_once_with_page_urls() -> Result<()> {
+    use muros_server::database::{
+        self,
+        entities::{job, run},
+    };
+    let (_root, state) = app().await?;
+    let repository = database::add_repo(
+        &state.db,
+        serde_json::from_value(
+            json!({"url":"https://example.org/team/project", "owner":"team", "name":"project"}),
+        )?,
+        "fixture",
+    )
+    .await?;
+    let id = muros_server::pipeline::enqueue(&state, &repository.id, "main", &"a".repeat(40))
+        .await?
+        .unwrap();
+    let mut parent = run::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await?
+        .unwrap()
+        .into_active_model();
+    parent.status = Set("building".into());
+    let parent = parent.update(&state.db).await?;
+    for (row, attr, status) in [
+        ("job-a", "@job::a", "queued"),
+        ("job-b", "@job::b", "succeeded"),
+        ("build-1", "checks::x86_64-linux.one", "succeeded"),
+        ("build-2", "checks::x86_64-linux.two", "queued"),
+    ] {
+        job::ActiveModel {
+            id: Set(row.into()),
+            run_id: Set(parent.id.clone()),
+            attr: Set(attr.into()),
+            system: Set("x86_64-linux".into()),
+            drv_path: Set(String::new()),
+            outputs: Set(json!({})),
+            cache_status: Set("unknown".into()),
+            status: Set(status.into()),
+            builder: Set(None),
+            started_at: Set(None),
+            finished_at: Set(None),
+            log_id: Set(None),
+            error: Set(None),
+            attempts: Set(0),
+        }
+        .insert(&state.db)
+        .await?;
+    }
+    muros_server::feed::append_job(&state, "job-b", "job.finished", Default::default()).await?;
+    let mut emit = serde_json::Map::new();
+    emit.insert("job_id".into(), json!("job-b"));
+    emit.insert("artifacts".into(), json!([{"name": "dist", "size": 1}]));
+    muros_server::feed::append(&state, &parent, "emit", emit).await?;
+    let (control, _) = issue(
+        &state,
+        "team/*",
+        Permissions {
+            control: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let app = router(state.clone());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/api/v1/runs/{id}/cancel"),
+            Some(&control),
+            json!({}),
+        ))
+        .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    muros_server::feed::append_finished(&state, &id).await?;
+    let response = app
+        .oneshot(request("GET", "/api/v1/feed", Some(&control), json!({})))
+        .await?;
+    let page: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await?)?;
+    let events = page["events"].as_array().unwrap();
+    let finished: Vec<(&str, &str, &str)> = events
+        .iter()
+        .filter(|event| event["kind"] == "job.finished")
+        .map(|event| {
+            (
+                event["job"].as_str().unwrap(),
+                event["type"].as_str().unwrap(),
+                event["result"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        finished,
+        [
+            ("b", "job", "success"),
+            ("a", "job", "cancelled"),
+            ("checks", "recipe", "cancelled")
+        ],
+        "{events:#?}"
+    );
+    let a = events
+        .iter()
+        .find(|event| event["job"] == "a" && event["kind"] == "job.finished")
+        .unwrap();
+    assert_eq!(a["status"], "cancelled");
+    assert_eq!(a["error"], "run cancelled");
+    assert_eq!(a["url"], "http://localhost:8090/jobs/job-a/log");
+    let emitted = events.iter().find(|event| event["kind"] == "emit").unwrap();
+    assert_eq!(
+        emitted["artifacts"][0]["url"],
+        "http://localhost:8090/api/v1/jobs/job-b/artifacts/dist"
+    );
+    assert_eq!(emitted["url"], format!("http://localhost:8090/runs/{id}"));
+    assert_eq!(events.last().unwrap()["kind"], "run.finished");
+    Ok(())
+}
+
+#[tokio::test]
 async fn triggers_are_hints_verified_against_the_repository() -> Result<()> {
     use muros_server::database::{
         self,

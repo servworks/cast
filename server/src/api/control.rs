@@ -88,13 +88,7 @@ pub(crate) async fn cancel_run(state: &AppState, id: &str) -> anyhow::Result<boo
         .filter(job_runtime::Column::Id.is_in(jobs.iter().map(|job| job.id.clone())))
         .exec(&tx)
         .await?;
-    job::Entity::update_many()
-        .col_expr(job::Column::Status, Expr::value("skipped"))
-        .col_expr(job::Column::FinishedAt, Expr::value(database::now()))
-        .filter(job::Column::RunId.eq(id))
-        .filter(job::Column::Status.eq("queued"))
-        .exec(&tx)
-        .await?;
+    crate::ci::cancel_queued(&tx, id, "run cancelled").await?;
     crate::feed::record_run(&tx, id).await?;
     tx.commit().await?;
     state.feed.notify();
@@ -232,7 +226,7 @@ async fn schedule_restart(
         if target.run_id != id
             || !matches!(
                 target.status.as_str(),
-                "succeeded" | "cached" | "failed" | "skipped"
+                "succeeded" | "cached" | "failed" | "skipped" | "cancelled"
             )
         {
             return Err(ApiError::Conflict);

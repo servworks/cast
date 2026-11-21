@@ -422,13 +422,7 @@ async fn enqueue_inner(
         .collect();
     let cancelled: Vec<_> = superseded.iter().map(|run| run.id.clone()).collect();
     for old in superseded {
-        job::Entity::update_many()
-            .col_expr(job::Column::Status, Expr::value("skipped"))
-            .col_expr(job::Column::FinishedAt, Expr::value(database::now()))
-            .filter(job::Column::RunId.eq(&old.id))
-            .filter(job::Column::Status.eq("queued"))
-            .exec(&transaction)
-            .await?;
+        crate::ci::cancel_queued(&transaction, &old.id, "superseded by a newer run").await?;
         let mut old = old.into_active_model();
         old.status = Set("cancelled".into());
         old.finished_at = Set(Some(database::now()));

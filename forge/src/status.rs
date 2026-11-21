@@ -591,40 +591,42 @@ pub fn statuses(instance: &Instance, event: &Value) -> Vec<(String, &'static str
         "run.planned" => {
             let mut statuses = vec![(context.clone(), "pending", "Build is running".into())];
             if instance.job_statuses {
-                for planned in event["jobs"].as_array().into_iter().flatten() {
-                    if let Some(name) = planned["name"].as_str() {
-                        statuses.push((job(name), "pending", "Waiting".into()));
-                    }
+                let jobs = event["jobs"].as_array().into_iter().flatten();
+                let recipes = event["recipes"].as_array().into_iter().flatten();
+                for name in jobs
+                    .filter_map(|planned| planned["name"].as_str())
+                    .chain(recipes.filter_map(Value::as_str))
+                {
+                    statuses.push((job(name), "pending", "Waiting".into()));
                 }
             }
             statuses
         }
-        "job.started" if instance.job_statuses => vec![(
-            job(&text(event, "job")),
-            "pending",
-            format!("Running on {}", text(event, "worker")),
-        )],
+        "job.started" if instance.job_statuses => {
+            let worker = text(event, "worker");
+            let description = if worker.is_empty() {
+                "Running".to_owned()
+            } else {
+                format!("Running on {worker}")
+            };
+            vec![(job(&text(event, "job")), "pending", description)]
+        }
         "job.finished" if instance.job_statuses => {
             let error = text(event, "error");
-            let (state, description) = match status.as_str() {
-                "succeeded" => ("success", "Succeeded".to_owned()),
-                "unneeded" => ("success", "Not needed".to_owned()),
-                "skipped" => (
-                    "error",
-                    if error.is_empty() {
-                        "Skipped".into()
-                    } else {
-                        error
-                    },
-                ),
-                _ => (
-                    "failure",
-                    if error.is_empty() {
-                        "Failed".into()
-                    } else {
-                        error
-                    },
-                ),
+            let or = |fallback: &str| {
+                if error.is_empty() {
+                    fallback.to_owned()
+                } else {
+                    error.clone()
+                }
+            };
+            let (state, description) = match (status.as_str(), text(event, "result").as_str()) {
+                ("unneeded", _) => ("success", "Not needed".to_owned()),
+                (_, "success") | ("succeeded" | "cached", _) => ("success", "Succeeded".into()),
+                (_, "cancelled") | ("cancelled", _) => ("error", or("Cancelled")),
+                (_, "interrupted") | ("interrupted", _) => ("error", or("Interrupted")),
+                (_, "skipped") | ("skipped", _) => ("error", or("Skipped")),
+                _ => ("failure", or("Failed")),
             };
             vec![(job(&text(event, "job")), state, description)]
         }

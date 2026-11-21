@@ -169,20 +169,25 @@ hook capacity. Do not interpret HTTP health as a successful remote build.
 - Events are kept for `retention.feed-age` (default 14 days). A cursor older
   than that gets `410 Gone`; resynchronise from `/api/v1/runs` and continue
   from the newest cursor.
-- Every event carries `repo`, `run`, `ref`, `commit` and `trusted`, plus `change`
-  for change runs. The kinds are:
+- Every event carries `repo`, `run`, `ref`, `commit`, `trusted` and `url`, the
+  page of its run or job, plus `change` for change runs. The kinds are:
 
   | Kind | When | Extra fields |
   |---|---|---|
   | `run.created` | a run is queued, or requeued by a restart | `status` |
   | `run.planned` | evaluation finished and building starts | `recipes`, `jobs` (`name`, `needs`, `when`, `optional`) |
-  | `job.started` | a CI job was handed to a worker | `job`, `job_id`, `worker` |
-  | `job.finished` | a CI job ended | `job`, `job_id`, `status`, `error` |
+  | `job.started` | a CI job was handed to a worker, or a recipe's first build started | `job`, `type`, `job_id` (jobs), `worker` |
+  | `job.finished` | a CI job ended, or all builds of a recipe did | `job`, `type`, `job_id` (jobs), `status`, `result`, `error`, `builds` (recipes) |
   | `run.finished` | the run ended | `status` (`succeeded`, `failed`, `cancelled`), `error` |
   | `emit` | a job that called `step.emit` succeeded | `job`, `job_id`, `event`, `data`, `artifacts` |
 
+- `type` is `job` for a CI job and `recipe` for a recipe, whose events sum up
+  its builds. `result` is `success`, `failure`, `cancelled`, `skipped` (the
+  reason is in `error`) or `interrupted`; `status` is the stored state, such as
+  `succeeded`, `unneeded` or `cached`. A cancelled or superseded run announces
+  each job and recipe it stopped, CI jobs as `cancelled`.
 - `emit` events come from [`step.emit`](recipes.md#run-functions). Muros
   doesn't interpret them; an integration acts on the kinds it knows.
   `artifacts` lists the job's stored artifacts (`name`, `size`, `files`,
-  `nix_linked`); download one
-  from `/api/v1/jobs/{job_id}/artifacts/{name}`.
+  `nix_linked`, and `url`, which downloads it with a token that can read the
+  repository).

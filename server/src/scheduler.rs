@@ -283,6 +283,9 @@ async fn dispatch(
         if !claim(state, &next).await? {
             continue;
         }
+        if let Err(error) = crate::feed::append_recipe_started(state, &next).await {
+            tracing::warn!(%error, "recording a started recipe");
+        }
         let (cancel, cancelled) = watch::channel(false);
         let id = next.id.clone();
         let parent = next.run_id.clone();
@@ -648,7 +651,7 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
         .iter()
         .any(|job| matches!(job.status.as_str(), "queued" | "building" | "interrupted"))
     {
-        return Ok(());
+        return crate::feed::append_finished(state, id).await;
     }
     if parent.status == "building" {
         let explicit_empty = parent
