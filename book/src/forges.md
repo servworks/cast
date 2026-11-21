@@ -65,7 +65,9 @@ services.muros-forge = {
 - `murosd` is where muros-forge reaches the API; `public-url` (default:
   `murosd`) is the base of the links in commit statuses.
 - `state-directory` keeps the feed cursor and which run owns each commit's
-  status, so a restart resumes where it stopped.
+  status, so a restart resumes where it stopped. If the cursor has expired, it
+  posts the aggregate status of each commit's newest run, then follows the feed
+  from its newest event.
 - Credentials are runtime files outside `/nix/store`, 16 to 4096 bytes, with
   trailing CR/LF removed. They are reread on every use.
 - A Muros repository belongs to a forge instance when its registered URL is

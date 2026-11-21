@@ -3,10 +3,12 @@ use std::time::Duration;
 use axum::{
     Json, Router,
     extract::{Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::ApiError;
 use crate::{AppState, access::Identity, feed};
@@ -28,7 +30,7 @@ async fn read(
     State(state): State<AppState>,
     identity: Identity,
     Query(cursor): Query<Cursor>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     if !identity.signed_in() {
         return Err(ApiError::Unauthorized);
     }
@@ -44,11 +46,16 @@ async fn read(
     }
     let limit = cursor.limit.unwrap_or(500).clamp(1, 1000);
     match feed::read(&state, &identity, cursor.after, limit, wait).await? {
-        feed::Page::Gone => Err(ApiError::Gone(
-            "the cursor is older than the feed retention; resync from /api/v1/runs".into(),
-        )),
+        feed::Page::Gone { newest } => Ok((
+            StatusCode::GONE,
+            Json(json!({
+                "error": "the cursor is older than the feed retention; resync from /api/v1/runs, then continue from cursor",
+                "cursor": newest,
+            })),
+        )
+            .into_response()),
         feed::Page::Events { events, cursor } => {
-            Ok(Json(json!({ "events": events, "cursor": cursor })))
+            Ok(Json(json!({ "events": events, "cursor": cursor })).into_response())
         }
     }
 }

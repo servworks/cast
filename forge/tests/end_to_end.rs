@@ -572,7 +572,11 @@ async fn feed_events_become_aggregate_and_per_job_statuses() -> Result<()> {
                 "failure".into(),
                 "job exited with code 3".into()
             ),
-            ("muros/deploy".into(), "error".into(), "run cancelled".into()),
+            (
+                "muros/deploy".into(),
+                "error".into(),
+                "run cancelled".into()
+            ),
             ("muros".into(), "pending".into(), "Build is queued".into()),
             (
                 "muros".into(),
@@ -594,6 +598,39 @@ async fn feed_events_become_aggregate_and_per_job_statuses() -> Result<()> {
     let cursor = follower.cursor();
     drop(follower);
     assert_eq!(f.follower()?.cursor(), cursor);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expired_cursor_resyncs_from_the_runs_and_resumes_at_the_newest_event() -> Result<()> {
+    let f = fixture(Kind::Gitea).await?;
+    let first = f.run().await?;
+    let mut follower = f.follower()?;
+    while follower.step(Duration::ZERO).await? > 0 {}
+    let before = f.statuses().len();
+    for _ in 0..3 {
+        muros_server::feed::append(&f.state, &first, "job.started", Map::new()).await?;
+    }
+    let mut finished = sea_orm::IntoActiveModel::into_active_model(first.clone());
+    finished.status = Set("succeeded".into());
+    finished.update(&f.state.db).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    muros_server::feed::expire(&f.state, Duration::ZERO).await?;
+    assert_eq!(follower.step(Duration::ZERO).await?, 0);
+    let statuses = f.statuses();
+    assert_eq!(
+        statuses[before..],
+        [(
+            "muros".into(),
+            "success".into(),
+            "All jobs succeeded or were cached".into()
+        )],
+        "the resync posts the run's current state once"
+    );
+    let newest = follower.cursor();
+    assert!(newest >= 4, "{newest}");
+    assert_eq!(follower.step(Duration::ZERO).await?, 0);
+    assert_eq!(f.statuses().len(), before + 1);
     Ok(())
 }
 

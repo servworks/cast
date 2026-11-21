@@ -170,8 +170,8 @@ hook capacity. Do not interpret HTTP health as a successful remote build.
 - `wait` (at most 60s) holds the request until an event arrives. `limit` is
   1 to 1000 and defaults to 500.
 - Events are kept for `retention.feed-age` (default 14 days). A cursor older
-  than that gets `410 Gone`; resynchronise from `/api/v1/runs` and continue
-  from the newest cursor.
+  than that gets `410 Gone` with the newest `cursor` in the body: resynchronise
+  from `/api/v1/runs`, then continue from that cursor.
 - Every event carries `repo`, `run`, `ref`, `commit`, `trusted` and `url`, the
   page of its run or job, plus `change` for change runs. The kinds are:
 

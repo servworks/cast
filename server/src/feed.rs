@@ -345,8 +345,15 @@ fn links(origin: &url::Url, event: &mut Map<String, Value>) -> Result<()> {
 }
 
 pub enum Page {
-    Gone,
-    Events { events: Vec<Value>, cursor: i64 },
+    /// The cursor is older than the retained feed; `newest` is where to continue
+    /// after resynchronising.
+    Gone {
+        newest: i64,
+    },
+    Events {
+        events: Vec<Value>,
+        cursor: i64,
+    },
 }
 
 pub async fn read(
@@ -362,7 +369,12 @@ pub async fn read(
             .one(&state.db)
             .await?;
         if oldest.is_some_and(|row| row.seq > after + 1) {
-            return Ok(Page::Gone);
+            let newest = feed::Entity::find()
+                .order_by_desc(feed::Column::Seq)
+                .one(&state.db)
+                .await?
+                .map_or(after, |row| row.seq);
+            return Ok(Page::Gone { newest });
         }
     }
     let mut names = HashMap::<String, Option<String>>::new();

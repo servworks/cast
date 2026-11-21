@@ -18,8 +18,14 @@ pub struct Repo {
 }
 
 pub enum Page {
-    Gone,
-    Events { events: Vec<Value>, cursor: i64 },
+    /// The cursor expired; resynchronise, then continue from `cursor`.
+    Gone {
+        cursor: i64,
+    },
+    Events {
+        events: Vec<Value>,
+        cursor: i64,
+    },
 }
 
 #[derive(Clone)]
@@ -93,6 +99,16 @@ impl Murosd {
         Ok(serde_json::from_value(value)?)
     }
 
+    /// The newest runs of a repository, newest first.
+    pub async fn runs(&self, owner: &str, name: &str) -> Result<Vec<Value>> {
+        let path = format!("repos/{owner}/{name}/runs");
+        let (status, value) = self
+            .json(self.request(reqwest::Method::GET, &path).await?)
+            .await?;
+        ensure!(status == 200, "listing runs returned HTTP {status}");
+        Ok(serde_json::from_value(value)?)
+    }
+
     pub async fn trigger(&self, owner: &str, name: &str, body: &Value) -> Result<(u16, Value)> {
         let path = format!("repos/{owner}/{name}/triggers");
         self.json(self.request(reqwest::Method::POST, &path).await?.json(body))
@@ -109,7 +125,9 @@ impl Murosd {
                 events: serde_json::from_value(value["events"].clone())?,
                 cursor: value["cursor"].as_i64().context("feed cursor")?,
             }),
-            410 => Ok(Page::Gone),
+            410 => Ok(Page::Gone {
+                cursor: value["cursor"].as_i64().context("feed resync cursor")?,
+            }),
             status => bail!("reading the feed returned HTTP {status}"),
         }
     }

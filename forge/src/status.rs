@@ -158,7 +158,9 @@ fn assets(event: &Value) -> Result<Vec<String>> {
         Value::Array(wanted) => wanted
             .iter()
             .map(|name| {
-                let name = name.as_str().context("data.artifacts lists artifact names")?;
+                let name = name
+                    .as_str()
+                    .context("data.artifacts lists artifact names")?;
                 ensure!(
                     find(name).is_some(),
                     "release asset {name} is not an artifact of job {}",
@@ -242,12 +244,14 @@ impl Follower {
 
     pub async fn step(&mut self, wait: Duration) -> Result<usize> {
         let (events, cursor) = match self.murosd.feed(self.store.cursor, wait).await? {
-            Page::Gone => {
+            Page::Gone { cursor } => {
                 tracing::warn!(
-                    cursor = self.store.cursor,
-                    "feed cursor expired; resuming from the oldest event"
+                    expired = self.store.cursor,
+                    resume = cursor,
+                    "feed cursor expired; resynchronising from the runs list"
                 );
-                self.store.cursor = 0;
+                self.resync().await?;
+                self.store.cursor = cursor;
                 self.store.save()?;
                 return Ok(0);
             }
@@ -265,6 +269,43 @@ impl Follower {
         self.store.cursor = self.store.cursor.max(cursor);
         self.store.save()?;
         Ok(events.len())
+    }
+
+    /// Posts the aggregate status of the newest run of each commit of every repository
+    /// this adapter serves, for the events an expired cursor skipped.
+    async fn resync(&mut self) -> Result<()> {
+        let config = self.config.clone();
+        self.repos.clear();
+        for repo in self.murosd.repos().await? {
+            let Some(target) = Self::target(&config, &repo)? else {
+                continue;
+            };
+            let mut seen = std::collections::HashSet::new();
+            for run in self.murosd.runs(&repo.owner, &repo.name).await? {
+                let (id, commit) = (text(&run, "id"), text(&run, "commit"));
+                if muros::git::validate_object_id(&commit).is_err() || !seen.insert(commit.clone())
+                {
+                    continue;
+                }
+                self.store.own(&commit, &id);
+                let (state, description) = match text(&run, "status").as_str() {
+                    "queued" => ("pending", "Build is queued"),
+                    "evaluating" | "building" => ("pending", "Build is running"),
+                    "succeeded" => ("success", "All jobs succeeded or were cached"),
+                    "cancelled" => ("failure", "Build cancelled"),
+                    _ => ("failure", "Build failed"),
+                };
+                let payload = json!({
+                    "state": state,
+                    "description": description,
+                    "context": target.instance.status_context,
+                    "target_url": self.config.public_url().join(&format!("runs/{id}"))?,
+                });
+                let path = format!("repos/{}/{}/statuses/{commit}", target.owner, target.name);
+                self.deliver(target.instance, &path, &payload).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn repository(&mut self, name: &str) -> Result<Option<Repo>> {
