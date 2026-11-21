@@ -237,6 +237,13 @@ pub async fn grant(
         "secrets are only delivered to trusted workers, and none is available"
     );
     let key = key(state).await?;
+    let tag = crate::rules::event(state, &parent.id)
+        .await?
+        .and_then(|event| event.tag);
+    let current = match &tag {
+        Some(tag) => tag.strip_prefix("refs/tags/").unwrap_or(tag),
+        None => reference(parent),
+    };
     for name in names {
         let row = match secret::Entity::find_by_id(identity(Some(&parent.repo_id), name))
             .one(&state.db)
@@ -252,7 +259,6 @@ pub async fn grant(
             },
         };
         let refs: Vec<String> = serde_json::from_value(row.refs)?;
-        let current = reference(parent);
         if !refs.iter().any(|pattern| {
             glob::Pattern::new(pattern).is_ok_and(|pattern| pattern.matches(current))
         }) {
@@ -466,6 +472,32 @@ mod store_tests {
         assert_eq!(
             grant(&state, &parent, &["DEPLOY".into()], true).await?["DEPLOY"],
             "deploy-value"
+        );
+        let tagged = crate::pipeline::enqueue(&state, &repository.id, "release", &"b".repeat(40))
+            .await?
+            .unwrap();
+        let event: crate::rules::Event = serde_json::from_value(json!({
+            "key": "tag", "kind": "tag", "tag": "v2.0", "manual": false, "source": "lua",
+            "policy_commit": "b".repeat(40), "fallback": null, "changed_files": []
+        }))?;
+        crate::rules::record(&state.db, &tagged, &event).await?;
+        let tagged = run::Entity::find_by_id(&tagged)
+            .one(&state.db)
+            .await?
+            .unwrap();
+        let only_tags = vec!["v*".to_owned()];
+        set(
+            &state,
+            Some(&repository),
+            "SIGNING",
+            b"signing-value",
+            only_tags,
+        )
+        .await?;
+        assert_eq!(
+            grant(&state, &tagged, &["SIGNING".into()], true).await?["SIGNING"],
+            "signing-value",
+            "a tag build on a branch matches its tag, not the branch"
         );
         assert!(delete(&state, Some(&repository), "DEPLOY").await?);
         assert!(
