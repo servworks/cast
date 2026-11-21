@@ -224,13 +224,33 @@ async fn run(
     write_secrets(workspace, &secrets)?;
     let source = workspace.join("source");
     receive(input, &environment, workspace, &source, Frame::Source).await?;
+    let commit = if lua {
+        let commit = workspace.join("commit");
+        let mut copy = command(
+            &environment,
+            workspace,
+            "cp -a --reflink=auto \"$2/.\" \"$3\"",
+            &[&source, &commit],
+        )
+        .spawn()?;
+        drop(copy.stdin.take());
+        let copied = copy.wait_with_output().await?;
+        ensure!(
+            copied.status.success(),
+            "keeping a copy of the commit failed: {}",
+            String::from_utf8_lossy(&copied.stderr)
+        );
+        commit
+    } else {
+        source.clone()
+    };
     let config_root = if base {
         let root = workspace.join("base");
         tokio::fs::create_dir_all(&root).await?;
         receive(input, &environment, workspace, &root, Frame::Base).await?;
         root
     } else {
-        source.clone()
+        commit.clone()
     };
     for needed in &inputs {
         let target = source.join(needed.directory()?);
@@ -253,6 +273,7 @@ async fn run(
                 job: job.clone(),
                 declares: !artifacts.is_empty(),
                 config_root,
+                commit,
                 environment: environment.clone(),
                 workspace: workspace.to_owned(),
                 secrets,
@@ -523,6 +544,7 @@ struct Session {
     job: String,
     declares: bool,
     config_root: PathBuf,
+    commit: PathBuf,
     environment: PathBuf,
     workspace: PathBuf,
     secrets: BTreeMap<String, String>,
@@ -747,7 +769,7 @@ async fn lua_job(
         let source = session.workspace.join("source");
         let loaded = runtime::load(
             &session.config_root,
-            &source,
+            &session.commit,
             &context.source,
             &context.context,
             &context.system,
@@ -1375,6 +1397,43 @@ muros.job {
             matches!(&ran.result, Frame::Result { error: Some(error), .. } if error.contains("reserved for its declared artifacts")),
             "{:?}",
             ran.result
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn files_read_the_commit_even_after_commands_change_the_checkout() -> Result<()> {
+        const EDIT: &str = r#"local muros = require("muros")
+muros.job {
+    name = "edit",
+    run = function(step)
+        step.sh("echo changed-by-a-step > input.txt")
+        assert(step.capture("cat input.txt") == "changed-by-a-step")
+        local seen = muros.files.read("input.txt")
+        assert(seen == "from-source", seen)
+    end,
+}
+"#;
+        let files = [(".muros.lua", EDIT)];
+        let lua = Some(planned_from(EDIT, &files)?);
+        let ran = cached_as(
+            ("edit", Vec::new()),
+            "",
+            30,
+            &files,
+            lua,
+            None,
+            Caches::default(),
+        )
+        .await?;
+        assert_eq!(
+            ran.result,
+            Frame::Result {
+                code: Some(0),
+                error: None
+            },
+            "{}",
+            String::from_utf8_lossy(&ran.logs)
         );
         Ok(())
     }
