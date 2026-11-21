@@ -1706,6 +1706,15 @@ async fn change_triggers_decide_trust_from_the_repository() -> Result<()> {
     .await?;
     let fork = git_in(&source, &["rev-parse", "HEAD"]).await?;
     git_in(&source, &["update-ref", "refs/pull/2/head", &fork]).await?;
+    git_in(&source, &["checkout", "-q", "--detach", "main"]).await?;
+    git_in(
+        &source,
+        &["commit", "-q", "--allow-empty", "-m", "test:only tagged"],
+    )
+    .await?;
+    let tagged = git_in(&source, &["rev-parse", "HEAD"]).await?;
+    git_in(&source, &["tag", "-a", "v9", "-m", "v9"]).await?;
+    git_in(&source, &["update-ref", "refs/pull/4/head", &tagged]).await?;
     git_in(&source, &["checkout", "-q", "main"]).await?;
     git_in(&source, &["branch", "-q", "-D", "fork"]).await?;
     database::add_repo(&state.db, serde_json::from_value(json!({
@@ -1765,6 +1774,25 @@ async fn change_triggers_decide_trust_from_the_repository() -> Result<()> {
         .unwrap();
     assert_eq!(untrusted.branch, "refs/pull/2/head");
     assert!(!muros_server::rules::trusted(&state, &untrusted.id).await?);
+    let released = json!({"kind": "change", "ref": "refs/pull/4/head", "commit": tagged,
+        "change": {"id": "4", "base_ref": "refs/heads/main"}});
+    let (_, body) = send(released).await?;
+    let released = run::Entity::find_by_id(body["run_id"].as_str().unwrap())
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(
+        released.branch, "v9",
+        "a tagged commit is trusted under its tag"
+    );
+    let event = muros_server::rules::event(&state, &released.id)
+        .await?
+        .unwrap();
+    assert!(event.trusted());
+    assert_eq!(
+        event.change.unwrap().head_ref.as_deref(),
+        Some("refs/tags/v9")
+    );
     let mirror = root.path().join("sources").join(&untrusted.repo_id);
     assert_eq!(
         git_in(&mirror, &["rev-parse", "refs/muros/changes/2"]).await?,

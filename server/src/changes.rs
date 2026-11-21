@@ -116,6 +116,15 @@ pub async fn open(
             .find(|(_, head)| head.as_str() == commit)
             .map(|(name, _)| name.clone())
     });
+    let trusted_ref = match &trusted_branch {
+        Some(branch) => Some((branch.clone(), format!("refs/heads/{branch}"))),
+        None => policy
+            .refs
+            .tags
+            .iter()
+            .find(|(_, target)| target.as_str() == commit)
+            .map(|(tag, _)| (tag.clone(), format!("refs/tags/{tag}"))),
+    };
     git.fetch_reference(
         &repository.url,
         reference,
@@ -124,9 +133,9 @@ pub async fn open(
     )
     .await
     .context("fetching the change into the source mirror")?;
-    let branch = trusted_branch
-        .clone()
-        .unwrap_or_else(|| reference.to_owned());
+    let branch = trusted_ref
+        .as_ref()
+        .map_or_else(|| reference.to_owned(), |(name, _)| name.clone());
     let candidate = Candidate {
         event: Event {
             key: rules::key(&repository.id, &branch, "change", Some(&request.id), commit),
@@ -143,11 +152,11 @@ pub async fn open(
             change: Some(Change {
                 id: request.id.clone(),
                 base_ref: request.base_ref.clone().unwrap_or_default(),
-                head_ref: trusted_branch
+                head_ref: trusted_ref
                     .as_ref()
-                    .map(|branch| format!("refs/heads/{branch}"))
+                    .map(|(_, full)| full.clone())
                     .or_else(|| request.head_ref.clone()),
-                trusted: trusted_branch.is_some(),
+                trusted: trusted_ref.is_some(),
                 meta: request.meta.clone(),
             }),
             base_commit: Some(base_commit),
