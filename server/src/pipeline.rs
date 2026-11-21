@@ -811,7 +811,10 @@ async fn evaluate_inner(
         let updated = run::Entity::update_many().col_expr(run::Column::Status, Expr::value("building"))
             .filter(run::Column::Id.eq(&run.id)).filter(run::Column::Status.eq("evaluating")).exec(&state.db).await?;
         ensure!(updated.rows_affected == 1, "evaluation cancelled before job handoff");
-        crate::feed::append_run(state, &run.id).await?;
+        if let Err(error) = crate::feed::append_run(state, &run.id).await {
+            tracing::warn!(run = %run.id, %error, "recording the planned run in the feed");
+            let _ = capture.append(format!("[muros: warning: the event feed missed this run's plan: {error:#}]\n").into_bytes()).await;
+        }
         state.dispatch.notify_one();
         Ok(())
     }.await;
@@ -820,12 +823,20 @@ async fn evaluate_inner(
             .append(format!("\n[muros: {error:#}]\n").into_bytes())
             .await;
     }
-    let log_result = crate::logs::finish(state, &log_id, &capture).await;
     let group_result = if let Some(group) = group {
         group.cleanup().await
     } else {
         Ok(())
     };
+    if let (Ok(()), Err(error)) = (&result, &group_result) {
+        let _ = capture
+            .append(
+                format!("[muros: warning: cleaning up the evaluation cgroup failed: {error:#}]\n")
+                    .into_bytes(),
+            )
+            .await;
+    }
+    let log_result = crate::logs::finish(state, &log_id, &capture).await;
     if let Err(error) = result {
         let bytes = capture.subscribe().await?.0.bytes;
         let tail = &bytes[bytes.len().saturating_sub(4096)..];
