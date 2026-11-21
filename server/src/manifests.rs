@@ -162,6 +162,11 @@ pub async fn record(
     } else {
         None
     };
+    let disallowed = if state.config.publish.attic_endpoint.is_some() {
+        crate::publishing::disallowed_caches(state, &parent.repo_id, config).await?
+    } else {
+        Vec::new()
+    };
     run_manifest::ActiveModel {
         id: Set(uuid::Uuid::new_v4().to_string()),
         run_id: Set(parent.id.clone()),
@@ -170,6 +175,7 @@ pub async fn record(
             "config": config.snapshot()?, "inputs": locks, "jobs": entries,
             "jobs_truncated": truncated, "job_count": jobs.len(),
             "empty_reason": empty_reason, "evaluation_error": error,
+            "disallowed_caches": disallowed,
             "execution_policy": {"import_from_derivation": "reject", "implicit_activation": false}})),
     }.insert(&state.db).await?;
     Ok(())

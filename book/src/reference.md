@@ -52,6 +52,7 @@ murosadm -f CONFIG secret rm NAME [--repo OWNER/NAME]
 murosadm -f CONFIG gc [--dry-run]
 murosadm -f CONFIG db migrate
 murosadm -f CONFIG check-builders
+murosadm -f CONFIG check-recipes [WORKTREE] [--branch B] [--default-branch B] [--repo OWNER/NAME]
 murosadm -f CONFIG import-state STATE_DIR [--dry-run]
 ```
 

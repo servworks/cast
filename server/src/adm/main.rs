@@ -28,6 +28,11 @@ enum Command {
         branch: String,
         #[arg(long, default_value = "main")]
         default_branch: String,
+        #[arg(
+            long,
+            help = "OWNER/NAME whose cache allowlist the configuration is checked against"
+        )]
+        repo: Option<String>,
     },
     ImportState {
         state_dir: PathBuf,
@@ -162,13 +167,30 @@ async fn execute(args: Args) -> Result<u8> {
         worktree,
         branch,
         default_branch,
+        repo,
     } = &args.command
     {
         let report =
             muros_server::recipes::check(worktree.clone(), branch.clone(), default_branch.clone())
                 .await?;
         println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(if report.error.is_some() { 2 } else { 0 });
+        let mut failed = report.error.is_some();
+        if let (Some(repo), Ok(config)) = (repo, report.config()) {
+            let state = muros_server::AppState::connect(Config::load(&args.config)?).await?;
+            let (owner, name) = repo
+                .split_once('/')
+                .context("repository must be OWNER/NAME")?;
+            let repository = database::find_repo(&state.db, owner, name)
+                .await?
+                .context("repository not found")?;
+            for cache in
+                muros_server::publishing::disallowed_caches(&state, &repository.id, &config).await?
+            {
+                eprintln!("cache {cache} is not allowed for {repo}; its publications would fail");
+                failed = true;
+            }
+        }
+        return Ok(if failed { 2 } else { 0 });
     }
     if let Command::ImportState { state_dir, dry_run } = &args.command {
         let snapshot = muros_server::import_state::Snapshot::load(state_dir)?;

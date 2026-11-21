@@ -575,6 +575,39 @@ pub async fn allowed_caches(state: &AppState, repo_id: &str) -> Result<Option<Ve
         .transpose()
 }
 
+/// The caches a configuration would publish to that the repository's allowlist forbids,
+/// counting the server's `publish.default-cache` where a recipe names no cache.
+pub async fn disallowed_caches(
+    state: &AppState,
+    repo_id: &str,
+    config: &muros::repo_config::RepoConfig,
+) -> Result<Vec<String>> {
+    let Some(allowed) = allowed_caches(state, repo_id).await? else {
+        return Ok(Vec::new());
+    };
+    let fallback = config
+        .cache
+        .default
+        .clone()
+        .unwrap_or_else(|| state.config.publish.default_cache.clone());
+    let used = config
+        .recipes
+        .iter()
+        .flatten()
+        .map(|recipe| recipe.config().cache)
+        .chain(std::iter::once(config.cache.clone()))
+        .flat_map(|cache| {
+            std::iter::once(cache.default.unwrap_or_else(|| fallback.clone()))
+                .chain(cache.rules.into_values())
+                .collect::<Vec<_>>()
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok(used
+        .into_iter()
+        .filter(|cache| !allowed.contains(cache))
+        .collect())
+}
+
 async fn reserve_pin(
     state: &AppState,
     endpoint: &url::Url,

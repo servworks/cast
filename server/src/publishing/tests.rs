@@ -742,6 +742,19 @@ async fn publications_only_reach_caches_the_repository_may_use() -> Result<()> {
         "{error:#}"
     );
     assert_eq!(publish_queue::Entity::find().count(&state.db).await?, 0);
+    let plain = muros::repo_config::RepoConfig::default();
+    assert_eq!(
+        disallowed_caches(&state, &parent.repo_id, &plain).await?,
+        [state.config.publish.default_cache.clone()],
+        "a configuration without a cache falls back to the server default"
+    );
+    let mut named = plain.clone();
+    named.cache.default = Some("other".into());
+    assert!(
+        disallowed_caches(&state, &parent.repo_id, &named)
+            .await?
+            .is_empty()
+    );
     crate::api::isolation::store_caches(
         &state,
         &parent.repo_id,
