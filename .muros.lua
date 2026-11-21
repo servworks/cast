@@ -19,6 +19,28 @@ muros.job {
     run = "cargo test --locked --workspace --all-targets --all-features",
 }
 
+-- Suites needing PostgreSQL, a browser or bubblewrap run in the full dev shell.
+for _, suite in ipairs({
+    { "lua-worker", "cargo test --locked -p muros-server --test recipes -- --include-ignored --nocapture" },
+    { "oidc-postgres", "bash tests/oidc-postgres.sh" },
+    { "forge-postgres", "bash tests/forge-postgres.sh" },
+    { "import-postgres", "bash tests/import-postgres.sh" },
+    { "ui-postgres", "bash tests/ui-postgres.sh" },
+    { "badges", "cargo test --locked -p muros-server --test badge browser_badges -- --ignored --nocapture" },
+    { "ui", "cargo test --locked -p muros-server --test ui browser_ui -- --ignored --nocapture" },
+}) do
+    muros.job { name = suite[1], shell = ".#default", features = { "userns" }, cache = target, run = suite[2] }
+end
+
+-- NixOS VM tests, built on a builder with the kvm and nixos-test features.
+for _, check in ipairs({
+    "service", "eval", "auth", "oidc", "forge", "import-state", "fairness", "container", "builders", "pipeline",
+    "recipes", "retry", "reuse", "publish-queue", "publish", "jobs", "worker-policy", "worker-emulation",
+    "selfhost", "selfhost-jobs", "book",
+}) do
+    muros.recipe { name = "vm-" .. check, attribute = "checks.x86_64-linux." .. check }
+end
+
 -- Pushes to main and develop run the checks; v* tags also release static builds.
 muros.trigger = { mode = "push_or_tag", branches = { "main", "develop" }, tags = { "v*" } }
 if muros.context.event == "tag" then
