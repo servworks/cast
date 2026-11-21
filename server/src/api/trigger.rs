@@ -64,11 +64,15 @@ pub(crate) async fn start(
         .await?
         .ok_or(ApiError::NotFound)?;
     let _source = tokio::time::timeout(
-        Duration::from_secs(5),
+        crate::pipeline::SOURCE_WAIT,
         state.source_locks.lock(&repository.id),
     )
     .await
-    .map_err(|_| ApiError::BadRequest("repository is busy; try again".into()))??;
+    .map_err(|_| {
+        ApiError::BadRequest(
+            "a poll of this repository took longer than two minutes; try again".into(),
+        )
+    })??;
     let repository = repo::Entity::find_by_id(&repository.id)
         .one(&state.db)
         .await?

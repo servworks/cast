@@ -86,11 +86,15 @@ pub(crate) async fn write(
         .await?
         .ok_or(ApiError::NotFound)?;
     let _source = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        crate::pipeline::SOURCE_WAIT,
         state.source_locks.lock(&repo.id),
     )
     .await
-    .map_err(|_| ApiError::BadRequest("repository is busy; try again".into()))??;
+    .map_err(|_| {
+        ApiError::BadRequest(
+            "a poll of this repository took longer than two minutes; try again".into(),
+        )
+    })??;
     let mut record = rules::settings(&state, &repo).await?;
     record.config = config.snapshot()?;
     record.resolved = None;

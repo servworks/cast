@@ -44,6 +44,10 @@ pub struct Pipeline {
     tasks: JoinSet<()>,
 }
 
+/// How long a settings save or Build now waits behind a poll of the same repository;
+/// the lock is first-come, first-served.
+pub(crate) const SOURCE_WAIT: Duration = Duration::from_secs(120);
+
 #[derive(Default)]
 pub(crate) struct SourceLocks {
     locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
