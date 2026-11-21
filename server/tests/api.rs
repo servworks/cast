@@ -12,11 +12,22 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 async fn app() -> Result<(tempfile::TempDir, AppState)> {
+    app_on(|_| "sqlite::memory:".into()).await
+}
+
+/// An app whose database is a SQLite file that later connections share.
+async fn shared_app() -> Result<(tempfile::TempDir, AppState)> {
+    app_on(|root| format!("sqlite://{}?mode=rwc", root.join("api.db").display())).await
+}
+
+async fn app_on(
+    database: impl FnOnce(&std::path::Path) -> String,
+) -> Result<(tempfile::TempDir, AppState)> {
     let root = tempfile::tempdir()?;
     let secret = root.path().join("token-secret");
     std::fs::write(&secret, [42; 32])?;
     let mut config = Config::default();
-    config.database.url = "sqlite::memory:".into();
+    config.database.url = database(root.path());
     if let Ok(base) = std::env::var("MUROS_TEST_FORGE_POSTGRES") {
         use sea_orm::{ConnectionTrait, Database, Statement};
         let db = Database::connect(&base).await?;
@@ -1907,5 +1918,366 @@ async fn change_triggers_decide_trust_from_the_repository() -> Result<()> {
             .status,
         "queued"
     );
+    Ok(())
+}
+
+async fn push_trigger(
+    state: &AppState,
+    token: &str,
+    reference: &str,
+    commit: &str,
+) -> Result<Value> {
+    let body = json!({"kind": "push", "ref": reference, "commit": commit});
+    let path = "/api/v1/repos/team/project/triggers";
+    let response = router(state.clone())
+        .oneshot(request("POST", path, Some(token), body))
+        .await?;
+    anyhow::ensure!(
+        response.status() == StatusCode::ACCEPTED,
+        "trigger returned {}",
+        response.status()
+    );
+    Ok(serde_json::from_slice(
+        &to_bytes(response.into_body(), 65536).await?,
+    )?)
+}
+
+async fn trigger_repository(
+    state: &AppState,
+    source: &std::path::Path,
+) -> Result<(muros_server::database::entities::repo::Model, String)> {
+    let repository = muros_server::database::add_repo(&state.db, serde_json::from_value(json!({
+        "url": url::Url::from_directory_path(source).unwrap().as_str(), "owner": "team", "name": "project"
+    }))?, "fixture").await?;
+    let trigger = Permissions {
+        trigger: true,
+        ..Default::default()
+    };
+    let (token, _) = issue(state, "team/*", trigger).await?;
+    Ok((repository, token))
+}
+
+#[tokio::test]
+async fn trigger_admission_limits_are_atomic_and_retention_keeps_pending_work() -> Result<()> {
+    use muros_server::database::{self, entities::trigger_delivery};
+    use sea_orm::{ConnectionTrait, PaginatorTrait, Statement, sea_query::Expr};
+    let (_root, state) = shared_app().await?;
+    database_repo(&state).await?;
+    let repository = database::find_repo(&state.db, "team", "project")
+        .await?
+        .unwrap();
+    let trigger = Permissions {
+        trigger: true,
+        ..Default::default()
+    };
+    let (token, _) = issue(&state, "team/*", trigger).await?;
+    for start in (0..9999).step_by(250) {
+        let rows = (start..(start + 250).min(9999)).map(|index| trigger_delivery::ActiveModel {
+            id: Set(format!("seed-{index}")),
+            provider: Set("fixture".into()),
+            body_hash: Set("hash".into()),
+            repo_id: Set(repository.id.clone()),
+            repo_url: Set(repository.url.clone()),
+            branch: Set("main".into()),
+            commit: Set("a".repeat(40)),
+            status: Set("pending".into()),
+            attempts: Set(0),
+            next_attempt_at: Set(i64::MAX),
+            received_at: Set(0),
+            last_error: Set(None),
+        });
+        trigger_delivery::Entity::insert_many(rows)
+            .exec(&state.db)
+            .await?;
+    }
+    let push = |commit: char| {
+        let body = json!({"kind": "push", "ref": "refs/heads/main", "commit": commit.to_string().repeat(40)});
+        request(
+            "POST",
+            "/api/v1/repos/team/project/triggers",
+            Some(&token),
+            body,
+        )
+    };
+    let count = || trigger_delivery::Entity::find().count(&state.db);
+    let second = AppState::connect((*state.config).clone()).await?;
+    let (left, right) = tokio::join!(
+        router(state.clone()).oneshot(push('1')),
+        router(second).oneshot(push('2')),
+    );
+    let mut statuses = [left?.status(), right?.status()];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::ACCEPTED, StatusCode::TOO_MANY_REQUESTS]
+    );
+    assert_eq!(count().await?, 10000);
+    trigger_delivery::ActiveModel {
+        id: Set("seed-0".into()),
+        status: Set("processed".into()),
+        ..Default::default()
+    }
+    .update(&state.db)
+    .await?;
+    assert_eq!(
+        router(state.clone()).oneshot(push('3')).await?.status(),
+        StatusCode::ACCEPTED
+    );
+    let kept = |id: &'static str| trigger_delivery::Entity::find_by_id(id).one(&state.db);
+    assert!(
+        kept("seed-0").await?.is_none(),
+        "old finished work is pruned"
+    );
+    assert!(kept("seed-1").await?.is_some(), "old pending work is kept");
+    assert_eq!(count().await?, 10000);
+    trigger_delivery::Entity::update_many()
+        .col_expr(trigger_delivery::Column::Status, Expr::value("processed"))
+        .col_expr(
+            trigger_delivery::Column::ReceivedAt,
+            Expr::value(database::now()),
+        )
+        .exec(&state.db)
+        .await?;
+    state.db.execute(Statement::from_string(state.db.get_database_backend(),
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 90000) \
+         INSERT INTO trigger_delivery (id, provider, body_hash, repo_id, repo_url, branch, \"commit\", status, attempts, next_attempt_at, received_at) \
+         SELECT 'retained-' || CAST(x AS TEXT), 'fixture', 'hash', 'missing', 'https://example.org/repo', 'main', 'commit', 'processed', 0, 0, 9223372036854775807 FROM n"
+    )).await?;
+    assert_eq!(count().await?, 100000);
+    assert_eq!(
+        router(state.clone()).oneshot(push('4')).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(count().await?, 100000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_trigger_hints_never_replace_newer_work_and_failed_fetches_retry() -> Result<()> {
+    use muros_server::{
+        database::{
+            self,
+            entities::{run, trigger_delivery},
+        },
+        triggers::process_one,
+    };
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+    let (root, state) = shared_app().await?;
+    let source = root.path().join("source");
+    let first = commit_trigger_source(&source, true).await?;
+    let (repository, token) = trigger_repository(&state, &source).await?;
+    let main = "refs/heads/main";
+    assert_eq!(
+        push_trigger(&state, &token, main, &first).await?["queued"],
+        true
+    );
+    let second = commit_trigger_source(&source, false).await?;
+    muros_server::pipeline::enqueue(&state, &repository.id, "main", &second)
+        .await?
+        .unwrap();
+    assert!(process_one(&state).await?);
+    let stale = trigger_delivery::Entity::find()
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(stale.status, "ignored");
+    let runs = run::Entity::find().all(&state.db).await?;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].commit, second);
+    let third = commit_trigger_source(&source, false).await?;
+    assert_eq!(
+        push_trigger(&state, &token, main, &third).await?["queued"],
+        true
+    );
+    let away = root.path().join("away");
+    std::fs::rename(&source, &away)?;
+    assert!(process_one(&state).await?);
+    let failed = trigger_delivery::Entity::find()
+        .filter(trigger_delivery::Column::Status.eq("pending"))
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(failed.attempts, 1);
+    assert!(failed.next_attempt_at > database::now());
+    let error = failed.last_error.clone().unwrap_or_default();
+    assert!(error.contains("verifying the triggered ref"), "{error}");
+    assert!(
+        !process_one(&state).await?,
+        "the retry waits for its backoff"
+    );
+    std::fs::rename(&away, &source)?;
+    trigger_delivery::ActiveModel {
+        id: Set(failed.id.clone()),
+        next_attempt_at: Set(0),
+        ..Default::default()
+    }
+    .update(&state.db)
+    .await?;
+    let reopened = AppState::connect((*state.config).clone()).await?;
+    assert!(process_one(&reopened).await?);
+    let retried = trigger_delivery::Entity::find_by_id(&failed.id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(
+        (retried.status.as_str(), retried.attempts),
+        ("processed", 2)
+    );
+    assert!(retried.last_error.is_none());
+    let built = run::Entity::find()
+        .filter(run::Column::Commit.eq(&third))
+        .count(&state.db)
+        .await?;
+    assert_eq!(built, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn trigger_dispatch_rechecks_registration_and_loaded_branch_policy_without_fetching()
+-> Result<()> {
+    use muros_server::{
+        database::entities::{run, trigger_delivery},
+        pipeline, rules,
+        triggers::process_one,
+    };
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+    let (root, state) = app().await?;
+    let source = root.path().join("source");
+    let head = commit_trigger_source(&source, true).await?;
+    git_in(&source, &["branch", "release/one"]).await?;
+    let (repository, token) = trigger_repository(&state, &source).await?;
+    let release = "refs/heads/release/one";
+    assert_eq!(
+        push_trigger(&state, &token, release, &head).await?["ignored"],
+        true
+    );
+    let mut settings = rules::settings(&state, &repository).await?;
+    settings.config = json!({"branches": ["release/*"]});
+    rules::save(&state, settings).await?;
+    assert_eq!(
+        push_trigger(&state, &token, release, &head).await?["queued"],
+        true
+    );
+    assert!(process_one(&state).await?);
+    let released = run::Entity::find()
+        .filter(run::Column::Branch.eq("release/one"))
+        .count(&state.db)
+        .await?;
+    assert_eq!(released, 1);
+    let runs = run::Entity::find().count(&state.db).await?;
+    std::fs::rename(&source, root.path().join("away"))?;
+    for (case, letter) in [
+        ("policy", "c"),
+        ("source", "d"),
+        ("disabled", "e"),
+        ("deleted", "f"),
+    ] {
+        let commit = letter.repeat(40);
+        let reference = if case == "policy" {
+            release
+        } else {
+            "refs/heads/main"
+        };
+        let admitted = push_trigger(&state, &token, reference, &commit).await?;
+        assert_eq!(admitted["queued"], true, "{case}");
+        let mut registration = sea_orm::IntoActiveModel::into_active_model(repository.clone());
+        match case {
+            "policy" => {
+                let mut settings = rules::settings(&state, &repository).await?;
+                settings.config = json!({"branches": []});
+                settings.resolved = None;
+                settings.source_head = None;
+                rules::save(&state, settings).await?;
+            }
+            "source" => {
+                registration.url = Set(format!("{}moved/", repository.url));
+                registration.update(&state.db).await?;
+            }
+            "disabled" => {
+                registration.url = Set(repository.url.clone());
+                registration.enabled = Set(false);
+                registration.update(&state.db).await?;
+            }
+            "deleted" => {
+                assert!(muros_server::roots::delete_repo(&state, &repository.id).await?);
+            }
+            _ => unreachable!(),
+        }
+        assert!(process_one(&state).await?, "{case}");
+        let row = trigger_delivery::Entity::find()
+            .filter(trigger_delivery::Column::Commit.eq(&commit))
+            .one(&state.db)
+            .await?
+            .unwrap();
+        assert_eq!(
+            (row.status.as_str(), row.last_error),
+            ("ignored", None),
+            "{case}"
+        );
+        if matches!(case, "disabled" | "deleted") {
+            let enqueued = pipeline::enqueue(&state, &repository.id, "main", &commit).await?;
+            assert!(enqueued.is_none(), "{case}");
+        }
+        if case == "disabled" {
+            let mut enabled = sea_orm::IntoActiveModel::into_active_model(repository.clone());
+            enabled.enabled = Set(true);
+            enabled.update(&state.db).await?;
+        }
+        if case != "deleted" {
+            assert_eq!(run::Entity::find().count(&state.db).await?, runs, "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reprocessed_triggers_and_concurrent_enqueues_start_one_run() -> Result<()> {
+    use muros_server::{
+        database::entities::{run, trigger_delivery},
+        triggers::process_one,
+    };
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+    let (root, state) = shared_app().await?;
+    let source = root.path().join("source");
+    let head = commit_trigger_source(&source, true).await?;
+    let (repository, token) = trigger_repository(&state, &source).await?;
+    let admitted = push_trigger(&state, &token, "refs/heads/main", &head).await?;
+    assert_eq!(admitted["queued"], true);
+    let reopened = AppState::connect((*state.config).clone()).await?;
+    assert!(process_one(&reopened).await?);
+    let row = trigger_delivery::Entity::find()
+        .one(&reopened.db)
+        .await?
+        .unwrap();
+    assert_eq!(row.status, "processed");
+    trigger_delivery::ActiveModel {
+        id: Set(row.id),
+        status: Set("pending".into()),
+        next_attempt_at: Set(0),
+        ..Default::default()
+    }
+    .update(&reopened.db)
+    .await?;
+    assert!(process_one(&reopened).await?);
+    assert_eq!(run::Entity::find().count(&reopened.db).await?, 1);
+    let next = commit_trigger_source(&source, false).await?;
+    let mut enqueues = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        let (state, id, commit) = (reopened.clone(), repository.id.clone(), next.clone());
+        enqueues.spawn(async move {
+            muros_server::pipeline::enqueue(&state, &id, "main", &commit).await
+        });
+    }
+    let mut inserted = 0;
+    while let Some(result) = enqueues.join_next().await {
+        inserted += usize::from(result??.is_some());
+    }
+    assert_eq!(inserted, 1);
+    assert_eq!(run::Entity::find().count(&reopened.db).await?, 2);
+    let queued = run::Entity::find()
+        .filter(run::Column::Status.eq("queued"))
+        .count(&reopened.db)
+        .await?;
+    assert_eq!(queued, 1);
     Ok(())
 }
