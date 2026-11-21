@@ -1422,6 +1422,72 @@ async fn rate_limits_pause_delivery_until_the_forge_allows_it() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_rate_limit_pause_survives_a_follower_restart() -> Result<()> {
+    let f = fixture(Kind::Gitea).await?;
+    f.run().await?;
+    f.forge
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Answer::Code(429, vec![("retry-after", "3".into())]));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let first =
+        Follower::new(f.config.clone(), f.murosd.clone())?.with_retry_cap(Duration::from_secs(10));
+    let running = tokio::spawn(first.run(stopped));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.arrivals().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.send(true)?;
+    tokio::time::timeout(Duration::from_secs(2), running).await??;
+    let mut second =
+        Follower::new(f.config.clone(), f.murosd.clone())?.with_retry_cap(Duration::from_secs(10));
+    drain(&mut second).await?;
+    let arrivals = f.arrivals();
+    assert_eq!(arrivals.len(), 2, "one refused and one accepted request");
+    let paused = arrivals[1] - arrivals[0];
+    assert!(
+        paused >= Duration::from_millis(2800),
+        "the restarted follower kept the pause: {paused:?}"
+    );
+    assert_eq!(f.statuses(), [aggregate("pending", "Build is queued")]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_newly_configured_forge_gets_the_current_statuses_once() -> Result<()> {
+    let f = fixture(Kind::Gitea).await?;
+    let parent = f.run().await?;
+    finish(&f, &parent, "succeeded").await?;
+    let mut row = sea_orm::IntoActiveModel::into_active_model(parent.clone());
+    row.status = Set("succeeded".into());
+    row.update(&f.state.db).await?;
+    let mut unconfigured = (*f.config).clone();
+    unconfigured.forges.clear();
+    let mut before = Follower::new(Arc::new(unconfigured), f.murosd.clone())?;
+    drain(&mut before).await?;
+    assert!(before.cursor() > 0 && f.statuses().is_empty());
+    drop(before);
+    let mut added = f.follower()?;
+    drain(&mut added).await?;
+    assert_eq!(
+        f.statuses(),
+        [aggregate("success", "All jobs succeeded or were cached")],
+        "the new forge instance receives the newest run's state"
+    );
+    drain(&mut f.follower()?).await?;
+    assert_eq!(
+        f.statuses().len(),
+        1,
+        "a known instance is not backfilled again"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn stopping_mid_request_leaves_the_status_for_the_next_follower() -> Result<()> {
     let f = fixture(Kind::Github).await?;
     f.run().await?;

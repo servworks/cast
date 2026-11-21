@@ -67,6 +67,18 @@ struct Store {
     cursor: i64,
     owners: HashMap<String, String>,
     order: VecDeque<String>,
+    /// Unix milliseconds before which no forge request is sent, after a rate limit.
+    paused_until: std::sync::atomic::AtomicI64,
+    /// Forge instances whose statuses have been brought up to date.
+    instances: std::collections::BTreeSet<String>,
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |time| {
+            i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -91,12 +103,37 @@ impl Store {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => VecDeque::new(),
             Err(error) => return Err(error.into()),
         };
+        let paused_until = match std::fs::read_to_string(directory.join("paused-until")) {
+            Ok(text) => text.trim().parse().context("invalid stored pause")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
+        let instances = match std::fs::read(directory.join("instances.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("invalid stored instances")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(error) => return Err(error.into()),
+        };
         Ok(Self {
             directory: directory.into(),
             cursor,
             owners: order.iter().cloned().collect(),
             order: order.into_iter().map(|(commit, _)| commit).collect(),
+            paused_until: std::sync::atomic::AtomicI64::new(paused_until),
+            instances,
         })
+    }
+
+    /// Holds forge requests until `until` (Unix milliseconds), across restarts.
+    fn pause(&self, until: i64) -> Result<()> {
+        if until > self.paused_until.load(std::sync::atomic::Ordering::SeqCst) {
+            self.paused_until
+                .store(until, std::sync::atomic::Ordering::SeqCst);
+            write_atomically(
+                &self.directory.join("paused-until"),
+                until.to_string().as_bytes(),
+            )?;
+        }
+        Ok(())
     }
 
     fn own(&mut self, commit: &str, run: &str) {
@@ -119,6 +156,10 @@ impl Store {
         write_atomically(
             &self.directory.join("owners.json"),
             &serde_json::to_vec(&owners)?,
+        )?;
+        write_atomically(
+            &self.directory.join("instances.json"),
+            &serde_json::to_vec(&self.instances)?,
         )?;
         write_atomically(
             &self.directory.join("cursor"),
@@ -243,6 +284,20 @@ impl Follower {
     }
 
     pub async fn step(&mut self, wait: Duration) -> Result<usize> {
+        let configured: std::collections::BTreeSet<String> =
+            self.config.forges.keys().cloned().collect();
+        if configured != self.store.instances {
+            let added: std::collections::BTreeSet<String> = configured
+                .difference(&self.store.instances)
+                .cloned()
+                .collect();
+            if !added.is_empty() && self.store.cursor > 0 {
+                tracing::info!(?added, "new forge instances; posting the current statuses");
+                self.resync(Some(&added)).await?;
+            }
+            self.store.instances = configured;
+            self.store.save()?;
+        }
         let (events, cursor) = match self.murosd.feed(self.store.cursor, wait).await? {
             Page::Gone { cursor } => {
                 tracing::warn!(
@@ -250,7 +305,7 @@ impl Follower {
                     resume = cursor,
                     "feed cursor expired; resynchronising from the runs list"
                 );
-                self.resync().await?;
+                self.resync(None).await?;
                 self.store.cursor = cursor;
                 self.store.save()?;
                 return Ok(0);
@@ -276,13 +331,20 @@ impl Follower {
 
     /// Posts the aggregate status of the newest run of each commit of every repository
     /// this adapter serves, for the events an expired cursor skipped.
-    async fn resync(&mut self) -> Result<()> {
+    async fn resync(&mut self, only: Option<&std::collections::BTreeSet<String>>) -> Result<()> {
         let config = self.config.clone();
         self.repos.clear();
         for repo in self.murosd.repos().await? {
             let Some(target) = Self::target(&config, &repo)? else {
                 continue;
             };
+            if let Some(only) = only
+                && !config.forges.iter().any(|(name, instance)| {
+                    only.contains(name) && std::ptr::eq(instance, target.instance)
+                })
+            {
+                continue;
+            }
             let mut seen = std::collections::HashSet::new();
             for run in self.murosd.runs(&repo.owner, &repo.name).await? {
                 let (id, commit) = (text(&run, "id"), text(&run, "commit"));
@@ -386,6 +448,16 @@ impl Follower {
     async fn deliver(&self, instance: &Instance, path: &str, payload: &Value) -> Result<Value> {
         let mut attempt = 0;
         loop {
+            let held = self
+                .store
+                .paused_until
+                .load(std::sync::atomic::Ordering::SeqCst)
+                - now_millis();
+            if held > 0 {
+                let held = Duration::from_millis(held.unsigned_abs()).min(self.retry_cap);
+                tracing::info!(?held, "forge rate limit; waiting before the next request");
+                tokio::time::sleep(held).await;
+            }
             let outcome = self
                 .send(instance, |client, url| client.post(url).json(payload), path)
                 .await;
@@ -396,11 +468,22 @@ impl Follower {
                 Err(error) => (format!("{error:#}"), Duration::ZERO),
             };
             attempt = (attempt + 1).min(ATTEMPTS);
+            if !wait.is_zero() {
+                let requested = i64::try_from(wait.min(self.retry_cap).as_millis()).unwrap_or(0);
+                self.store.pause(now_millis() + requested)?;
+            }
             let wait = wait
                 .max(Duration::from_secs(1 << attempt.min(8)))
                 .min(self.retry_cap);
             tracing::warn!(%error, ?wait, "forge request failed; retrying");
-            tokio::time::sleep(wait).await;
+            if self
+                .store
+                .paused_until
+                .load(std::sync::atomic::Ordering::SeqCst)
+                <= now_millis()
+            {
+                tokio::time::sleep(wait).await;
+            }
         }
     }
 

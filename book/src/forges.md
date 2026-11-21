@@ -67,7 +67,9 @@ services.muros-forge = {
 - `state-directory` keeps the feed cursor and which run owns each commit's
   status, so a restart resumes where it stopped. If the cursor has expired, it
   posts the aggregate status of each commit's newest run, then follows the feed
-  from its newest event.
+  from its newest event. It also remembers the forge instances it has served:
+  an instance added to the configuration first gets the aggregate status of
+  each commit's newest run, once.
 - Credentials are runtime files outside `/nix/store`, 16 to 4096 bytes, with
   trailing CR/LF removed. They are reread on every use.
 - A Muros repository belongs to a forge instance when its registered URL is
@@ -122,7 +124,8 @@ The newest run created for a commit owns its statuses; events from an older
 run of the same commit are ignored. Deliveries are sequential and at least
 once. Server errors, 429 and rate-limit headers (`Retry-After`,
 `x-ratelimit-reset`) are retried with backoff of up to ten minutes for as long
-as it takes, so an outage delays statuses but never drops the final one. Other
+as it takes, so an outage delays statuses but never drops the final one. A
+rate-limit pause is kept in `state-directory`, so a restart keeps waiting. Other
 4xx answers are logged and skipped. Requests never follow redirects, and
 errors never include response bodies or tokens.
 
