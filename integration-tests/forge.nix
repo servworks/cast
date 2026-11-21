@@ -5,15 +5,21 @@ let
   baseShell = (pkgs.mkShell { packages = map (name: pkgs.${name}) [ "bash" "coreutils" "findutils" "gnugrep" "gnused" "gnutar" "gzip" "git" "curl" ]; }).inputDerivation;
   releaseConfig = pkgs.writeText "muros-release.lua" ''
     local muros = require("muros")
+    muros.trigger = { mode = "push_or_tag", tags = { "v*" } }
     muros.recipe { name = "ci", attribute = "checks" }
-    if muros.context.event == "manual" then
+    if muros.context.event == "tag" then
       muros.job {
         name = "publish",
+        needs = { "ci" },
         cancel = false,
+        secrets = { "SIGNING_KEY" },
         run = function(step)
-          step.sh("mkdir -p dist; echo release-payload > dist/app")
-          step.artifact("dist", { "dist/app" })
-          step.emit("release", { tag = "v1.0.0", body = "released by muros", artifacts = true })
+          local built = step.capture("cat " .. step.inputs.ci.out)
+          assert(built == "forge-built", built)
+          step.sh("mkdir -p dist; echo release-payload > dist/app; sha256sum < " .. step.secret_file("SIGNING_KEY") .. " | cut -c1-16 > dist/signature")
+          step.sh("echo signing with $SIGNING_KEY")
+          step.artifact("dist", { "dist/app", "dist/signature" })
+          step.emit("release", { tag = muros.context.tag, body = "released by muros", artifacts = true })
         end,
       }
     end
@@ -86,6 +92,7 @@ in pkgs.testers.runNixOSTest {
         credentials = {
           token-secret = "/run/muros-fixture-token";
           builder-key = "/run/muros-fixture-ssh";
+          secrets-key = "/run/muros-fixture-secrets";
         };
         settings = {
           listen = "127.0.0.1:8090";
@@ -93,6 +100,7 @@ in pkgs.testers.runNixOSTest {
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
           build = { max-concurrent = 1; timeout = "60s"; max-silent-time = "45s"; cancel-running = true; ssh-key-file = "/run/credentials/murosd.service/builder-key"; default-nixpkgs = "path:${pkgs.path}"; };
           token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+          secrets.key-file = "/run/credentials/murosd.service/secrets-key";
         };
       };
       services.muros-forge = {
@@ -115,6 +123,7 @@ in pkgs.testers.runNixOSTest {
       };
       systemd.tmpfiles.rules = [
         "f /run/muros-fixture-token 0400 root root - 01234567890123456789012345678901"
+        "f /run/muros-fixture-secrets 0400 root root - abababababababababababababababababababababababababababababababab"
         "C /run/muros-fixture-ssh 0400 root root - ${keys.snakeOilPrivateKey}"
         "f /run/muros-fixture-hook 0400 root root - ${hookSecret}"
         "f /run/muros-fixture-forge-token 0400 root root - placeholder-until-provisioning"
@@ -244,21 +253,36 @@ in pkgs.testers.runNixOSTest {
         assert statuses[0]["target_url"].endswith("/runs/" + run["id"])
         assert len([item for item in api("GET", "runs") if item["commit"] == commit]) == 1
 
-    with subtest("A manual run's release emit becomes a Gitea release with the job's artifacts"):
+    with subtest("A pushed tag runs a release job with a secret and becomes a Gitea release"):
+        secret = "fixture-signing-secret-value"
+        api("PUT", "repos/alias/project/secrets/SIGNING_KEY", {"value": secret, "refs": ["v*"]})
+        listed = server.succeed("sudo -u murosd murosadm -f /var/lib/murosd/adm.toml secret list --repo alias/project")
+        assert listed.startswith("SIGNING_KEY\trepository\tv*"), listed
+        api("PUT", "builders/remote/policy", {"trusted": True, "labels": []})
         server.succeed("cp ${releaseConfig} /tmp/repo/.muros.lua")
         commit = push("${good}", "test:release job")
         wait_run(commit, "succeeded")
-        dispatched = api("POST", "repos/alias/project/dispatch", {"inputs": {}})
-        server.wait_until_succeeds("curl -fsS " + muros + "runs/" + dispatched["run_id"] + " | jq -e '.status == \"succeeded\"'", timeout=300)
-        jobs = api("GET", "runs/" + dispatched["run_id"] + "/jobs")
+        server.succeed("cd /tmp/repo; git tag -a v1.0.0 -m v1.0.0; git push origin v1.0.0")
+        def tag_run():
+            for run in api("GET", "runs"):
+                if run["commit"] == commit and any(job["attr"] == "@job::publish" for job in api("GET", "runs/" + run["id"] + "/jobs")):
+                    return run
+            return None
+        retry(lambda _: tag_run() is not None and tag_run()["status"] == "succeeded", timeout_seconds=300)
+        jobs = api("GET", "runs/" + tag_run()["id"] + "/jobs")
         publish = next(job for job in jobs if job["attr"] == "@job::publish")
-        assert publish["status"] == "succeeded", publish
+        assert publish["status"] == "succeeded" and publish["builder"] == "remote", publish
+        log = server.succeed("curl -fsS " + muros + "jobs/" + publish["id"] + "/log")
+        assert "signing with ***" in log and secret not in log, log
         server.wait_until_succeeds("curl -fsS " + base + "repos/fixture/project/releases/tags/v1.0.0 | jq -e '.assets | length == 1'", timeout=120)
         release = request(base, "GET", "repos/fixture/project/releases/tags/v1.0.0")
-        assert release["body"] == "released by muros", release
+        assert release["body"] == "released by muros" and release["target_commitish"] == commit, release
         assert release["assets"][0]["name"] == "dist.tar", release
         server.succeed("curl -fsSL -o /tmp/dist.tar " + shlex.quote(release["assets"][0]["browser_download_url"]))
         server.succeed("tar -xOf /tmp/dist.tar dist/app | grep release-payload")
+        signature = server.succeed("tar -xOf /tmp/dist.tar dist/signature").strip()
+        expected = server.succeed("printf %s " + shlex.quote(secret) + " | sha256sum | cut -c1-16").strip()
+        assert signature == expected, (signature, expected)
         statuses = request(base, "GET", "repos/fixture/project/statuses/" + commit)
         assert any(item["context"] == "muros/publish" and item["status"] == "success" for item in statuses), statuses
     print("MUROS_GITEA_FORGE_OK")
