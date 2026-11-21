@@ -161,6 +161,69 @@ mod tests {
         Ok(())
     }
 
+    /// Inserts one row of placeholder values into every table, ignoring foreign keys.
+    async fn populate(db: &DatabaseConnection) -> Result<()> {
+        db.execute_unprepared("PRAGMA foreign_keys = OFF").await?;
+        let tables = db
+            .query_all(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT name FROM sqlite_schema WHERE type = 'table' \
+                 AND name NOT LIKE 'sqlite_%' AND name != 'seaql_migrations'",
+            ))
+            .await?;
+        for table in tables {
+            let table: String = table.try_get("", "name")?;
+            let columns = db
+                .query_all(Statement::from_string(
+                    DbBackend::Sqlite,
+                    format!("PRAGMA table_info(\"{table}\")"),
+                ))
+                .await?;
+            let (mut names, mut values) = (Vec::new(), Vec::new());
+            for column in columns {
+                let name: String = column.try_get("", "name")?;
+                let kind: String = column.try_get("", "type")?;
+                let primary: i32 = column.try_get("", "pk")?;
+                let kind = kind.to_lowercase();
+                let value = if primary == 1 && kind.contains("int") && name == "seq" {
+                    continue;
+                } else if kind.contains("int") || kind.contains("bool") {
+                    "1".to_owned()
+                } else if kind.contains("json") {
+                    "'{}'".to_owned()
+                } else {
+                    format!("'{table}-{name}'")
+                };
+                names.push(format!("\"{name}\""));
+                values.push(value);
+            }
+            db.execute_unprepared(&format!(
+                "INSERT INTO \"{table}\" ({}) VALUES ({})",
+                names.join(", "),
+                values.join(", ")
+            ))
+            .await?;
+        }
+        db.execute_unprepared("PRAGMA foreign_keys = ON").await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_migration_applies_over_populated_tables() -> Result<()> {
+        use sea_orm_migration::MigratorTrait;
+        let fresh = schema(&connect("sqlite::memory:").await?).await?;
+        for migration in migrations::Migrator::migrations().iter().skip(1) {
+            let db = connect("sqlite::memory:").await?;
+            migrations::rollback_before(&db, migration.name()).await?;
+            populate(&db).await?;
+            migrations::Migrator::up(&db, None)
+                .await
+                .map_err(|error| anyhow::anyhow!("{} over data: {error}", migration.name()))?;
+            assert_eq!(schema(&db).await?, fresh, "{}", migration.name());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn root_snapshot_migration_preserves_legacy_records() -> Result<()> {
         use super::entities::{root_record, root_snapshot};
