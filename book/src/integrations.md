@@ -67,9 +67,10 @@ is 202 with `ignored`. `change.closed` cancels the change's active runs.
 
 Muros decides trust itself, and an integration can't raise it:
 
-- **Trusted:** the commit is the head of a branch of the repository, which
-  only someone with push access can arrange. The run is named after that branch
-  (preferring `head_ref`), so secret ref patterns match the branch.
+- **Trusted:** the commit is the head of a branch of the repository or the
+  commit a tag points to, which only someone with push access can arrange. The
+  run is named after that branch (preferring `head_ref`) or tag, so secret ref
+  patterns match it.
 - **Untrusted:** anything else, such as a pull request from a fork. The plan
   comes from the base branch's `.muros.lua` and Lua modules, evaluated against
   the change's files, and Lua `run` functions use the same base configuration
