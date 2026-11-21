@@ -351,9 +351,14 @@ with `nix develop -c oslo make docs` or `nix build .#book`.
 ## Self-hosted CI
 
 The root `.muros.lua` registers a `build` recipe selecting `artifacts.x86_64-linux`:
-one native package containing `muros`, `murosd` and `murosadm`. Publication uses
-the server's default cache (`packages` unless configured). It does not schedule ARM jobs,
-test-only outputs, static variants or worker helpers.
+one native package containing `muros`, `murosd` and `murosadm`, and `fmt`,
+`clippy` and `test` jobs in the `.#ci` shell with a cargo cache. Pushes to `main`
+and `develop` run them. A `v*` tag also builds the static packages for
+`x86_64-linux` and `aarch64-linux`, runs `tests/check-static.sh` and
+`tests/smoke.sh` on a worker of each system, and has a `release` job emit a
+release with `muros-linux-amd64` and `muros-linux-arm64` artifacts, which
+[`muros-forge`](book/src/forges.md) attaches to the forge release. Publication
+uses the server's default cache (`packages` unless configured).
 
 `oslo make test-nix` runs the separate `ci.x86_64-linux` crane tests, Clippy and
 formatting checks. `oslo make test-selfhost` installs
@@ -361,7 +366,9 @@ formatting checks. `oslo make test-selfhost` installs
 fixture, with the unmodified repository under `source/`. That
 recipe runs the same three checks through a disposable Muros server and SSH
 builder after removing the check outputs, then verifies publication to the
-fixture's `muros-ci` cache in a real atticd.
+fixture's `muros-ci` cache in a real atticd. `oslo make test-selfhost-jobs` runs
+them as CI jobs instead, in the `.#ci` shell on a job worker, with cargo offline
+against the vendored crates of `cargoVendor.x86_64-linux`.
 Registering this repository on a persistent CI service is a separate operator action.
 
 ## Lua recipes
