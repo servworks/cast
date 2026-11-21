@@ -44,13 +44,21 @@ fn run(source: &str) -> Result<RepoConfig> {
 fn repository_recipe_builds_binaries_in_the_server_default_cache() -> Result<()> {
     let config = run(include_str!("../../../.muros.lua"))?;
     let recipes = config.recipes.as_ref().unwrap();
-    assert_eq!(recipes.len(), 1);
     assert_eq!(recipes[0].name, "build");
     assert_eq!(
         recipes[0].attribute.as_deref(),
         Some("artifacts.x86_64-linux")
     );
-    assert!(recipes[0].cache.default.is_none());
+    assert!(recipes.iter().all(|recipe| recipe.cache.default.is_none()));
+    let checks = &recipes[1..];
+    assert!(checks.len() > 20 && checks.iter().any(|recipe| recipe.name == "vm-jobs"));
+    for recipe in checks {
+        let check = recipe.name.strip_prefix("vm-").unwrap();
+        assert_eq!(
+            recipe.attribute.as_deref(),
+            Some(format!("checks.x86_64-linux.{check}").as_str())
+        );
+    }
     assert_eq!(
         config
             .publish_target("build::muros", "x86_64-linux", true)?
