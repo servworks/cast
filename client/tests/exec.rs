@@ -48,7 +48,7 @@ muros.job {{
         step.emit("release", {{ tag = muros.context.tag }})
     end,
 }}
-muros.job {{ name = "first", run = "echo first-ran" }}
+muros.job {{ name = "first", run = "test -x /bin/sh && test -x /usr/bin/env && echo first-ran" }}
 muros.job {{ name = "second", needs = {{ "first" }}, run = "echo second-ran" }}
 "#
         ),

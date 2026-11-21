@@ -329,7 +329,8 @@ needs no server:
 4. runs needed jobs first, unless `--only` is given (then their results count
    as successful), passing their artifacts
    and outputs on;
-5. runs each job with `muros-step` in a bubblewrap sandbox, as the current user.
+5. runs each job with `muros-step` in a bubblewrap sandbox, as the current user,
+   seeing `/nix`, `/etc`, `/bin` and `/usr` read-only like a worker's job unit.
    `--no-sandbox` runs it, and the Lua evaluation, directly.
 
 The checkout includes uncommitted and untracked files that git doesn't

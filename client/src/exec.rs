@@ -292,6 +292,14 @@ fn step_command(workspace: &Path, sandbox: bool) -> Result<Command> {
                 .args(["--ro-bind", "/nix", "/nix", "--ro-bind", "/etc", "/etc"])
                 .args([
                     "--ro-bind-try",
+                    "/bin",
+                    "/bin",
+                    "--ro-bind-try",
+                    "/usr",
+                    "/usr",
+                ])
+                .args([
+                    "--ro-bind-try",
                     "/run/systemd/resolve",
                     "/run/systemd/resolve",
                 ])
