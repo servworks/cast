@@ -88,6 +88,7 @@ client-id = "build"
 client-secret-file = "/run/credentials/murosd.service/oidc-secret"
 admin-claim = "build_role"
 admin-value = "admin"
+# trusted-proxies = ["127.0.0.1"] # proxies whose X-Forwarded-For names the browser for login limits
 
 # Use auth.proxy instead of auth.oidc for a trusted authentication proxy.
 # [auth.proxy]

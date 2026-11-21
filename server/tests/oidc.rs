@@ -262,6 +262,7 @@ async fn fixture() -> Result<Fixture> {
         client_secret_file: path,
         admin_claim: "build_role".into(),
         admin_value: "admin".into(),
+        trusted_proxies: Vec::new(),
     });
     let state = AppState::new(config).await?;
     Ok(Fixture {
@@ -616,6 +617,63 @@ async fn oidc_discovery_fails_closed_and_refetches_rotated_keys() -> Result<()> 
         callback(&fixture.state, &flow, &path).await?.status(),
         StatusCode::SEE_OTHER
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_real_login_succeeds_during_a_flood_from_another_address() -> Result<()> {
+    let mut fixture = fixture().await?;
+    Arc::make_mut(&mut fixture.state.config)
+        .auth
+        .oidc
+        .as_mut()
+        .unwrap()
+        .trusted_proxies = vec!["127.0.0.1".parse()?];
+    let app = router(fixture.state.clone());
+    let behind_proxy = |path: &str, cookie: &str, browser: &str| {
+        let mut request = request("GET", path, cookie, "");
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", browser.parse().unwrap());
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:4000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        request
+    };
+    let mut admitted = 0;
+    for _ in 0..20_000 {
+        let response = app
+            .clone()
+            .oneshot(behind_proxy("/auth/login", "", "198.51.100.66"))
+            .await?;
+        match response.status() {
+            StatusCode::SEE_OTHER => admitted += 1,
+            StatusCode::TOO_MANY_REQUESTS => {}
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert_eq!(
+        admitted, 20,
+        "the flooding address keeps at most 20 unfinished logins"
+    );
+    let response = app
+        .clone()
+        .oneshot(behind_proxy("/auth/login", "", "203.0.113.5"))
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let flow = Login {
+        cookie: cookie(&response, "muros_login"),
+        location: response.headers()["location"].to_str()?.to_owned(),
+        state: String::new(),
+    };
+    let path = authorize_login(&flow).await?;
+    let response = app
+        .clone()
+        .oneshot(behind_proxy(&path, &flow.cookie, "203.0.113.5"))
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let identity = me(&fixture.state, &cookie(&response, "muros_session")).await?;
+    assert_eq!(identity["subject"], "stable-user-id", "{identity}");
     Ok(())
 }
 

@@ -332,6 +332,9 @@ pub struct Oidc {
     pub admin_claim: String,
     #[serde(default = "admin_value")]
     pub admin_value: String,
+    /// Reverse proxies whose `X-Forwarded-For` names the browser for login limits.
+    #[serde(default)]
+    pub trusted_proxies: Vec<IpAddr>,
 }
 fn admin_claim() -> String {
     "build_role".into()
@@ -730,6 +733,7 @@ mod tests {
             client_secret_file: "/run/secret".into(),
             admin_claim: "build_role".into(),
             admin_value: "admin".into(),
+            trusted_proxies: Vec::new(),
         });
         config.validate()?;
         assert_eq!(

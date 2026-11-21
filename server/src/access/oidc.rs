@@ -85,6 +85,46 @@ impl OidcState {
         logins.push(now);
         true
     }
+
+    /// Frees the oldest outstanding login of a client once one of its logins finished.
+    fn release(&self, client: Option<std::net::IpAddr>) {
+        let (Some(client), Ok(mut clients)) = (client, self.clients.lock()) else {
+            return;
+        };
+        if let Some(logins) = clients.get_mut(&client) {
+            if !logins.is_empty() {
+                logins.remove(0);
+            }
+            if logins.is_empty() {
+                clients.remove(&client);
+            }
+        }
+    }
+}
+
+/// The browser's address: the socket peer, or behind a trusted proxy the nearest
+/// `X-Forwarded-For` address that is not itself a trusted proxy.
+pub(crate) fn client_address(
+    trusted: &[std::net::IpAddr],
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Option<std::net::IpAddr> {
+    let peer = peer?;
+    if !trusted.contains(&peer) {
+        return Some(peer);
+    }
+    let forwarded: Vec<std::net::IpAddr> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|address| address.trim().parse().ok())
+        .collect();
+    forwarded
+        .into_iter()
+        .rev()
+        .find(|address| !trusted.contains(address))
+        .or(Some(peer))
 }
 type ClaimsToken = IdToken<
     ExtraClaims,
@@ -239,7 +279,17 @@ pub(super) async fn login(
         .oidc_limit
         .try_acquire()
         .map_err(|_| ApiError::TooManyRequests)?;
-    if !state.oidc.admit(identity.peer, database::now()) {
+    let trusted = state
+        .config
+        .auth
+        .oidc
+        .as_ref()
+        .map(|oidc| oidc.trusted_proxies.as_slice())
+        .unwrap_or_default();
+    if !state.oidc.admit(
+        client_address(trusted, identity.peer, headers),
+        database::now(),
+    ) {
         return Err(ApiError::TooManyRequests);
     }
     let (client, _) = client(state, false).await?;
@@ -300,6 +350,7 @@ pub(super) struct Callback {
 
 pub(super) async fn callback(
     State(state): State<AppState>,
+    identity: Identity,
     headers: HeaderMap,
     Query(query): Query<Callback>,
 ) -> Result<Response, ApiError> {
@@ -331,6 +382,11 @@ pub(super) async fn callback(
     if deleted.rows_affected != 1 {
         return Err(failure());
     }
+    state.oidc.release(client_address(
+        &config.trusted_proxies,
+        identity.peer,
+        &headers,
+    ));
     if query.error.is_some() || query.iss.as_ref().is_some_and(|iss| iss != &config.issuer) {
         return Err(failure());
     }
@@ -459,5 +515,32 @@ mod tests {
         assert!(limiter.admit("192.0.2.2".parse().ok(), 1000));
         assert!(limiter.admit(None, 1000));
         assert!(limiter.admit(client, 1000 + LOGIN_SECONDS * 1000 + 1));
+        let busy = "192.0.2.3".parse().ok();
+        for _ in 0..LOGINS_PER_CLIENT {
+            assert!(limiter.admit(busy, 2000));
+        }
+        assert!(!limiter.admit(busy, 2000));
+        limiter.release(busy);
+        assert!(limiter.admit(busy, 2000), "a finished login frees its slot");
+    }
+
+    #[test]
+    fn forwarded_addresses_count_only_behind_trusted_proxies() {
+        let proxy: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            "203.0.113.9, 198.51.100.7".parse().unwrap(),
+        );
+        headers.append("x-forwarded-for", "10.0.0.1".parse().unwrap());
+        let browser = "198.51.100.7".parse().ok();
+        assert_eq!(client_address(&[proxy], Some(proxy), &headers), browser);
+        let direct = "192.0.2.5".parse().ok();
+        assert_eq!(client_address(&[proxy], direct, &headers), direct);
+        assert_eq!(client_address(&[], Some(proxy), &headers), Some(proxy));
+        assert_eq!(
+            client_address(&[proxy], Some(proxy), &HeaderMap::new()),
+            Some(proxy)
+        );
     }
 }
