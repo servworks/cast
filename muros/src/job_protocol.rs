@@ -182,31 +182,102 @@ pub async fn write(
 }
 
 pub async fn read(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<(Frame, Vec<u8>)>> {
-    let length = match reader.read_u32().await {
-        Ok(length) => length as usize,
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(length <= HEADER_LIMIT, "job frame header exceeds 64 KiB");
-    let mut header = vec![0; length];
-    reader
-        .read_exact(&mut header)
-        .await
-        .context("truncated job frame header")?;
-    let frame = serde_json::from_slice(&header).context("invalid job frame header")?;
-    let length = reader.read_u32().await.context("truncated job frame")? as usize;
-    ensure!(length <= PAYLOAD_LIMIT, "job frame payload exceeds 1 MiB");
-    let mut payload = vec![0; length];
-    reader
-        .read_exact(&mut payload)
-        .await
-        .context("truncated job frame payload")?;
-    Ok(Some((frame, payload)))
+    Reader::new(reader).next().await
+}
+
+/// Reads frames without reading past the current one. A `next` dropped part way,
+/// as a losing `select!` branch, keeps the bytes it read for the following call.
+pub struct Reader<R> {
+    inner: R,
+    buffer: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> Reader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buffer: Vec::new(),
+        }
+    }
+
+    pub async fn next(&mut self) -> Result<Option<(Frame, Vec<u8>)>> {
+        loop {
+            let missing = self.missing()?;
+            if missing == 0 {
+                return self.take().map(Some);
+            }
+            let mut chunk = vec![0; missing.min(64 * 1024)];
+            let count = self.inner.read(&mut chunk).await?;
+            if count == 0 {
+                ensure!(self.buffer.is_empty(), "truncated job frame");
+                return Ok(None);
+            }
+            self.buffer.extend_from_slice(&chunk[..count]);
+        }
+    }
+
+    /// Bytes still needed to complete the buffered frame.
+    fn missing(&self) -> Result<usize> {
+        let have = self.buffer.len();
+        let Some(header) = length(&self.buffer, 0) else {
+            return Ok(4 - have);
+        };
+        ensure!(header <= HEADER_LIMIT, "job frame header exceeds 64 KiB");
+        let Some(payload) = length(&self.buffer, 4 + header) else {
+            return Ok(8 + header - have);
+        };
+        ensure!(payload <= PAYLOAD_LIMIT, "job frame payload exceeds 1 MiB");
+        Ok(8 + header + payload - have)
+    }
+
+    fn take(&mut self) -> Result<(Frame, Vec<u8>)> {
+        let header = length(&self.buffer, 0).unwrap_or_default();
+        let frame = serde_json::from_slice(&self.buffer[4..4 + header])
+            .context("invalid job frame header")?;
+        let payload = self.buffer.split_off(8 + header);
+        self.buffer.clear();
+        Ok((frame, payload))
+    }
+}
+
+/// The big-endian length at `at`, once those four bytes are buffered.
+fn length(buffer: &[u8], at: usize) -> Option<usize> {
+    let bytes: [u8; 4] = buffer.get(at..at + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes) as usize)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_read_dropped_mid_frame_loses_no_bytes() -> Result<()> {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let payload: Vec<u8> = (0..300_000u32).map(|index| index as u8).collect();
+        let sent = payload.clone();
+        let writer = tokio::spawn(async move {
+            for _ in 0..3 {
+                write(&mut client, &Frame::Log, &sent).await?;
+            }
+            anyhow::Ok(())
+        });
+        let mut reader = Reader::new(server);
+        let (mut frames, mut dropped) = (0, 0);
+        while frames < 3 {
+            tokio::select! {
+                frame = reader.next() => {
+                    let (frame, bytes) = frame?.context("closed early")?;
+                    assert!(matches!(frame, Frame::Log) && bytes == payload);
+                    frames += 1;
+                }
+                () = tokio::task::yield_now() => dropped += 1,
+            }
+        }
+        writer.await??;
+        assert!(dropped > 100, "{dropped}");
+        assert_eq!(reader.next().await?, None);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn frames_roundtrip_and_reject_oversized_parts() -> Result<()> {

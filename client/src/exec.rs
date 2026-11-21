@@ -464,11 +464,12 @@ async fn run_job(
     let mut stored = Vec::new();
     let directory = scratch.join(&job.name);
     let mut stdout = tokio::io::stdout();
+    let mut frames = job_protocol::Reader::new(&mut output);
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     let code = loop {
         tokio::select! {
-            frame = job_protocol::read(&mut output) => match frame?.context("muros-step closed the session")? {
+            frame = frames.next() => match frame?.context("muros-step closed the session")? {
                 (Frame::Log, bytes) => {
                     stdout.write_all(&bytes).await?;
                     stdout.flush().await?;

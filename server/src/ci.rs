@@ -1436,11 +1436,12 @@ async fn session(
         sent = send => sent?,
         _ = cancelled.changed() => bail!("job cancelled"),
     };
+    let mut frames = job_protocol::Reader::new(&mut output);
     let flush = tokio::time::interval(Duration::from_secs(1));
     tokio::pin!(flush);
     let result = loop {
         tokio::select! {
-            frame = job_protocol::read(&mut output) => match frame? {
+            frame = frames.next() => match frame? {
                 Some((Frame::Log, bytes)) => {
                     let masked = masker.push(&bytes);
                     if !masked.is_empty() {

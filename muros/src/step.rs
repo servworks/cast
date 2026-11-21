@@ -123,12 +123,13 @@ pub async fn serve(
 }
 
 pub async fn serve_with(
-    mut input: impl AsyncRead + Unpin,
+    input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
     workspace: &Path,
     store: &Path,
     caches: &Caches,
 ) -> Result<()> {
+    let mut input = job_protocol::Reader::new(input);
     let result = run(&mut input, &mut output, workspace, store, caches).await;
     let frame = match result {
         Ok(code) => Frame::Result { code, error: None },
@@ -140,8 +141,12 @@ pub async fn serve_with(
     job_protocol::write(&mut output, &frame, b"").await
 }
 
-async fn expect(input: &mut (impl AsyncRead + Unpin), kind: &str) -> Result<(Frame, Vec<u8>)> {
-    job_protocol::read(input)
+async fn expect(
+    input: &mut job_protocol::Reader<impl AsyncRead + Unpin>,
+    kind: &str,
+) -> Result<(Frame, Vec<u8>)> {
+    input
+        .next()
         .await?
         .with_context(|| format!("the server closed the session before sending {kind}"))
 }
@@ -167,7 +172,7 @@ fn write_secrets(workspace: &Path, secrets: &BTreeMap<String, String>) -> Result
 }
 
 async fn run(
-    input: &mut (impl AsyncRead + Unpin),
+    input: &mut job_protocol::Reader<impl AsyncRead + Unpin>,
     output: &mut (impl AsyncWrite + Unpin),
     workspace: &Path,
     store: &Path,
@@ -308,7 +313,7 @@ async fn run(
 }
 
 async fn shell_job(
-    input: &mut (impl AsyncRead + Unpin),
+    input: &mut job_protocol::Reader<impl AsyncRead + Unpin>,
     output: &mut (impl AsyncWrite + Unpin),
     environment: &Path,
     workspace: &Path,
@@ -340,7 +345,7 @@ async fn shell_job(
             read = stdout.read(&mut out), if out_open => { let count = read?; out_open = count > 0; out[..count].to_vec() }
             read = stderr.read(&mut err), if err_open => { let count = read?; err_open = count > 0; err[..count].to_vec() }
             exit = child.wait(), if status.is_none() => { status = Some(exit?); Vec::new() }
-            frame = job_protocol::read(input) => {
+            frame = input.next() => {
                 match frame? {
                     Some((Frame::Cancel, _)) | None => { kill(&child); bail!("job cancelled"); }
                     Some((other, _)) => bail!("unexpected frame while the job runs: {other:?}"),
@@ -756,7 +761,7 @@ impl runtime::Host for Worker {
 }
 
 async fn lua_job(
-    input: &mut (impl AsyncRead + Unpin),
+    input: &mut job_protocol::Reader<impl AsyncRead + Unpin>,
     output: &mut (impl AsyncWrite + Unpin),
     session: Session,
     context: LuaJob,
@@ -832,7 +837,7 @@ async fn lua_job(
                 }
                 return joined.context("the Lua job thread failed")?;
             }
-            frame = job_protocol::read(input), if listening => match frame? {
+            frame = input.next(), if listening => match frame? {
                 Some((Frame::Cancel, _)) | None => {
                     listening = false;
                     stop.stop("job cancelled".into());
@@ -871,7 +876,7 @@ async fn send(output: &mut (impl AsyncWrite + Unpin), event: Event) -> Result<()
 }
 
 async fn receive(
-    input: &mut (impl AsyncRead + Unpin),
+    input: &mut job_protocol::Reader<impl AsyncRead + Unpin>,
     environment: &Path,
     workspace: &Path,
     target: &Path,
@@ -880,7 +885,8 @@ async fn receive(
     let mut unpack = command(environment, workspace, "exec tar -x -C \"$2\"", &[target]).spawn()?;
     let mut stdin = unpack.stdin.take().context("tar stdin")?;
     loop {
-        let (frame, payload) = job_protocol::read(input)
+        let (frame, payload) = input
+            .next()
             .await?
             .context("the server closed the session during a transfer")?;
         match frame {
