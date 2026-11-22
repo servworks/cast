@@ -44,11 +44,15 @@ end
 -- Pushes to main and develop run the checks; v* tags also release static builds.
 muros.trigger = { mode = "push_or_tag", branches = { "main", "develop" }, tags = { "v*" } }
 if muros.context.event == "tag" then
-    local targets = { { "x86_64-linux", "amd64" }, { "aarch64-linux", "arm64" } }
+    -- arm64 is cross-compiled on x86_64; verify-arm64 runs it natively or under QEMU.
+    local targets = {
+        { "x86_64-linux", "amd64", "packages.x86_64-linux.muros-static" },
+        { "aarch64-linux", "arm64", "packages.x86_64-linux.muros-static-aarch64" },
+    }
     local needs = {}
     for _, target in ipairs(targets) do
         local system, arch = target[1], target[2]
-        muros.recipe { name = "static-" .. arch, attribute = "packages." .. system .. ".muros-static" }
+        muros.recipe { name = "static-" .. arch, attribute = target[3] }
         muros.job {
             name = "verify-" .. arch,
             system = system,

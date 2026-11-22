@@ -28,7 +28,7 @@ let
         shell = system: import ./release-shell.nix nixpkgs.legacyPackages.''${system};
       in {
         packages.x86_64-linux.muros-static = copy "x86_64-linux" amd64;
-        packages.aarch64-linux.muros-static = copy "aarch64-linux" arm64;
+        packages.x86_64-linux.muros-static-aarch64 = copy "x86_64-linux" arm64;
         devShells.x86_64-linux.release = shell "x86_64-linux";
         devShells.aarch64-linux.release = shell "aarch64-linux";
       };

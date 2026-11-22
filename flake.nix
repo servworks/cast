@@ -21,6 +21,7 @@
           default = native.package;
           muros = native.package;
           muros-static = static.package;
+          muros-static-aarch64 = (buildFor pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic).package;
           muros-probe = pkgs.writeText "muros-worker-probe.nix" (import ./nixos/worker-probe.nix { inherit nixpkgs; });
           muros-worker-session = import ./nixos/worker-session.nix { inherit pkgs; };
           muros-worker-setup = import ./nixos/worker-setup.nix { inherit pkgs; };
@@ -85,7 +86,10 @@
             inherit pkgs;
             package = self.packages.${system}.muros;
             module = self.nixosModules.murosd;
-            static = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (target: self.packages.${target}.muros-static);
+            static = {
+              x86_64-linux = self.packages.x86_64-linux.muros-static;
+              aarch64-linux = self.packages.x86_64-linux.muros-static-aarch64;
+            };
           };
           selfhost-jobs = import ./integration-tests/selfhost-jobs.nix {
             inherit pkgs;
