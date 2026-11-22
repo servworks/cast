@@ -22,7 +22,7 @@ let
         "sha256-gCdX/Ni2RbK69KMJFVzK72QSuDFVVQM2deiKXH3AvoI=";
     };
     pname = "muros";
-    version = "0.1.0";
+    version = "0.1.1";
     strictDeps = true;
     cargoExtraArgs = "--workspace";
     nativeBuildInputs = [ pkgs.buildPackages.pkg-config ];
