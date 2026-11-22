@@ -7,11 +7,18 @@ let
     url = "https://raw.githubusercontent.com/bresilla/nixos/${reference}/devices/minisforum-hm90/container-store.sh";
     hash = "sha256-P7DkjY5JiDEy8SfMlDwFXYgG/gEkeFXh+H0CLzlZYkA=";
   };
+  storePatched = pkgs.runCommand "container-store.sh" { } ''
+    substitute ${storeScript} $out \
+      --replace-fail "mount --bind /nix" "mount --rbind /nix" \
+      --replace-fail "cp -a --link" "cp -a"
+  '';
   storeSync = pkgs.writeShellApplication {
     name = "container-store";
     runtimeInputs = [ pkgs.systemd pkgs.nix pkgs.coreutils pkgs.gnugrep pkgs.util-linux ];
-    text = builtins.replaceStrings [ "mount --bind /nix" "cp -a --link" ]
-      [ "mount --rbind /nix" "cp -a" ] (builtins.readFile storeScript);
+    text = ''
+      # shellcheck source=/dev/null
+      source ${storePatched}
+    '';
   };
   fixture = pkgs.writeText "container-flake.nix" ''
     { outputs = { self }: { checks.${system}.proof = assert self ? rev; builtins.derivation {
