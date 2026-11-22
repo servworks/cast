@@ -1,4 +1,4 @@
-{ pkgs, craneLib }:
+{ pkgs, craneLib, extra ? { } }:
 let
   src = pkgs.lib.cleanSourceWith {
     src = ./.;
@@ -27,7 +27,7 @@ let
     cargoExtraArgs = "--workspace";
     nativeBuildInputs = [ pkgs.buildPackages.pkg-config ];
     nativeCheckInputs = [ pkgs.buildPackages.git ];
-  };
+  } // extra;
   cargoArtifacts = craneLib.buildDepsOnly common;
 in {
   vendor = common.cargoVendorDir;
