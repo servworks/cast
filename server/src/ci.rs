@@ -1082,7 +1082,10 @@ async fn select_worker(
     let mut eligible = Vec::new();
     for candidate in crate::workers::bindings(state).await? {
         if !candidate.machine.enabled
-            || candidate.profile.package_system != spec.system
+            || !candidate
+                .capabilities
+                .iter()
+                .any(|capability| capability.system == spec.system)
             || !candidate.machine.systems.contains(&spec.system)
         {
             continue;
@@ -1127,6 +1130,8 @@ async fn select_worker(
     {
         eligible.retain(|candidate| Some(candidate.machine.name.as_str()) != avoid);
     }
+    // Native workers first; a verified emulated system runs the job under QEMU.
+    eligible.sort_by_key(|candidate| candidate.profile.package_system != spec.system);
     for candidate in eligible {
         let name = candidate.machine.name.clone();
         let Some((_, jobs)) = worker_jobs(state, &name).await? else {
@@ -1288,7 +1293,7 @@ async fn session(
         .find(|job| job.name == name)
         .with_context(|| format!("job {name} is absent from the run plan"))?;
     let environment = environment_path(environment)?;
-    let step = step_path(state, &binding.profile.package_system)?;
+    let step = step_path(state, &spec.system)?;
     let event = crate::rules::event(state, &parent.id).await?;
     let trusted_run = event.as_ref().is_none_or(|event| event.trusted());
     ensure!(
