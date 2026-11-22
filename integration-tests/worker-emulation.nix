@@ -2,6 +2,7 @@
 let
   keys = import (pkgs.path + "/nixos/tests/ssh-keys.nix") pkgs;
   arm = import pkgs.path { system = "aarch64-linux"; };
+  cross = import pkgs.path { localSystem = "x86_64-linux"; crossSystem = "aarch64-linux"; };
   hostKey = builtins.concatStringsSep " " (pkgs.lib.take 2 (pkgs.lib.splitString " " keys.snakeOilEd25519PublicKey));
 in pkgs.testers.runNixOSTest {
   name = "muros-worker-emulation";
@@ -13,7 +14,7 @@ in pkgs.testers.runNixOSTest {
       services.openssh.hostKeys = [ { type = "ed25519"; path = "/etc/ssh/test_host_key"; } ];
       systemd.tmpfiles.rules = [ "C /etc/ssh/test_host_key 0600 root root - ${keys.snakeOilEd25519PrivateKey}" ];
       nix.settings = { experimental-features = [ "nix-command" ]; substituters = lib.mkForce []; };
-      system.extraDependencies = [ arm.bash ];
+      system.extraDependencies = [ arm.bash cross.pkgsStatic.bash ];
       environment.systemPackages = [ pkgs.bash ];
       virtualisation.memorySize = 1536;
       virtualisation.writableStoreUseTmpfs = false;
