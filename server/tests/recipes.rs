@@ -81,6 +81,24 @@ async fn worker_errors_are_bounded_and_do_not_fall_back_to_legacy_configs() -> R
         );
         assert!(report.plan.is_none());
     }
+    std::fs::write(
+        root.path().join(".muros.lua"),
+        "local muros = require('muros'); muros.branches = { 'main' }; muros.trigger = { branches = { 'main' } }",
+    )?;
+    let report = recipes::load(
+        root.path(),
+        context(),
+        Limits::default(),
+        Path::new(env!("CARGO_BIN_EXE_murosd")),
+    )
+    .await?;
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("branches has no effect")),
+        "an invalid configuration is a Lua error, not an infrastructure failure: {report:?}"
+    );
     std::fs::remove_file(root.path().join(".muros.lua"))?;
     let config = recipes::load(
         root.path(),
@@ -210,6 +228,7 @@ fn sandbox_has_no_network_share_daemon_socket_or_parent_proc() -> Result<()> {
     let input = tempfile::NamedTempFile::new()?;
     let command = recipes::command(
         root.path(),
+        None,
         Path::new(env!("CARGO_BIN_EXE_murosd")),
         input.path(),
     )?;
@@ -238,7 +257,7 @@ fn sandbox_probe(root: &Path, body: &str) -> Result<tokio::process::Command> {
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
     let request = root.join("request");
     std::fs::write(&request, "test request")?;
-    recipes::command(root, &executable, &request)
+    recipes::command(root, None, &executable, &request)
 }
 
 #[tokio::test]

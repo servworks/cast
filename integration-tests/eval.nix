@@ -166,5 +166,6 @@ in pkgs.testers.runNixOSTest {
     lowmem.succeed("test -z \"$(find /var/lib/murosd/gcroots -type l -print)\"")
     lowmem.succeed("systemctl is-active murosd.service")
     lowmem.succeed("test -z \"$(find /sys/fs/cgroup/system.slice/murosd.service -maxdepth 1 -name 'eval-*' -print)\"")
+    print("MUROS_EVAL_OK")
   '';
 }

@@ -7,8 +7,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use muros::build::BuildSettings;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
-    sea_query::Expr,
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait, sea_query::Expr,
 };
 use serde_json::Value;
 use tokio::{
@@ -78,14 +78,10 @@ pub async fn recover(state: &AppState) -> Result<()> {
         if let Some(id) = &row.log_id {
             crate::logs::recover(state, id).await?;
         }
-        terminal(
-            state,
-            &row.id,
-            "failed",
-            Some("build interrupted by server restart"),
-            None,
-        )
-        .await?;
+        if crate::ci::interrupt_uncancellable(state, &row).await? {
+            continue;
+        }
+        requeue(state, &row.id, "build interrupted by server restart").await?;
     }
     let metadata: HashSet<_> = job_runtime::Entity::find()
         .all(&state.db)
@@ -124,30 +120,78 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
     let mut tasks = JoinSet::<(String, Result<()>)>::new();
     let mut active = HashMap::<String, Active>::new();
     let mut rotation = Rotation::default();
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let (interrupt, interrupted) = watch::channel(false);
     loop {
-        tokio::select! {
+        let sweep = tokio::select! {
             _ = stopped.changed() => break,
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                complete(&state, &mut active, result).await;
+                complete(&state, &mut active, result, false).await;
+                false
             }
-            _ = tick.tick() => {
-                if let Err(error) = dispatch(&state, &mut rotation, &mut active, &mut tasks).await { tracing::error!(%error, "scheduling jobs"); }
-            }
+            _ = state.dispatch.notified() => false,
+            _ = tick.tick() => true,
+        };
+        if let Err(error) = dispatch(
+            &state,
+            &mut rotation,
+            &mut active,
+            &mut tasks,
+            &interrupted,
+            sweep,
+        )
+        .await
+        {
+            tracing::error!(%error, "scheduling jobs");
         }
     }
+    let grace = tokio::time::sleep(state.config.build.shutdown_grace);
+    tokio::pin!(grace);
+    while !tasks.is_empty() {
+        tokio::select! {
+            _ = &mut grace => break,
+            Some(result) = tasks.join_next() => complete(&state, &mut active, result, false).await,
+        }
+    }
+    let _ = interrupt.send(true);
     for entry in active.values() {
         let _ = entry.cancel.send(true);
     }
     while let Some(result) = tasks.join_next().await {
-        complete(&state, &mut active, result).await;
+        complete(&state, &mut active, result, true).await;
     }
+}
+
+async fn requeue(state: &AppState, id: &str, reason: &str) -> Result<()> {
+    if crate::attempts::interruptions(state, id).await? >= 3 {
+        return terminal(
+            state,
+            id,
+            "failed",
+            Some(&format!(
+                "{reason}; interrupted 3 times, so it is no longer requeued"
+            )),
+            None,
+        )
+        .await;
+    }
+    job::Entity::update_many()
+        .col_expr(job::Column::Status, Expr::value("queued"))
+        .col_expr(job::Column::StartedAt, Expr::value(Option::<i64>::None))
+        .col_expr(job::Column::Builder, Expr::value(Option::<String>::None))
+        .col_expr(job::Column::Error, Expr::value(Option::<String>::None))
+        .filter(job::Column::Id.eq(id))
+        .filter(job::Column::Status.eq("building"))
+        .exec(&state.db)
+        .await?;
+    Ok(())
 }
 
 async fn complete(
     state: &AppState,
     active: &mut HashMap<String, Active>,
     result: std::result::Result<(String, Result<()>), tokio::task::JoinError>,
+    shutting_down: bool,
 ) {
     let (id, result) = match result {
         Ok(result) => result,
@@ -173,7 +217,11 @@ async fn complete(
             {
                 crate::logs::recover(state, log).await?;
             }
-            terminal(state, &id, "failed", Some(&format!("{error:#}")), None).await
+            if shutting_down {
+                requeue(state, &id, "build interrupted by server shutdown").await
+            } else {
+                terminal(state, &id, "failed", Some(&format!("{error:#}")), None).await
+            }
         }
         .await;
         if let Err(error) = cleanup {
@@ -185,19 +233,64 @@ async fn complete(
     }
 }
 
+/// Queued builds a run offers per dispatch, lowest ordinal first.
+const WINDOW: u64 = 256;
+
+async fn window(state: &AppState, run: &str) -> Result<Vec<job::Model>> {
+    use sea_orm::sea_query::{Order, Query};
+    let queued = Query::select()
+        .column(job::Column::Id)
+        .from(job::Entity)
+        .and_where(job::Column::RunId.eq(run))
+        .and_where(job::Column::Status.eq("queued"))
+        .and_where(job::Column::Attr.not_like(format!("{}::%", crate::pipeline::jobs::JOB)))
+        .to_owned();
+    let first = Query::select()
+        .column(job_runtime::Column::Id)
+        .from(job_runtime::Entity)
+        .and_where(job_runtime::Column::Id.in_subquery(queued))
+        .order_by(job_runtime::Column::Ordinal, Order::Asc)
+        .order_by(job_runtime::Column::Id, Order::Asc)
+        .limit(WINDOW)
+        .to_owned();
+    Ok(job::Entity::find()
+        .filter(job::Column::Id.in_subquery(first))
+        .all(&state.db)
+        .await?)
+}
+
 async fn dispatch(
     state: &AppState,
     rotation: &mut Rotation,
     active: &mut HashMap<String, Active>,
     tasks: &mut JoinSet<(String, Result<()>)>,
+    interrupted: &watch::Receiver<bool>,
+    sweep: bool,
 ) -> Result<()> {
-    for (id, entry) in active.iter() {
-        let parent = run::Entity::find_by_id(&entry.run).one(&state.db).await?;
-        let runtime = job_runtime::Entity::find_by_id(id).one(&state.db).await?;
-        if parent.is_none_or(|run| run.status == "cancelled" && state.config.build.cancel_running)
-            || runtime.is_some_and(|runtime| runtime.cancel_requested)
-        {
-            let _ = entry.cancel.send(true);
+    if !active.is_empty() {
+        let parents: HashMap<String, run::Model> = run::Entity::find()
+            .filter(run::Column::Id.is_in(active.values().map(|entry| entry.run.clone())))
+            .all(&state.db)
+            .await?
+            .into_iter()
+            .map(|run| (run.id.clone(), run))
+            .collect();
+        let requested: HashSet<String> = job_runtime::Entity::find()
+            .filter(job_runtime::Column::Id.is_in(active.keys().cloned()))
+            .filter(job_runtime::Column::CancelRequested.eq(true))
+            .all(&state.db)
+            .await?
+            .into_iter()
+            .map(|runtime| runtime.id)
+            .collect();
+        for (id, entry) in active.iter() {
+            let parent = parents.get(&entry.run);
+            if parent
+                .is_none_or(|run| run.status == "cancelled" && state.config.build.cancel_running)
+                || requested.contains(id)
+            {
+                let _ = entry.cancel.send(true);
+            }
         }
     }
     let runs = run::Entity::find()
@@ -206,17 +299,29 @@ async fn dispatch(
         .order_by_asc(run::Column::Id)
         .all(&state.db)
         .await?;
-    for run in &runs {
-        finish_run(state, &run.id).await?;
+    if sweep {
+        let unfinished: HashSet<String> = job::Entity::find()
+            .select_only()
+            .column(job::Column::RunId)
+            .filter(job::Column::RunId.is_in(runs.iter().map(|run| run.id.clone())))
+            .filter(job::Column::Status.is_in(["queued", "building", "interrupted"]))
+            .distinct()
+            .into_tuple::<String>()
+            .all(&state.db)
+            .await?
+            .into_iter()
+            .collect();
+        for run in runs.iter().filter(|run| !unfinished.contains(&run.id)) {
+            finish_run(state, &run.id).await?;
+        }
     }
     if active.len() >= state.config.build.max_concurrent {
         return Ok(());
     }
-    let mut jobs = job::Entity::find()
-        .filter(job::Column::Status.eq("queued"))
-        .filter(job::Column::RunId.is_in(runs.iter().map(|run| run.id.clone())))
-        .all(&state.db)
-        .await?;
+    let mut jobs = Vec::new();
+    for run in &runs {
+        jobs.extend(window(state, &run.id).await?);
+    }
     let order: HashMap<_, _> = job_runtime::Entity::find()
         .filter(job_runtime::Column::Id.is_in(jobs.iter().map(|job| job.id.clone())))
         .all(&state.db)
@@ -234,13 +339,17 @@ async fn dispatch(
         if !claim(state, &next).await? {
             continue;
         }
+        if let Err(error) = crate::feed::append_recipe_started(state, &next).await {
+            tracing::warn!(%error, "recording a started recipe");
+        }
         let (cancel, cancelled) = watch::channel(false);
         let id = next.id.clone();
         let parent = next.run_id.clone();
         let drv = next.drv_path.clone();
         let state = state.clone();
+        let shutdown = interrupted.clone();
         let task = tasks.spawn(async move {
-            let result = execute(&state, &next, cancelled).await;
+            let result = execute(&state, &next, cancelled, shutdown).await;
             (next.id, result)
         });
         active.insert(
@@ -305,6 +414,7 @@ async fn execute(
     state: &AppState,
     job: &job::Model,
     mut cancelled: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let parent = run::Entity::find_by_id(&job.run_id)
         .one(&state.db)
@@ -352,7 +462,11 @@ async fn execute(
                 settings.timeout = settings.timeout.checked_sub(started.elapsed()).context("build timed out during preparation")?;
                 attempt_build(job, &settings, cached, &capture, cancelled.clone(), crate::attempts::Recorder::new(state, &attempt_id, &allowed)).await
             }.await;
-            crate::attempts::finish(state, &attempt_id, &result).await?;
+            if result.is_err() && *shutdown.borrow() {
+                crate::attempts::interrupt(state, &attempt_id).await?;
+            } else {
+                crate::attempts::finish(state, &attempt_id, &result).await?;
+            }
             if let Ok(result) = &result && result.status.success() {
                 roots::promote(state, &parent, job, &result.outputs).await?;
             }
@@ -384,7 +498,9 @@ async fn execute(
             .append(format!("\n[muros: {error}]\n").into_bytes())
             .await;
     }
-    crate::logs::finish(state, &id, &capture).await?;
+    if let Err(error) = crate::logs::finish(state, &id, &capture).await {
+        tracing::error!(job = %job.id, %error, "closing build log");
+    }
     match result {
         Ok(Outcome::Built(outputs, named_outputs, cached, reuse)) => {
             if reuse {
@@ -409,6 +525,9 @@ async fn execute(
         Ok(Outcome::ReusedFailure(source)) => {
             let cancelled = *cancelled.borrow();
             reuse::finish_failure(state, *source, &id, cancelled).await?;
+        }
+        Err(_) if *shutdown.borrow() => {
+            requeue(state, &job.id, "build interrupted by server shutdown").await?
         }
         Err(error) => {
             terminal(
@@ -586,9 +705,9 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
         .await?;
     if jobs
         .iter()
-        .any(|job| matches!(job.status.as_str(), "queued" | "building"))
+        .any(|job| matches!(job.status.as_str(), "queued" | "building" | "interrupted"))
     {
-        return Ok(());
+        return crate::feed::append_finished(state, id).await;
     }
     if parent.status == "building" {
         let explicit_empty = parent
@@ -596,11 +715,25 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
             .get("recipes")
             .and_then(Value::as_array)
             .is_some_and(Vec::is_empty);
+        let optional: std::collections::HashSet<String> =
+            muros::repo_config::RepoConfig::from_snapshot(parent.config.clone())
+                .ok()
+                .and_then(|config| config.jobs)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|spec| spec.optional)
+                .flat_map(|spec| {
+                    [
+                        format!("{}::{}", crate::pipeline::jobs::JOB, spec.name),
+                        format!("{}::{}", crate::pipeline::jobs::ENV, spec.name),
+                    ]
+                })
+                .collect();
         let status = if (!jobs.is_empty() || explicit_empty)
-            && jobs
-                .iter()
-                .all(|job| matches!(job.status.as_str(), "succeeded" | "cached"))
-        {
+            && jobs.iter().all(|job| {
+                matches!(job.status.as_str(), "succeeded" | "cached" | "unneeded")
+                    || optional.contains(&job.attr)
+            }) {
             "succeeded"
         } else {
             "failed"
@@ -613,8 +746,9 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
             .filter(run::Column::Status.eq("building"))
             .exec(&tx)
             .await?;
-        crate::forge::status::record(state, &tx, id, false).await?;
+        crate::feed::record_run(&tx, id).await?;
         tx.commit().await?;
+        state.feed.notify();
     }
     roots::cleanup_run(state, id).await
 }
@@ -622,6 +756,228 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dispatch_loads_a_bounded_window_of_the_lowest_ordinals() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut config = crate::config::Config::default();
+        config.state.path = directory.path().join("state");
+        config.build.gc_roots = directory.path().join("roots");
+        config.database.url = "sqlite::memory:".into();
+        if let Ok(base) = std::env::var("MUROS_TEST_FORGE_POSTGRES") {
+            use sea_orm::{ConnectionTrait, Database, Statement};
+            let admin = Database::connect(&base).await?;
+            let schema = format!("window_test_{}", uuid::Uuid::new_v4().simple());
+            admin
+                .execute(Statement::from_string(
+                    admin.get_database_backend(),
+                    format!("CREATE SCHEMA {schema}"),
+                ))
+                .await?;
+            let mut url = url::Url::parse(&base)?;
+            url.query_pairs_mut()
+                .append_pair("options", &format!("-c search_path={schema}"));
+            config.database.url = url.into();
+        }
+        let state = AppState::new(config).await?;
+        let repo = database::add_repo(&state.db, serde_json::from_value(serde_json::json!({"url":"https://example.org/team/project", "owner":"team", "name":"project"}))?, "test").await?;
+        let parent = crate::pipeline::enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        for index in 0..300i64 {
+            let id = format!("build-{index:03}");
+            let attr = if index == 0 {
+                "@job::deploy".to_owned()
+            } else {
+                format!("checks::x86_64-linux.{index}")
+            };
+            job::ActiveModel {
+                id: Set(id.clone()),
+                run_id: Set(parent.clone()),
+                attr: Set(attr),
+                system: Set("x86_64-linux".into()),
+                drv_path: Set(String::new()),
+                outputs: Set(Value::Null),
+                cache_status: Set("notBuilt".into()),
+                status: Set(if index == 1 { "succeeded" } else { "queued" }.into()),
+                builder: Set(None),
+                started_at: Set(None),
+                finished_at: Set(None),
+                log_id: Set(None),
+                error: Set(None),
+                attempts: Set(0),
+            }
+            .insert(&state.db)
+            .await?;
+            job_runtime::ActiveModel {
+                id: Set(id),
+                ordinal: Set(1000 - index),
+                cancel_requested: Set(false),
+            }
+            .insert(&state.db)
+            .await?;
+        }
+        let loaded = window(&state, &parent).await?;
+        assert_eq!(loaded.len(), WINDOW as usize);
+        let mut ids: Vec<_> = loaded.iter().map(|job| job.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids.first(),
+            Some(&"build-044"),
+            "the highest indexes have the lowest ordinals"
+        );
+        assert_eq!(ids.last(), Some(&"build-299"));
+        assert!(
+            loaded
+                .iter()
+                .all(|job| job.status == "queued" && !job.attr.starts_with("@job::"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_crash_interrupts_started_uncancellable_jobs_and_requeues_the_rest() -> Result<()> {
+        use muros::jobs::JobSpec;
+        let directory = tempfile::tempdir()?;
+        let mut config = crate::config::Config::default();
+        config.state.path = directory.path().join("state");
+        config.build.gc_roots = directory.path().join("roots");
+        config.database.url = "sqlite::memory:".into();
+        let state = AppState::new(config).await?;
+        let repo = database::add_repo(&state.db, serde_json::from_value(serde_json::json!({"url":"https://example.org/team/project", "owner":"team", "name":"project"}))?, "test").await?;
+        let parent = crate::pipeline::enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        let spec = |fields: Value| JobSpec::from_lua(&Value::Null, &fields, "x86_64-linux");
+        let plan = muros::repo_config::RepoConfig {
+            jobs: Some(vec![
+                spec(serde_json::json!({"name": "deploy", "run": "true", "cancel": false}))?,
+                spec(serde_json::json!({"name": "test", "run": "true"}))?,
+            ]),
+            ..Default::default()
+        };
+        run::Entity::update_many()
+            .col_expr(run::Column::Status, Expr::value("building"))
+            .col_expr(run::Column::Config, Expr::value(plan.snapshot()?))
+            .exec(&state.db)
+            .await?;
+        for name in ["deploy", "test"] {
+            job::ActiveModel {
+                id: Set(name.into()),
+                run_id: Set(parent.clone()),
+                attr: Set(format!("@job::{name}")),
+                system: Set("x86_64-linux".into()),
+                drv_path: Set(String::new()),
+                outputs: Set(Value::Null),
+                cache_status: Set("notBuilt".into()),
+                status: Set("building".into()),
+                builder: Set(Some("worker".into())),
+                started_at: Set(Some(database::now())),
+                finished_at: Set(None),
+                log_id: Set(None),
+                error: Set(None),
+                attempts: Set(0),
+            }
+            .insert(&state.db)
+            .await?;
+        }
+        recover(&state).await?;
+        let status = |id: &'static str| {
+            let db = state.db.clone();
+            async move {
+                job::Entity::find_by_id(id)
+                    .one(&db)
+                    .await
+                    .map(|row| row.unwrap())
+            }
+        };
+        let deploy = status("deploy").await?;
+        assert_eq!(deploy.status, "interrupted");
+        assert!(deploy.error.unwrap().contains("check its effects"));
+        assert_eq!(status("test").await?.status, "queued");
+        let run = run::Entity::find_by_id(&parent)
+            .one(&state.db)
+            .await?
+            .unwrap();
+        assert_eq!(run.status, "building");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_builds_requeue_until_the_crash_loop_guard() -> Result<()> {
+        use crate::database::entities::build_attempt;
+        let directory = tempfile::tempdir()?;
+        let mut config = crate::config::Config::default();
+        config.state.path = directory.path().join("state");
+        config.build.gc_roots = directory.path().join("roots");
+        config.database.url = "sqlite::memory:".into();
+        let state = AppState::new(config).await?;
+        let repo = database::add_repo(&state.db, serde_json::from_value(serde_json::json!({"url":"https://example.org/team/project", "owner":"team", "name":"project"}))?, "test").await?;
+        let parent = crate::pipeline::enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        run::Entity::update_many()
+            .col_expr(run::Column::Status, Expr::value("building"))
+            .exec(&state.db)
+            .await?;
+        job::ActiveModel {
+            id: Set("job".into()),
+            run_id: Set(parent.clone()),
+            attr: Set("job".into()),
+            system: Set("x86_64-linux".into()),
+            drv_path: Set(format!("/nix/store/{}-job.drv", "0".repeat(32))),
+            outputs: Set(Value::Null),
+            cache_status: Set("notBuilt".into()),
+            status: Set("building".into()),
+            builder: Set(Some("worker".into())),
+            started_at: Set(Some(database::now())),
+            finished_at: Set(None),
+            log_id: Set(None),
+            error: Set(None),
+            attempts: Set(1),
+        }
+        .insert(&state.db)
+        .await?;
+        for round in 1..=3 {
+            build_attempt::ActiveModel {
+                id: Set(format!("attempt-{round}")),
+                job_id: Set("job".into()),
+                log_id: Set("log".into()),
+                ordinal: Set(round),
+                mode: Set("build".into()),
+                status: Set("running".into()),
+                started_at: Set(database::now()),
+                finished_at: Set(None),
+                dispatch: Set(Value::Null),
+                observations_complete: Set(false),
+                error: Set(None),
+            }
+            .insert(&state.db)
+            .await?;
+            recover(&state).await?;
+            let job = job::Entity::find_by_id("job")
+                .one(&state.db)
+                .await?
+                .unwrap();
+            if round < 3 {
+                assert_eq!(job.status, "queued", "round {round}");
+                assert!(job.builder.is_none() && job.started_at.is_none());
+                job::Entity::update_many()
+                    .col_expr(job::Column::Status, Expr::value("building"))
+                    .exec(&state.db)
+                    .await?;
+            } else {
+                assert_eq!(job.status, "failed");
+                assert!(job.error.unwrap().contains("interrupted 3 times"));
+            }
+        }
+        let run = run::Entity::find_by_id(&parent)
+            .one(&state.db)
+            .await?
+            .unwrap();
+        assert_eq!(run.status, "building");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn panicked_workers_release_slots_close_logs_and_do_not_lose_other_completions()
@@ -691,7 +1047,7 @@ mod tests {
             );
         }
         while let Some(result) = tasks.join_next().await {
-            complete(&state, &mut active, result).await;
+            complete(&state, &mut active, result, false).await;
         }
         assert!(active.is_empty());
         for id in ["panic", "other"] {

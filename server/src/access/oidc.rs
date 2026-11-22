@@ -38,6 +38,94 @@ type Client = CoreClient<
     EndpointMaybeSet,
     EndpointMaybeSet,
 >;
+
+const METADATA_SECONDS: u64 = 600;
+const LOGINS_PER_CLIENT: usize = 20;
+const TRACKED_CLIENTS: usize = 100_000;
+
+pub(crate) struct OidcState {
+    metadata: tokio::sync::Mutex<Option<(std::time::Instant, CoreProviderMetadata)>>,
+    clients: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, Vec<i64>>>,
+    pub(crate) callbacks: tokio::sync::Semaphore,
+}
+
+impl Default for OidcState {
+    fn default() -> Self {
+        Self {
+            metadata: tokio::sync::Mutex::new(None),
+            clients: std::sync::Mutex::new(std::collections::HashMap::new()),
+            callbacks: tokio::sync::Semaphore::new(8),
+        }
+    }
+}
+
+impl OidcState {
+    fn admit(&self, client: Option<std::net::IpAddr>, now: i64) -> bool {
+        let Some(client) = client else {
+            return true;
+        };
+        let Ok(mut clients) = self.clients.lock() else {
+            return false;
+        };
+        let horizon = now - LOGIN_SECONDS * 1000;
+        if clients.len() >= TRACKED_CLIENTS {
+            clients.retain(|_, logins| {
+                logins.retain(|started| *started > horizon);
+                !logins.is_empty()
+            });
+            if clients.len() >= TRACKED_CLIENTS {
+                return false;
+            }
+        }
+        let logins = clients.entry(client).or_default();
+        logins.retain(|started| *started > horizon);
+        if logins.len() >= LOGINS_PER_CLIENT {
+            return false;
+        }
+        logins.push(now);
+        true
+    }
+
+    /// Frees the oldest outstanding login of a client once one of its logins finished.
+    fn release(&self, client: Option<std::net::IpAddr>) {
+        let (Some(client), Ok(mut clients)) = (client, self.clients.lock()) else {
+            return;
+        };
+        if let Some(logins) = clients.get_mut(&client) {
+            if !logins.is_empty() {
+                logins.remove(0);
+            }
+            if logins.is_empty() {
+                clients.remove(&client);
+            }
+        }
+    }
+}
+
+/// The browser's address: the socket peer, or behind a trusted proxy the nearest
+/// `X-Forwarded-For` address that is not itself a trusted proxy.
+pub(crate) fn client_address(
+    trusted: &[std::net::IpAddr],
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Option<std::net::IpAddr> {
+    let peer = peer?;
+    if !trusted.contains(&peer) {
+        return Some(peer);
+    }
+    let forwarded: Vec<std::net::IpAddr> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|address| address.trim().parse().ok())
+        .collect();
+    forwarded
+        .into_iter()
+        .rev()
+        .find(|address| !trusted.contains(address))
+        .or(Some(peer))
+}
 type ClaimsToken = IdToken<
     ExtraClaims,
     CoreGenderClaim,
@@ -105,7 +193,7 @@ impl Transport {
     }
 }
 
-async fn client(state: &AppState) -> Result<(Client, Transport), ApiError> {
+async fn client(state: &AppState, refresh: bool) -> Result<(Client, Transport), ApiError> {
     let config = state.config.auth.oidc.as_ref().ok_or(ApiError::NotFound)?;
     let mut secret = String::new();
     tokio::fs::File::open(&config.client_secret_file)
@@ -127,10 +215,25 @@ async fn client(state: &AppState) -> Result<(Client, Transport), ApiError> {
             .build()
             .map_err(|_| ApiError::Unavailable)?,
     );
-    let issuer = IssuerUrl::new(config.issuer.clone()).map_err(|_| ApiError::Unavailable)?;
-    let metadata = CoreProviderMetadata::discover_async(issuer, &transport)
-        .await
-        .map_err(|_| ApiError::Unavailable)?;
+    let metadata = {
+        let mut cached = state.oidc.metadata.lock().await;
+        match cached.as_ref() {
+            Some((fetched, metadata))
+                if !refresh && fetched.elapsed() < Duration::from_secs(METADATA_SECONDS) =>
+            {
+                metadata.clone()
+            }
+            _ => {
+                let issuer =
+                    IssuerUrl::new(config.issuer.clone()).map_err(|_| ApiError::Unavailable)?;
+                let metadata = CoreProviderMetadata::discover_async(issuer, &transport)
+                    .await
+                    .map_err(|_| ApiError::Unavailable)?;
+                *cached = Some((std::time::Instant::now(), metadata.clone()));
+                metadata
+            }
+        }
+    };
     for endpoint in [
         metadata.authorization_endpoint().url(),
         metadata
@@ -176,7 +279,20 @@ pub(super) async fn login(
         .oidc_limit
         .try_acquire()
         .map_err(|_| ApiError::TooManyRequests)?;
-    let (client, _) = client(state).await?;
+    let trusted = state
+        .config
+        .auth
+        .oidc
+        .as_ref()
+        .map(|oidc| oidc.trusted_proxies.as_slice())
+        .unwrap_or_default();
+    if !state.oidc.admit(
+        client_address(trusted, identity.peer, headers),
+        database::now(),
+    ) {
+        return Err(ApiError::TooManyRequests);
+    }
+    let (client, _) = client(state, false).await?;
     let browser = sessions::random()?;
     let csrf = sessions::random()?;
     let nonce = sessions::random()?;
@@ -234,12 +350,14 @@ pub(super) struct Callback {
 
 pub(super) async fn callback(
     State(state): State<AppState>,
+    identity: Identity,
     headers: HeaderMap,
     Query(query): Query<Callback>,
 ) -> Result<Response, ApiError> {
     let config = state.config.auth.oidc.as_ref().ok_or(ApiError::NotFound)?;
     let _permit = state
-        .oidc_limit
+        .oidc
+        .callbacks
         .try_acquire()
         .map_err(|_| ApiError::TooManyRequests)?;
     let browser = sessions::read_cookie(&headers, cookie_name(&state))?.ok_or_else(failure)?;
@@ -264,6 +382,11 @@ pub(super) async fn callback(
     if deleted.rows_affected != 1 {
         return Err(failure());
     }
+    state.oidc.release(client_address(
+        &config.trusted_proxies,
+        identity.peer,
+        &headers,
+    ));
     if query.error.is_some() || query.iss.as_ref().is_some_and(|iss| iss != &config.issuer) {
         return Err(failure());
     }
@@ -273,7 +396,7 @@ pub(super) async fn callback(
             .filter(|code| !code.is_empty() && code.len() <= 8192)
             .ok_or_else(failure)?,
     );
-    let (client, transport) = client(&state).await?;
+    let (mut client, transport) = client(&state, false).await?;
     let tokens = client
         .exchange_code(code.clone())
         .map_err(|_| failure())?
@@ -287,6 +410,9 @@ pub(super) async fn callback(
         .to_string()
         .parse()
         .map_err(|_| failure())?;
+    if token.signing_key(&client.id_token_verifier()).is_err() {
+        client = self::client(&state, true).await?.0;
+    }
     let verifier = client
         .id_token_verifier()
         .set_issue_time_verifier_fn(|time| {
@@ -372,4 +498,49 @@ pub(super) async fn callback(
         sessions::cookie(&state, cookie_name(&state), String::new(), 0)?,
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outstanding_logins_are_capped_per_client_and_expire() {
+        let limiter = OidcState::default();
+        let client = "192.0.2.1".parse().ok();
+        for _ in 0..LOGINS_PER_CLIENT {
+            assert!(limiter.admit(client, 1000));
+        }
+        assert!(!limiter.admit(client, 1000));
+        assert!(limiter.admit("192.0.2.2".parse().ok(), 1000));
+        assert!(limiter.admit(None, 1000));
+        assert!(limiter.admit(client, 1000 + LOGIN_SECONDS * 1000 + 1));
+        let busy = "192.0.2.3".parse().ok();
+        for _ in 0..LOGINS_PER_CLIENT {
+            assert!(limiter.admit(busy, 2000));
+        }
+        assert!(!limiter.admit(busy, 2000));
+        limiter.release(busy);
+        assert!(limiter.admit(busy, 2000), "a finished login frees its slot");
+    }
+
+    #[test]
+    fn forwarded_addresses_count_only_behind_trusted_proxies() {
+        let proxy: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            "203.0.113.9, 198.51.100.7".parse().unwrap(),
+        );
+        headers.append("x-forwarded-for", "10.0.0.1".parse().unwrap());
+        let browser = "198.51.100.7".parse().ok();
+        assert_eq!(client_address(&[proxy], Some(proxy), &headers), browser);
+        let direct = "192.0.2.5".parse().ok();
+        assert_eq!(client_address(&[proxy], direct, &headers), direct);
+        assert_eq!(client_address(&[], Some(proxy), &headers), Some(proxy));
+        assert_eq!(
+            client_address(&[proxy], Some(proxy), &HeaderMap::new()),
+            Some(proxy)
+        );
+    }
 }

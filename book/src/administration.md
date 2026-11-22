@@ -5,7 +5,9 @@
 Use `services.murosd.settings` for TOML values and `services.murosd.credentials`
 for runtime `LoadCredential` sources. `database.createLocally = true` provisions
 a local PostgreSQL database and owner named `murosd`, authenticated over its Unix
-socket. Otherwise the module uses SQLite under the state directory.
+socket. Otherwise the module uses SQLite under the state directory, in WAL mode
+with one writing connection and four read-only ones for pages and listings, so
+heavy browsing does not hold up the scheduler.
 
 The service runs as `murosd`, with a private runtime directory, restricted writes,
 private temporary files, no capabilities and delegated memory control. It needs
@@ -69,11 +71,74 @@ is not automatically a repository-fetch key.
 - Forge status delivery is a separate state from the build result. Wait for its
   acknowledgement before deleting a repository if the forge must see cancellation.
 
-Builds have overall and silence deadlines. Evaluation timeout/OOM, interrupted
-evaluation and interrupted builds become failures, rather than an unbounded
-automatic restart loop. Eligible transport failures receive one build retry;
-ordinary failed derivations do not. Publication and forge delivery retry from
+Builds have overall and silence deadlines. Evaluation timeout and OOM become
+failures. A server stop or crash does not: evaluations it interrupts return to
+the queue and are evaluated again, and builds it interrupts record an
+`interrupted` attempt and are queued again, so a deploy leaves runs pending
+rather than red. A job interrupted three times fails instead of looping.
+`build.shutdown-grace` (default `0s`) lets running builds finish before a stop
+kills them. The NixOS module sets the unit's `TimeoutStopSec` to the grace plus 30
+seconds; elsewhere keep the grace below it. Eligible transport failures receive one build retry;
+ordinary failed derivations do not. A cached output that cannot be downloaded
+gets one more attempt that tries the cache again and otherwise builds it on a
+worker. Publication and forge delivery retry from
 their durable queues independently.
+
+## Job secrets
+
+On NixOS set `services.murosd.secretsKeyFile` to a runtime file holding 32
+random bytes as hex or base64; the module passes it to murosd as the systemd
+credential `secrets-key` and points `secrets.key-file` at it. Elsewhere set
+`secrets.key-file` to such a file yourself. Secrets are
+encrypted with ChaCha20-Poly1305, bound to their name and scope, and never
+returned by the API.
+
+```sh
+printf %s "$TOKEN" | muros secret set DEPLOY_KEY --repo team/project --ref main --ref 'v*'
+muros secret list --repo team/project
+muros builder policy builder-1 --trusted --label kvm
+```
+
+A secret is global or belongs to one repository, and a repository secret
+shadows a global one with the same name. `--ref` patterns name the branches and
+tags that may use it (a tag build matches its tag, not the branch it is on);
+with none, nothing may. Only workers marked `--trusted`
+receive secrets. Administrators can also set and delete global secrets on the
+Settings page and repository secrets on a repository's Rules page, or on the
+server with `murosadm secret set|list|rm`, which reads the value from standard
+input.
+
+A repository publishes only to the server's `publish.default-cache` until a
+server administrator lists the binary caches it may use, on its Rules page,
+with `muros repo caches`, or with `PUT /api/v1/repos/{owner}/{name}/caches`;
+`DELETE` on the same path returns it to the default cache.
+
+## Retention
+
+An hourly pass deletes history so the database and `state/logs` stay bounded.
+`[retention]` controls it:
+
+- `run-age` (default `90d`): finished runs older than this are deleted with
+  their jobs, attempts, observations, manifests and finished publications.
+  `0s` disables run deletion.
+- `runs-per-repo` (default 50): the newest runs of each repository are kept
+  whatever their age.
+- The newest run of each branch, active runs and runs whose outputs back
+  current latest-good roots are never deleted.
+- `orphans` (default `true`): logs that no run, job, attempt or reused failure
+  refers to are deleted, including the old logs left behind by a restart.
+  A log is only removed once it is sealed, so live logs are safe.
+- `feed-age` (default `14d`): [event feed](reference.md#event-feed) entries
+  older than this are deleted, except the newest one, so cursors keep working.
+- `artifact-age` (default `30d`): the artifacts of CI jobs in runs that
+  finished longer ago are deleted, even when the run itself is kept. Job
+  outputs stay. `0s` keeps artifacts as long as their run.
+
+`[artifacts]` bounds what jobs store: `max-size` (default `2GiB`) per artifact
+and `max-run-size` (default `10GiB`) for all artifacts of one run. A job that
+exceeds either fails.
+
+`murosadm gc --dry-run` prints what a pass would delete; `murosadm gc` runs one.
 
 ## Diagnostics
 

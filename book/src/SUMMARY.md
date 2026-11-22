@@ -1,12 +1,15 @@
 # Summary
 
 - [Muros](index.md)
+- [Project status](status.md)
 - [First remote build](tutorial.md)
 - [Administration](administration.md)
   - [Worker enrollment](workers.md)
   - [Authentication](authentication.md)
   - [Publishing and retention](publishing.md)
+  - [Integrations](integrations.md)
   - [Forges](forges.md)
+  - [Moving from Gitea Actions](cutover.md)
   - [Importing state](migration.md)
 - [Reference](reference.md)
   - [Server configuration](configuration.md)

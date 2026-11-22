@@ -77,6 +77,9 @@ pub fn command(drv: &str, settings: &BuildSettings, substitute_only: bool) -> Re
             "extra-platforms",
             "",
         ]);
+    if !substitute_only {
+        command.arg("--fallback");
+    }
     if !settings.extra_substituters.is_empty() {
         command.args([
             "--option",
@@ -88,13 +91,7 @@ pub fn command(drv: &str, settings: &BuildSettings, substitute_only: bool) -> Re
         ensure!(root.is_absolute(), "build root must be absolute");
         command.arg("--out-link").arg(root);
     }
-    command
-        .arg(format!("{drv}^*"))
-        .env("NIX_REMOTE", "daemon")
-        .env(
-            "NIX_SSHOPTS",
-            "-F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oIdentitiesOnly=yes",
-        );
+    command.arg(format!("{drv}^*")).env("NIX_REMOTE", "daemon");
     Ok(command)
 }
 
@@ -220,13 +217,13 @@ async fn run_inner(
                 }
             };
             if let Some(bytes) = bytes {
-                silent = Instant::now() + settings.max_silent_time;
                 tokio::select! {
                     biased;
                     _ = cancelled.changed() => anyhow::bail!("build cancelled"),
                     _ = tokio::time::sleep_until(deadline) => anyhow::bail!("build timed out"),
                     result = events.send(bytes) => result.context("build log receiver closed")?,
                 }
+                silent = Instant::now() + settings.max_silent_time;
             }
         }
         let status = status.context("build did not exit")?;
@@ -308,6 +305,7 @@ mod tests {
                     }
                 ]));
             assert_eq!(args.last().unwrap(), &format!("{DRV}^*"));
+            assert_eq!(args.iter().any(|arg| arg == "--fallback"), !substitute_only);
         }
         assert!(command("/tmp/test.drv", &settings(), false).is_err());
         Ok(())
@@ -427,6 +425,30 @@ mod tests {
             };
             assert!(error.to_string().contains("timed out"), "{error}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_log_consumer_does_not_count_as_build_silence() -> Result<()> {
+        let (_cancel, receiver) = watch::channel(false);
+        let mut settings = settings();
+        settings.max_silent_time = Duration::from_millis(150);
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            &format!(
+                "for i in 1 2 3 4 5 6; do printf tick >&2; sleep 0.05; done; printf '%s\\n' '[{{\"outputs\":{{\"out\":\"{OUT}\"}}}}]'"
+            ),
+        ]);
+        let (sender, mut logs) = mpsc::channel(1);
+        let drain = tokio::spawn(async move {
+            while logs.recv().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let result = run(command, &settings, sender, receiver).await?;
+        drain.await?;
+        assert!(result.status.success());
         Ok(())
     }
 

@@ -35,7 +35,7 @@ DOM assertions as complete visual acceptance.
 | `test-oidc-postgres`, `test-oidc` | Signed protocol and real Kanidm/TLS/browser flows |
 | `test-ui`, `test-ui-postgres` | Browser pages, controls and narrow layouts |
 | `test-forge`, `test-forge-postgres` | Hook/status protocol, faults and concurrency |
-| `test-forge-browser`, `test-forge-status-browser` | Badges and delivery UI captures |
+| `test-forge-browser` | Badge captures in Chromium |
 | `test-forge-vm` | Actual Gitea pushes, remote builds, statuses and crash recovery |
 | `test-import`, `test-import-postgres` | Snapshot validation, conflicts, executable imports |
 | `test-import-vm` | Imported SQLite/PostgreSQL state, exact SCP fetch and remote build |
@@ -52,7 +52,7 @@ from `MUROS_TEST_SHELL` supplied by the dev shell.
 flake's `book` package/check builds it in a clean Nix environment. CI invokes
 the underlying tools directly because hosted runners need not have Oslo.
 
-See `IMPLEMENTATION.md` for accepted commands, logs and exact limitations.
+See the [status page](status.md) for what is implemented and its limits.
 Live deployment and actual self-hosted CI are independent acceptance requirements;
 do not infer them from a passing local unit suite.
 

@@ -52,6 +52,9 @@ impl Fixture {
         let secret = root.path().join("secret");
         std::fs::write(&secret, [42; 32])?;
         config.token.hs256_secret_file = Some(secret);
+        let secrets = root.path().join("secrets-key");
+        std::fs::write(&secrets, "ab".repeat(32))?;
+        config.secrets.key_file = Some(secrets);
         config.auth.proxy = Some(Proxy {
             header: "x-user".into(),
             groups_header: "x-groups".into(),
@@ -415,6 +418,107 @@ async fn form_controls_use_the_existing_restart_and_builder_services() -> Result
 }
 
 #[tokio::test]
+async fn secrets_and_cache_allowlists_are_managed_from_the_pages() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let (cookie, csrf) = fixture.session().await?;
+    let headers = [
+        ("x-user", "alice"),
+        ("x-groups", "admin"),
+        ("cookie", cookie.as_str()),
+        ("origin", "http://localhost:8090"),
+    ];
+    let session = (&fixture, &headers[..], csrf.as_str());
+    let fields = [
+        ("name", "DEPLOY_KEY"),
+        ("value", "hunter2-value"),
+        ("refs", "main, v*"),
+    ];
+    assert_eq!(
+        post(session, "/actions/repos/team/project/secrets", &fields).await?,
+        StatusCode::SEE_OTHER
+    );
+    let fields = [("name", "SHARED"), ("value", "global-value"), ("refs", "")];
+    assert_eq!(
+        post(session, "/actions/secrets", &fields).await?,
+        StatusCode::SEE_OTHER
+    );
+    let fields = [("name", "lower"), ("value", "x"), ("refs", "")];
+    assert_eq!(
+        post(session, "/actions/secrets", &fields).await?,
+        StatusCode::BAD_REQUEST
+    );
+    let fields = [("caches", "main, staging")];
+    assert_eq!(
+        post(session, "/actions/repos/team/project/caches", &fields).await?,
+        StatusCode::SEE_OTHER
+    );
+
+    let rules = body(
+        fixture
+            .request("GET", "/repos/team/project/settings", &headers, &[])
+            .await?,
+    )
+    .await?;
+    assert!(
+        rules.contains("<code>DEPLOY_KEY</code>") && rules.contains("main, v*"),
+        "{rules}"
+    );
+    assert!(!rules.contains("hunter2-value"));
+    assert!(rules.contains("Publishing is limited to: <code>main, staging</code>"));
+    let settings = body(fixture.request("GET", "/settings", &headers, &[]).await?).await?;
+    assert!(
+        settings.contains("<code>SHARED</code>") && settings.contains("none (no ref may use it)")
+    );
+    assert!(!settings.contains("global-value"));
+
+    let delete = "/actions/repos/team/project/secrets/DEPLOY_KEY/delete";
+    assert_eq!(post(session, delete, &[]).await?, StatusCode::SEE_OTHER);
+    assert_eq!(
+        post(session, "/actions/secrets/SHARED/delete", &[]).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(session, "/actions/secrets/SHARED/delete", &[]).await?,
+        StatusCode::NOT_FOUND
+    );
+    let clear = "/actions/repos/team/project/caches/clear";
+    assert_eq!(post(session, clear, &[]).await?, StatusCode::SEE_OTHER);
+    let rules = body(
+        fixture
+            .request("GET", "/repos/team/project/settings", &headers, &[])
+            .await?,
+    )
+    .await?;
+    assert!(
+        rules.contains("No repository secrets.")
+            && rules.contains("limited to the server default cache <code>packages</code>")
+    );
+
+    let anonymous = body(
+        fixture
+            .request("GET", "/repos/team/project/settings", &[], &[])
+            .await?,
+    )
+    .await?;
+    assert!(!anonymous.contains("Job secrets"));
+    Ok(())
+}
+
+/// Posts a form with the session's CSRF token and returns the status.
+async fn post(
+    (fixture, headers, csrf): (&Fixture, &[(&str, &str)], &str),
+    path: &str,
+    fields: &[(&str, &str)],
+) -> Result<StatusCode> {
+    let mut fields = fields.to_vec();
+    fields.push(("csrf", csrf));
+    Ok(fixture
+        .request("POST", path, headers, &fields)
+        .await?
+        .status())
+}
+
+#[tokio::test]
 async fn tokens_are_scoped_not_stored_and_revocable() -> Result<()> {
     let fixture = Fixture::new().await?;
     let (cookie, csrf) = fixture.session().await?;
@@ -574,74 +678,254 @@ async fn browser_ui() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires the Nix shell Chromium and Python runtimes"]
-async fn hive_parity() -> Result<()> {
-    let mut fixture = Fixture::new().await?;
-    let source = fixture._root.path().join("trigger-source");
-    std::fs::create_dir(&source)?;
-    for args in [
-        vec!["init", "-b", "main"],
-        vec![
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.test",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "test:trigger source",
-        ],
-    ] {
-        let status = muros::git::Git::default()
-            .command()
-            .arg("-C")
-            .arg(&source)
-            .args(args)
-            .status()
-            .await?;
-        anyhow::ensure!(status.success(), "trigger source setup failed");
-    }
-    use sea_orm::{ColumnTrait, QueryFilter, sea_query::Expr};
-    database::entities::repo::Entity::update_many()
-        .col_expr(
-            database::entities::repo::Column::Url,
-            Expr::value(url::Url::from_directory_path(&source).unwrap().to_string()),
-        )
-        .filter(database::entities::repo::Column::Owner.eq("team"))
-        .exec(&fixture.state.db)
+async fn declared_inputs_offer_a_run_form_that_rejects_unknown_fields() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let repo = database::find_repo(&fixture.state.db, "team", "project")
+        .await?
+        .unwrap();
+    let mut record = muros_server::rules::settings(&fixture.state, &repo).await?;
+    let config = muros::repo_config::RepoConfig {
+        inputs: Some(vec![
+            muros::schedule::Input {
+                name: "seconds".into(),
+                default: Some("600".into()),
+                description: "fuzz <time>".into(),
+            },
+            muros::schedule::Input {
+                name: "target".into(),
+                default: None,
+                description: String::new(),
+            },
+        ]),
+        ..Default::default()
+    };
+    record.resolved = Some(config.snapshot()?);
+    muros_server::rules::save(&fixture.state, record).await?;
+    let (cookie, csrf) = fixture.session().await?;
+    let headers = [
+        ("x-user", "alice"),
+        ("x-groups", "admin"),
+        ("cookie", cookie.as_str()),
+        ("origin", "http://localhost:8090"),
+    ];
+    let text = body(
+        fixture
+            .request("GET", "/repos/team/project", &headers, &[])
+            .await?,
+    )
+    .await?;
+    assert!(text.contains("Run with inputs"), "{text}");
+    assert!(text.contains("name=\"input.seconds\" value=\"600\""));
+    assert!(text.contains("name=\"input.target\" value=\"\" required"));
+    assert!(text.contains("fuzz &#60;time&#62;"));
+    let public = body(
+        fixture
+            .request("GET", "/repos/team/project", &[], &[])
+            .await?,
+    )
+    .await?;
+    assert!(!public.contains("Run with inputs"));
+    let path = "/actions/repos/team/project/dispatch";
+    let response = fixture
+        .request("POST", path, &headers, &[("csrf", &csrf), ("other", "x")])
         .await?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let key = fixture._root.path().join("builder-key");
-    std::fs::write(&key, "fixture-key")?;
-    let config = Arc::make_mut(&mut fixture.state.config);
-    config.api_endpoint = "http://127.0.0.1:18091/".parse()?;
-    config.auth.proxy.as_mut().unwrap().header = "X-Forwarded-Preferred-Username".into();
-    config.auth.proxy.as_mut().unwrap().groups_header = "X-Forwarded-Groups".into();
-    config.build.ssh_key_file = Some(key);
-    let app = router(fixture.state.clone());
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = fixture
+        .request(
+            "POST",
+            path,
+            &headers,
+            &[("csrf", "wrong"), ("input.target", "x")],
         )
-        .await
-    });
-    let result = tokio::process::Command::new(std::env::var("MUROS_TEST_NODE")?)
-        .arg("../tests/hive-parity.cjs")
-        .env("CI_API", format!("http://{address}"))
-        .env("CI_DATABASE", fixture._root.path().join("ui.db"))
-        .env(
-            "CI_TRIGGER_HEAD",
-            muros::git::Git::default().head(&source).await?,
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_jobs_offer_restart_while_their_run_is_open() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let mut parent: run::ActiveModel = run::Entity::find_by_id("run")
+        .one(&fixture.state.db)
+        .await?
+        .unwrap()
+        .into();
+    parent.status = Set("building".into());
+    parent.finished_at = Set(None);
+    parent.update(&fixture.state.db).await?;
+    let (cookie, _) = fixture.session().await?;
+    let headers = [
+        ("x-user", "alice"),
+        ("x-groups", "admin"),
+        ("cookie", cookie.as_str()),
+    ];
+    let form = "/actions/jobs/job/restart";
+    let page = body(fixture.request("GET", "/runs/run", &headers, &[]).await?).await?;
+    assert!(!page.contains(form), "{page}");
+    let mut row: job::ActiveModel = job::Entity::find_by_id("job")
+        .one(&fixture.state.db)
+        .await?
+        .unwrap()
+        .into();
+    row.attr = Set("@job::deploy".into());
+    row.status = Set("interrupted".into());
+    row.update(&fixture.state.db).await?;
+    let page = body(fixture.request("GET", "/runs/run", &headers, &[]).await?).await?;
+    assert!(page.contains(form), "{page}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn ci_jobs_list_link_and_serve_named_artifacts() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let mut row: job::ActiveModel = job::Entity::find_by_id("job")
+        .one(&fixture.state.db)
+        .await?
+        .unwrap()
+        .into();
+    row.attr = Set("@job::deploy".into());
+    row.update(&fixture.state.db).await?;
+    let missing = fixture
+        .request("GET", "/api/v1/jobs/job/artifacts", &[], &[])
+        .await?;
+    assert_eq!(body(missing).await?, "[]");
+    let archive = muros_server::ci::artifact_file(&fixture.state, "run", "deploy", "dist");
+    let directory = archive.parent().unwrap();
+    std::fs::create_dir_all(directory)?;
+    std::fs::write(&archive, vec![7u8; 2048])?;
+    std::fs::write(
+        directory.join("index.json"),
+        r#"[{"name":"dist","size":2048,"files":1,"nix_linked":["./bin/app"]},{"name":"gone","size":1}]"#,
+    )?;
+    let listed: serde_json::Value = serde_json::from_str(
+        &body(
+            fixture
+                .request("GET", "/api/v1/jobs/job/artifacts", &[], &[])
+                .await?,
         )
-        .kill_on_drop(true)
-        .status()
-        .await;
-    server.abort();
-    let _ = server.await;
-    assert!(result?.success(), "original Hive parity checks failed");
+        .await?,
+    )?;
+    assert_eq!(
+        listed,
+        json!([{"name": "dist", "size": 2048, "files": 1, "nix_linked": ["./bin/app"]}])
+    );
+    let download = fixture
+        .request("GET", "/api/v1/jobs/job/artifacts/dist", &[], &[])
+        .await?;
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        download.headers()["content-disposition"],
+        "attachment; filename=\"dist.tar\""
+    );
+    assert_eq!(body(download).await?.len(), 2048);
+    for name in ["gone", "index", "..", "deploy"] {
+        let path = format!("/api/v1/jobs/job/artifacts/{name}");
+        let response = fixture.request("GET", &path, &[], &[]).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{name}");
+    }
+    let page = body(fixture.request("GET", "/runs/run", &[], &[]).await?).await?;
+    assert!(
+        page.contains("href=\"/api/v1/jobs/job/artifacts/dist\" download>dist</a> (2.0 KiB)"),
+        "{page}"
+    );
+    assert!(page.contains("./bin/app\">nix-linked</span>"), "{page}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pages_and_listings_stay_fast_with_100_000_runs() -> Result<()> {
+    use sea_orm::{EntityTrait, TransactionTrait};
+    let fixture = Fixture::new().await?;
+    let repo = database::find_repo(&fixture.state.db, "team", "project")
+        .await?
+        .unwrap();
+    let now = database::now();
+    for batch in 0..100 {
+        let transaction = fixture.state.db.begin().await?;
+        run::Entity::insert_many((0..1000).map(|index| {
+            let number = batch * 1000 + index;
+            run::ActiveModel {
+                id: Set(format!("bulk-{number:06}")),
+                repo_id: Set(repo.id.clone()),
+                branch: Set(format!("branch-{}", number % 50)),
+                commit: Set(format!("{number:040x}")),
+                tree_hash: Set(None),
+                status: Set("succeeded".into()),
+                created_at: Set(now - i64::from(number)),
+                started_at: Set(None),
+                finished_at: Set(Some(now)),
+                eval_log_id: Set(None),
+                config: Set(json!({})),
+                error: Set(None),
+            }
+        }))
+        .exec(&transaction)
+        .await?;
+        transaction.commit().await?;
+    }
+    for path in [
+        "/",
+        "/repos/team/project",
+        "/api/v1/runs",
+        "/api/v1/repos/team/project/runs",
+    ] {
+        let started = std::time::Instant::now();
+        let response = fixture.request("GET", path, &[], &[]).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{path} took {elapsed:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_foreign_cookies_neither_break_pages_nor_sign_in() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let junk = "=; broken; tracker=a=b=c; %zz=%zz; theme=\"unterminated";
+    let response = fixture
+        .request("GET", "/", &[("cookie", junk)], &[])
+        .await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a public page ignores foreign cookies"
+    );
+    assert!(body(response).await?.contains("team/project"));
+    let response = fixture
+        .request(
+            "GET",
+            "/",
+            &[("cookie", junk), ("x-user", "alice"), ("x-groups", "admin")],
+            &[],
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = response.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookies = format!("{junk}; {session}");
+    let response = fixture
+        .request(
+            "GET",
+            "/settings",
+            &[
+                ("cookie", &cookies),
+                ("x-user", "alice"),
+                ("x-groups", "admin"),
+            ],
+            &[],
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        body(response).await?.contains("API tokens"),
+        "the session survives junk around it"
+    );
     Ok(())
 }

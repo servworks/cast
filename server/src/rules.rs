@@ -1,7 +1,12 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use muros::{git::References, recipes::RunContext, repo_config::RepoConfig, triggers::Mode};
+use muros::{
+    git::{Changes, References},
+    recipes::RunContext,
+    repo_config::RepoConfig,
+    triggers::Mode,
+};
 use sea_orm::{ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +28,26 @@ pub struct Event {
     pub policy_commit: String,
     pub fallback: Value,
     pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub changed_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<muros::recipes::Change>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+}
+
+impl Event {
+    pub fn trusted(&self) -> bool {
+        self.change.as_ref().is_none_or(|change| change.trusted)
+    }
+}
+
+pub async fn trusted(state: &AppState, run: &str) -> Result<bool> {
+    Ok(event(state, run).await?.is_none_or(|event| event.trusted()))
 }
 
 pub struct Candidate {
@@ -129,31 +154,55 @@ async fn resolve_inner(state: &AppState, repository: &repo::Model) -> Result<Res
         muros::git::Git::default()
             .checkout(local.as_str(), head, &tree)
             .await?;
+        let mut transient = false;
         let loaded = async {
             let has_file = configuration_file(&tree)?;
             let config = if has_file {
-                let context = RunContext {
-                    branch: repository.default_branch.clone(),
-                    default_branch: repository.default_branch.clone(),
-                    commit: head.clone(),
-                    changed_files: git.changed_files(&tree).await?,
-                    event: "policy".into(),
-                    ..Default::default()
-                };
-                crate::recipes::load(
-                    &tree,
-                    context,
-                    state.config.lua.clone(),
-                    &std::env::current_exe()?,
-                )
-                .await?
-                .config()?
+                let report = async {
+                    let mut context = RunContext {
+                        branch: repository.default_branch.clone(),
+                        default_branch: repository.default_branch.clone(),
+                        commit: head.clone(),
+                        event: "policy".into(),
+                        ..Default::default()
+                    };
+                    context.changes(git.changed_files(&tree).await?);
+                    crate::recipes::load(
+                        &tree,
+                        context,
+                        state.config.lua.clone(),
+                        &std::env::current_exe()?,
+                    )
+                    .await
+                }
+                .await
+                .inspect_err(|_| transient = true)?;
+                report.config()?
             } else {
                 RepoConfig::from_snapshot(record.config.clone())?
             };
             Ok::<_, anyhow::Error>((config, has_file))
         }
         .await;
+        if let Err(error) = &loaded
+            && transient
+            && let Some(previous) = record.resolved.clone()
+        {
+            record.error = Some(
+                format!("Rule refresh failed; the last good rules still apply: {error:#}")
+                    .chars()
+                    .take(2000)
+                    .collect(),
+            );
+            record.decision = "Rule refresh failed; using the last good rules".into();
+            save(state, record.clone()).await?;
+            return Ok(Resolved {
+                record,
+                config: RepoConfig::from_snapshot(previous)?,
+                refs,
+                mirror,
+            });
+        }
         record.source_head = Some(head.clone());
         record.source_url = repository.url.clone();
         match loaded {
@@ -204,7 +253,7 @@ pub fn configuration_file(worktree: &std::path::Path) -> Result<bool> {
     }
 }
 
-fn key(repo: &str, branch: &str, kind: &str, tag: Option<&str>, commit: &str) -> String {
+pub(crate) fn key(repo: &str, branch: &str, kind: &str, tag: Option<&str>, commit: &str) -> String {
     format!(
         "{:x}",
         Sha256::digest(
@@ -219,7 +268,7 @@ fn candidate(
     branch: &str,
     commit: &str,
     tag: Option<&str>,
-    changed_files: Vec<String>,
+    changes: Changes,
     manual: bool,
 ) -> Candidate {
     let kind = if tag.is_some() { "tag" } else { "push" };
@@ -234,9 +283,90 @@ fn candidate(
             source: policy.record.source.clone(),
             policy_commit: policy.record.source_head.clone().unwrap_or_default(),
             fallback: policy.record.config.clone(),
-            changed_files,
+            changed_files: changes.files,
+            changed_incomplete: !changes.complete,
+            schedule: None,
+            inputs: BTreeMap::new(),
+            change: None,
+            base_commit: None,
         },
     }
+}
+
+pub fn scheduled(
+    repository: &repo::Model,
+    record: &repo_settings::Model,
+    commit: &str,
+    schedule: &str,
+    minute: i64,
+    inputs: BTreeMap<String, String>,
+) -> Candidate {
+    let occurrence = format!("{schedule}@{minute}");
+    Candidate {
+        branch: repository.default_branch.clone(),
+        commit: commit.into(),
+        event: Event {
+            key: key(
+                &repository.id,
+                &repository.default_branch,
+                "schedule",
+                Some(&occurrence),
+                commit,
+            ),
+            kind: "schedule".into(),
+            tag: None,
+            manual: false,
+            source: record.source.clone(),
+            policy_commit: record.source_head.clone().unwrap_or_default(),
+            fallback: record.config.clone(),
+            changed_files: Vec::new(),
+            changed_incomplete: false,
+            schedule: Some(schedule.into()),
+            inputs,
+            change: None,
+            base_commit: None,
+        },
+    }
+}
+
+pub fn inputs(
+    config: &RepoConfig,
+    provided: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let declared = config.inputs.clone().unwrap_or_default();
+    for name in provided.keys() {
+        ensure!(
+            declared.iter().any(|input| &input.name == name),
+            "input {name} is not declared with muros.input"
+        );
+    }
+    let mut resolved = BTreeMap::new();
+    for input in declared {
+        let value = provided
+            .get(&input.name)
+            .cloned()
+            .or(input.default)
+            .with_context(|| format!("input {} has no default and was not given", input.name))?;
+        ensure!(value.len() <= 4096, "input {} exceeds 4 KiB", input.name);
+        resolved.insert(input.name, value);
+    }
+    Ok(resolved)
+}
+
+async fn changes(
+    git: &muros::git::Git,
+    rules: &muros::triggers::TriggerRules,
+    policy: &Resolved,
+    before: Option<&str>,
+    commit: &str,
+) -> Result<Changes> {
+    if !rules.filters_paths() {
+        return Ok(Changes {
+            files: Vec::new(),
+            complete: true,
+        });
+    }
+    git.changes(&policy.mirror, before, commit).await
 }
 
 pub async fn existing(
@@ -292,15 +422,14 @@ async fn tags(
         matching.len() <= 2048,
         "more than 2048 tags match; narrow the tag patterns"
     );
+    let merged = git
+        .merged_tags(&policy.mirror, &policy.refs.branches[branch])
+        .await?;
     for (tag, commit) in matching {
-        let Ok(time) = git.commit_time(&policy.mirror, commit).await else {
-            continue;
-        };
-        if git
-            .ancestor(&policy.mirror, commit, &policy.refs.branches[branch])
-            .await?
+        if let Some((merged_commit, time)) = merged.get(tag)
+            && merged_commit == commit
         {
-            tags.push((time, tag.clone(), commit.clone()));
+            tags.push((*time, tag.clone(), commit.clone()));
         }
     }
     tags.sort();
@@ -343,21 +472,7 @@ pub async fn manual(state: &AppState, repository: &repo::Model) -> Result<Candid
 }
 
 pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
-    let mut policy = match resolve(state, repository).await {
-        Ok(policy) => policy,
-        Err(error) => {
-            if let Some(record) = repo_settings::Entity::find_by_id(&repository.id)
-                .one(&state.db)
-                .await?
-                && record.error.is_some()
-                && record.resolved.is_none()
-                && let Some(head) = record.source_head
-            {
-                pipeline::enqueue(state, &repository.id, &repository.default_branch, &head).await?;
-            }
-            return Err(error);
-        }
-    };
+    let mut policy = resolve(state, repository).await?;
     let rules = policy.config.trigger_rules(&repository.default_branch);
     let git = pipeline::fetcher(repository)?;
     let branches = policy
@@ -381,18 +496,21 @@ pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
         return Ok(());
     }
     let mut queued = 0;
+    let mut overflowed = 0;
     for (branch, head) in branches {
         let branch_key = format!("branch:{branch}");
         if matches!(rules.mode, Mode::Push | Mode::PushOrTag)
             && observed.get(&branch_key) != Some(&head)
         {
-            let changed = git
-                .changes(
-                    &policy.mirror,
-                    observed.get(&branch_key).map(String::as_str),
-                    &head,
-                )
-                .await?;
+            let changed = changes(
+                &git,
+                &rules,
+                &policy,
+                observed.get(&branch_key).map(String::as_str),
+                &head,
+            )
+            .await?;
+            overflowed += usize::from(!changed.complete);
             if rules.changed(&changed) {
                 let candidate =
                     candidate(repository, &policy, &branch, &head, None, changed, false);
@@ -404,7 +522,11 @@ pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
             let eligible = tags(repository, &policy, &branch).await?;
             let epoch = format!(
                 "tags:{branch}:{:x}",
-                Sha256::digest(serde_json::to_vec(&rules)?)
+                Sha256::digest(serde_json::to_vec(&(
+                    &rules.mode,
+                    &rules.tags,
+                    &rules.tags_ignore
+                ))?)
             );
             if !observed.contains_key(&epoch) {
                 for (_, tag, commit) in eligible.iter().take(eligible.len().saturating_sub(1)) {
@@ -420,7 +542,8 @@ pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
                 let previous = observed
                     .get(&format!("last-tag:{branch}"))
                     .map(String::as_str);
-                let changed = git.changes(&policy.mirror, previous, &commit).await?;
+                let changed = changes(&git, &rules, &policy, previous, &commit).await?;
+                overflowed += usize::from(!changed.complete);
                 if rules.changed(&changed) {
                     let candidate = candidate(
                         repository,
@@ -457,6 +580,11 @@ pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
     } else {
         format!("Queued {queued} matching build(s)")
     };
+    if overflowed > 0 {
+        policy.record.decision.push_str(&format!(
+            "; {overflowed} changed-file list(s) exceeded the listing limit and counted as matching"
+        ));
+    }
     save(state, policy.record).await
 }
 

@@ -43,6 +43,7 @@ pub(super) async fn load(
     } else {
         crate::rules::settings(state, repository).await?.config
     };
+    let base = tempfile::tempdir_in(&state.config.state.path)?;
     let load = async {
         if parent.config.get("recipes").is_some() {
             capture
@@ -50,44 +51,49 @@ pub(super) async fn load(
                 .await?;
             return RepoConfig::from_snapshot(parent.config.clone());
         }
-        if !crate::rules::configuration_file(worktree)? {
+        let config_root = match &event {
+            Some(event) if !event.trusted() => {
+                let commit = event
+                    .base_commit
+                    .as_ref()
+                    .context("an untrusted change has no base commit")?;
+                let mirror = state.config.state.path.join("sources").join(&repository.id);
+                let local = url::Url::from_directory_path(&mirror)
+                    .map_err(|_| anyhow::anyhow!("invalid mirror path"))?;
+                let tree = base.path().join("base");
+                muros::git::Git::default()
+                    .checkout(local.as_str(), commit, &tree)
+                    .await
+                    .context("checking out the change's base branch")?;
+                capture
+                    .append(
+                        format!("[muros: untrusted change; .muros.lua comes from the base branch at {commit}]\n")
+                            .into_bytes(),
+                    )
+                    .await?;
+                Some(tree)
+            }
+            _ => None,
+        };
+        let config_tree = config_root.as_deref().unwrap_or(worktree);
+        if !crate::rules::configuration_file(config_tree)? {
             let config = RepoConfig::from_snapshot(fallback)?;
             if config.flake_dir == std::path::Path::new(".") {
                 muros::recipes::source_name(worktree)?;
             } else {
-                let flake = worktree.join(&config.flake_dir).join("flake.nix");
+                let flake = crate::manifests::flake_directory(worktree, &config.flake_dir)?
+                    .join("flake.nix");
                 ensure!(
-                    std::fs::symlink_metadata(&flake)?.is_file()
-                        && flake.canonicalize()?.starts_with(worktree.canonicalize()?),
-                    "configured flake must remain inside the repository"
+                    std::fs::symlink_metadata(&flake).is_ok_and(|metadata| metadata.is_file()),
+                    "configured flake must be a regular flake.nix inside the repository"
                 );
             }
             return Ok(config);
         }
-        let context = {
-            RunContext {
-                branch: parent.branch.clone(),
-                commit: parent.commit.clone(),
-                default_branch: repository.default_branch.clone(),
-                changed_files: if let Some(event) = &event {
-                    event.changed_files.clone()
-                } else {
-                    muros::git::Git::default().changed_files(worktree).await?
-                },
-                tag: event.as_ref().and_then(|event| event.tag.clone()),
-                event: event
-                    .as_ref()
-                    .map(|event| {
-                        if event.manual {
-                            "manual".into()
-                        } else {
-                            event.kind.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| "push".into()),
-            }
-        };
-        let report = crate::recipes::load(
+        let context = context(parent, repository, event.as_ref(), worktree).await?;
+        store_context(state, &parent.id, &context).await?;
+        let report = crate::recipes::load_with(
+            config_root.as_deref(),
             worktree,
             context,
             state.config.lua.clone(),
@@ -115,12 +121,69 @@ pub(super) async fn load(
     }
 }
 
+async fn store_context(state: &AppState, run: &str, context: &RunContext) -> Result<()> {
+    use crate::database::entities::run_context;
+    use sea_orm::{Set, sea_query::OnConflict};
+    run_context::Entity::insert(run_context::ActiveModel {
+        id: Set(run.into()),
+        context: Set(serde_json::to_value(context)?),
+    })
+    .on_conflict(
+        OnConflict::column(run_context::Column::Id)
+            .update_column(run_context::Column::Context)
+            .to_owned(),
+    )
+    .exec(&state.db)
+    .await?;
+    Ok(())
+}
+
+pub async fn stored_context(state: &AppState, run: &str) -> Result<Option<RunContext>> {
+    use crate::database::entities::run_context;
+    run_context::Entity::find_by_id(run)
+        .one(&state.db)
+        .await?
+        .map(|row| serde_json::from_value(row.context))
+        .transpose()
+        .map_err(Into::into)
+}
+
+async fn context(
+    parent: &run::Model,
+    repository: &repo::Model,
+    event: Option<&crate::rules::Event>,
+    worktree: &Path,
+) -> Result<RunContext> {
+    let mut context = RunContext {
+        branch: parent.branch.clone(),
+        commit: parent.commit.clone(),
+        default_branch: repository.default_branch.clone(),
+        tag: event.and_then(|event| event.tag.clone()),
+        schedule: event.and_then(|event| event.schedule.clone()),
+        inputs: event.map(|event| event.inputs.clone()).unwrap_or_default(),
+        change: event.and_then(|event| event.change.clone()),
+        event: event
+            .map(|event| {
+                if event.manual {
+                    "manual".into()
+                } else {
+                    event.kind.clone()
+                }
+            })
+            .unwrap_or_else(|| "push".into()),
+        ..Default::default()
+    };
+    context.changes(muros::git::Git::default().changed_files(worktree).await?);
+    Ok(context)
+}
+
 pub(super) async fn evaluate(
     worktree: &Path,
     config: &RepoConfig,
     settings: &EvalSettings,
     group: Option<&Cgroup>,
     selected: Option<HashMap<String, String>>,
+    locks: &HashMap<Option<String>, std::path::PathBuf>,
     sender: mpsc::Sender<Event>,
 ) -> Result<()> {
     let plans = match &config.recipes {
@@ -140,6 +203,7 @@ pub(super) async fn evaluate(
             continue;
         }
         let mut settings = settings.clone();
+        settings.lock_override = locks.get(&name).cloned();
         if let Some(name) = &name {
             settings.gc_roots = settings.gc_roots.join(format!("recipe-{index}"));
             tokio::fs::create_dir_all(&settings.gc_roots).await?;
@@ -182,4 +246,106 @@ pub(super) async fn evaluate(
         tokio::try_join!(evaluation, forward)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn git(path: &Path, args: &[&str]) -> Result<String> {
+        let output = muros::git::Git::default()
+            .command()
+            .arg("-C")
+            .arg(path)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .await?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().into())
+    }
+
+    #[tokio::test]
+    async fn lua_always_sees_the_first_parent_diff() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let tree = root.path();
+        git(tree, &["init", "-qb", "main"]).await?;
+        std::fs::create_dir_all(tree.join("src"))?;
+        std::fs::write(tree.join("src/lib.rs"), "")?;
+        git(tree, &["add", "-A"]).await?;
+        git(tree, &["commit", "-qm", "first"]).await?;
+        std::fs::write(tree.join("README"), "docs")?;
+        git(tree, &["add", "-A"]).await?;
+        git(tree, &["commit", "-qm", "second"]).await?;
+        let commit = git(tree, &["rev-parse", "HEAD"]).await?;
+        let parent = run::Model {
+            id: "run".into(),
+            repo_id: "repo".into(),
+            branch: "main".into(),
+            commit: commit.clone(),
+            tree_hash: None,
+            status: "evaluating".into(),
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+            eval_log_id: None,
+            config: serde_json::Value::Null,
+            error: None,
+        };
+        let repository = repo::Model {
+            id: "repo".into(),
+            url: "https://example.org/team/project".into(),
+            owner: "team".into(),
+            name: "project".into(),
+            default_branch: "main".into(),
+            enabled: true,
+            poll_interval: 60,
+            credentials_ref: None,
+            added_by: "test".into(),
+            created_at: 0,
+        };
+        let manual = crate::rules::Event {
+            key: "key".into(),
+            kind: "push".into(),
+            tag: None,
+            manual: true,
+            source: "defaults".into(),
+            policy_commit: commit.clone(),
+            fallback: serde_json::Value::Null,
+            changed_files: vec!["README".into(), "src/lib.rs".into()],
+            changed_incomplete: false,
+            schedule: None,
+            inputs: Default::default(),
+            change: None,
+            base_commit: None,
+        };
+        let context = context(&parent, &repository, Some(&manual), tree).await?;
+        assert_eq!(context.changed_files, ["README"]);
+        assert_eq!(context.event, "manual");
+        std::fs::write(
+            tree.join(".muros.lua"),
+            "local muros = require('muros')\n\
+             assert(muros.files.changed('README'), 'README changed in this commit')\n\
+             assert(not muros.files.changed('src/**'), 'src only changed in the trigger range')\n\
+             muros.recipe { name = 'docs', attribute = 'checks' }\n",
+        )?;
+        let report = muros::recipes::evaluate(
+            tree,
+            muros::recipes::SOURCE_NAME,
+            &context,
+            &muros::recipes::Limits::default(),
+        );
+        assert!(report.error.is_none(), "{:?}", report.error);
+        Ok(())
+    }
 }

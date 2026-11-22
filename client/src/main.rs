@@ -1,5 +1,6 @@
 mod cli;
 mod config;
+mod exec;
 mod http;
 mod logs;
 mod runs;
@@ -8,15 +9,36 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use cli::{Args, BuilderCommand, Command, JobCommand, RepoCommand, SystemCommand};
+use cli::{
+    Args, ArtifactCommand, BuilderCommand, Command, JobCommand, RepoCommand, SecretCommand,
+    SystemCommand,
+};
 use config::{Config, Server};
 use http::{Api, component, print_json, repo_path};
-use muros::api::{AddRepo, Forge};
+use muros::api::AddRepo;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    if let Some(result) = muros::lua_worker::worker_entry() {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error:#}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+async fn run() -> ExitCode {
     let args = Args::parse();
     let result = tokio::select! {
         result = execute(args) => result,
@@ -32,11 +54,51 @@ async fn main() -> ExitCode {
 }
 
 async fn execute(args: Args) -> Result<u8> {
+    if let Command::Exec {
+        job,
+        event,
+        tag,
+        inputs,
+        secrets,
+        only,
+        no_sandbox,
+    } = args.command
+    {
+        return exec::exec(exec::Options {
+            job,
+            event,
+            tag,
+            inputs,
+            secrets,
+            only,
+            sandbox: !no_sandbox,
+        })
+        .await;
+    }
     let path = args.config.map(Ok).unwrap_or_else(config::default_path)?;
     let mut config = Config::load(&path)?;
     let command = match args.command {
-        Command::Login { name, url, token } => {
+        Command::Login {
+            name,
+            url,
+            token,
+            insecure_http,
+        } => {
             ensure!(!name.is_empty(), "server name cannot be empty");
+            config::ensure_transport(&url, insecure_http)?;
+            let token = match token.as_deref() {
+                Some("-") => Some(config::read_token(std::io::stdin().lock())?),
+                Some(_) => {
+                    eprintln!(
+                        "warning: a token passed as an argument is visible in shell history and process listings; use - or MUROS_TOKEN"
+                    );
+                    token
+                }
+                None => match std::env::var("MUROS_TOKEN") {
+                    Ok(token) if !token.is_empty() => Some(token),
+                    _ => config::prompt_token()?,
+                },
+            };
             config
                 .servers
                 .insert(name.clone(), Server::new(url, token)?);
@@ -57,6 +119,44 @@ async fn execute(args: Args) -> Result<u8> {
         Command::Health => api.request(Method::GET, "health", None).await?,
         Command::Repo { command } => repo(&api, command).await?,
         Command::Run { command } => return runs::execute(&api, command).await,
+        Command::Job {
+            command: JobCommand::Restart { id },
+        } => {
+            api.request(
+                Method::POST,
+                &format!("jobs/{}/restart", component(&id)?),
+                None,
+            )
+            .await?
+        }
+        Command::Artifact {
+            command: ArtifactCommand::List { job },
+        } => {
+            api.request(
+                Method::GET,
+                &format!("jobs/{}/artifacts", component(&job)?),
+                None,
+            )
+            .await?
+        }
+        Command::Artifact {
+            command: ArtifactCommand::Get { job, name, output },
+        } => {
+            use std::io::Write;
+            let path = format!("jobs/{}/artifacts/{}", component(&job)?, component(&name)?);
+            let mut response = api
+                .response(reqwest::Method::GET, &path, &[], None, true)
+                .await?;
+            let mut sink: Box<dyn Write> = match &output {
+                Some(path) => Box::new(std::fs::File::create(path)?),
+                None => Box::new(std::io::stdout().lock()),
+            };
+            while let Some(chunk) = response.chunk().await? {
+                sink.write_all(&chunk)?;
+            }
+            sink.flush()?;
+            return Ok(0);
+        }
         Command::Job {
             command: JobCommand::Attempts { id },
         } => {
@@ -90,6 +190,7 @@ async fn execute(args: Args) -> Result<u8> {
             return Ok(0);
         }
         Command::Builder { command } => return builder(&api, command).await,
+        Command::Secret { command } => secret(&api, command).await?,
         Command::System {
             command: SystemCommand::List,
         } => api.request(Method::GET, "systems", None).await?,
@@ -104,7 +205,7 @@ async fn execute(args: Args) -> Result<u8> {
             )
             .await?
         }
-        Command::Login { .. } | Command::Use { .. } => unreachable!(),
+        Command::Login { .. } | Command::Use { .. } | Command::Exec { .. } => unreachable!(),
     };
     print_json(&value)?;
     Ok(0)
@@ -130,13 +231,27 @@ async fn repo(api: &Api, command: RepoCommand) -> Result<Value> {
             )
             .await
         }
+        RepoCommand::Run { repo, inputs } => {
+            let path = format!("{}/dispatch", repo_path(&repo)?);
+            let inputs: std::collections::BTreeMap<_, _> = inputs.into_iter().collect();
+            api.request(Method::POST, &path, Some(json!({"inputs": inputs})))
+                .await
+        }
+        RepoCommand::Caches { repo, caches } => {
+            let path = format!("{}/caches", repo_path(&repo)?);
+            if caches.is_empty() {
+                api.request(Method::GET, &path, None).await
+            } else {
+                api.request(Method::PUT, &path, Some(json!({"caches": caches})))
+                    .await
+            }
+        }
         RepoCommand::Add {
             url,
             owner,
             name,
             branch,
             interval,
-            forge,
             credentials_ref,
         } => {
             let segments: Vec<_> = url
@@ -160,11 +275,6 @@ async fn repo(api: &Api, command: RepoCommand) -> Result<Value> {
                 name,
                 default_branch: branch,
                 poll_interval: interval.as_secs(),
-                forge: match forge.as_str() {
-                    "gitea" => Forge::Gitea,
-                    "github" => Forge::Github,
-                    _ => Forge::Plain,
-                },
                 credentials_ref,
             };
             input.validate()?;
@@ -174,8 +284,52 @@ async fn repo(api: &Api, command: RepoCommand) -> Result<Value> {
     }
 }
 
+async fn secret(api: &Api, command: SecretCommand) -> Result<Value> {
+    let scope = |repo: &Option<String>| -> Result<String> {
+        Ok(match repo {
+            Some(repo) => format!("{}/secrets", repo_path(repo)?),
+            None => "secrets".into(),
+        })
+    };
+    match command {
+        SecretCommand::Set { name, repo, refs } => {
+            let value = config::read_token(std::io::stdin().lock())?;
+            let path = format!("{}/{}", scope(&repo)?, component(&name)?);
+            api.request(
+                Method::PUT,
+                &path,
+                Some(json!({"value": value, "refs": refs})),
+            )
+            .await
+        }
+        SecretCommand::List { repo } => api.request(Method::GET, &scope(&repo)?, None).await,
+        SecretCommand::Rm { name, repo } => {
+            let path = format!("{}/{}", scope(&repo)?, component(&name)?);
+            api.request(Method::DELETE, &path, None).await
+        }
+    }
+}
+
 async fn builder(api: &Api, command: BuilderCommand) -> Result<u8> {
     let value = match command {
+        BuilderCommand::Policy {
+            name,
+            trusted,
+            labels,
+            slots,
+        } => {
+            let path = format!("builders/{}/policy", component(&name)?);
+            api.request(
+                Method::PUT,
+                &path,
+                Some(json!({"trusted": trusted, "labels": labels, "slots": slots})),
+            )
+            .await?
+        }
+        BuilderCommand::ProbeJobs { name } => {
+            let path = format!("builders/{}/job-probe", component(&name)?);
+            api.request(Method::POST, &path, None).await?
+        }
         BuilderCommand::List => api.request(Method::GET, "builders", None).await?,
         BuilderCommand::Add {
             name,

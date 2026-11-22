@@ -9,15 +9,26 @@ or `--server NAME` to override the default server. Credential writes are atomic
 and mode 0600. Login without a token permits anonymous reads.
 
 ```text
-muros login NAME URL [TOKEN]
+muros login NAME URL [TOKEN|-] [--insecure-http]   # no token: MUROS_TOKEN, else a hidden prompt
 muros use NAME
 muros health
 muros repo add URL [--owner OWNER] [--name NAME] [--branch main]
-  [--interval 60s] [--forge plain|github|gitea] [--credentials-ref NAME]
+  [--interval 60s] [--credentials-ref NAME]
 muros repo list|enable OWNER/NAME|disable OWNER/NAME|remove OWNER/NAME
+muros repo run OWNER/NAME [--input NAME=VALUE]...
+muros repo caches OWNER/NAME [CACHE...]
+muros exec JOB [--event push|tag|manual|schedule] [--tag TAG]
+  [--input NAME=VALUE]... [--secret NAME=VALUE|NAME=@FILE]... [--only] [--no-sandbox]
+muros secret set NAME [--repo OWNER/NAME] [--ref PATTERN]...   (value on stdin)
+muros secret list|rm NAME [--repo OWNER/NAME]
+muros builder policy NAME [--trusted] [--label LABEL]... [--slots N]
+muros builder probe-jobs NAME
 muros run list [OWNER/NAME] [--branch BRANCH] [--all]
 muros run show|watch|restart|cancel RUN_ID
 muros run manifests RUN_ID
+muros artifact list JOB_ID
+muros artifact get JOB_ID NAME [--output FILE]
+muros job restart JOB_ID
 muros job attempts JOB_ID
 muros job observations ATTEMPT_ID [--after SEQUENCE] [--limit 1000]
 muros log JOB_ID [--follow]
@@ -34,8 +45,14 @@ muros system list
 muros system set SYSTEM BUILDER
 murosadm -f CONFIG make-token --sub SUBJECT [--validity 1y] [--name NAME]
   [--read PATTERN] [--control PATTERN] [--admin PATTERN]
+murosadm -f CONFIG integration add NAME --repos PATTERN... [--scope trigger,feed,register]
+murosadm -f CONFIG secret set NAME [--repo OWNER/NAME] [--ref PATTERN]... < VALUE
+murosadm -f CONFIG secret list [--repo OWNER/NAME]
+murosadm -f CONFIG secret rm NAME [--repo OWNER/NAME]
+murosadm -f CONFIG gc [--dry-run]
 murosadm -f CONFIG db migrate
 murosadm -f CONFIG check-builders
+murosadm -f CONFIG check-recipes [WORKTREE] [--branch B] [--default-branch B] [--repo OWNER/NAME]
 murosadm -f CONFIG import-state STATE_DIR [--dry-run]
 ```
 
@@ -82,21 +99,39 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/runs/{id}/manifests` | GET immutable evaluation snapshots |
 | `/jobs/{id}/attempts` | GET execution-attempt history |
 | `/attempts/{id}/observations` | GET observations, optional `after` sequence and `limit` (1–1000) |
-| `/runs/{id}/forge-status` | GET current owned status-delivery rows |
 | `/runs/{id}/restart`, `/runs/{id}/cancel` | POST controls |
 | `/jobs/{id}/restart` | POST single-attribute restart |
-| `/jobs/{id}/log`, `/runs/{id}/log` | GET raw build/evaluation logs |
+| `/publications/{id}/retry` | POST requeue a failed publication |
+| `/jobs/{id}/log`, `/runs/{id}/log` | GET raw build/evaluation logs, streamed frame by frame |
 | `/jobs/{id}/log/stream`, `/runs/{id}/log/stream` | GET SSE build/evaluation logs |
+| `/jobs/{id}/artifacts` | GET a CI job's artifacts: `name`, `size`, `files` and `nix_linked` paths |
+| `/jobs/{id}/artifacts/{name}` | GET one artifact as a tar archive |
+| `/repos/{owner}/{name}/dispatch` | POST start a default-branch run with `muros.input` values (control) |
+| `/repos/{owner}/{name}/triggers` | POST a push or tag hint from an [integration](integrations.md) (control) |
+| `/repos/{owner}/{name}/caches` | GET, PUT the caches a repository may publish to (default: `publish.default-cache`); DELETE resets to the default (admin) |
+| `/pins`, `/pins/{key}`, `/pins/{key}/transfer` | GET pin owners, DELETE, POST transfer (admin) |
+| `/secrets`, `/secrets/{name}` | GET names, PUT `{value, refs}`, DELETE server-wide secrets (admin) |
+| `/repos/{owner}/{name}/secrets`, `.../secrets/{name}` | The same for one repository (repository admin) |
+| `/feed` | GET events after a cursor; see [the event feed](#event-feed) |
 | `/builders` | GET, POST create/replace |
 | `/builders/{name}` | DELETE |
+| `/builders/{name}/policy` | GET `{trusted, labels, slots, job_probe}`, PUT `{trusted, labels, slots}`; only trusted workers receive secrets (admin) |
+| `/builders/{name}/job-probe` | POST run the job probe now and return its result (admin) |
 | `/builders/{name}/check`, `/builders/{name}/hostkey` | POST check/candidate |
 | `/builders/{name}/inspect` | POST read-only worker profile and host resource inspection (admin) |
 | `/builders/{name}/capabilities` | GET declared/verified capabilities (admin) |
 | `/builders/{name}/probe` | POST queue explicit execution probe (admin) |
 | `/builders/{name}/probe/{system}/cancel` | POST cancel the system's pending/running probe (admin) |
 | `/systems`, `/systems/{system}` | GET list, PUT assignment |
-| `/hooks/github`, `/hooks/gitea` | POST signed push delivery |
 
+With `ui.public-infrastructure = false`, anonymous requests to `/builders` and
+`/repos` (API and pages) omit builder addresses, SSH users, host keys and check
+errors, and repository `added_by` and `credentials_ref`. Signed-in users still
+see them. The default, `true`, keeps today's public view.
+
+Log reads, raw and SSE together, are limited to `api.max-log-streams` at once
+(default 32) and return 429 beyond that. Signed-in administrators fall back to a
+separate pool of `api.admin-log-streams` (default 4), so they are never locked out.
 `Build now` on enabled repository cards/pages invokes the trigger endpoint.
 It resolves the configured remote, not a caller-supplied URL or revision. New
 events are queued immediately; an active run is reused. If that event already
@@ -117,3 +152,46 @@ HTTP errors include 401 for missing/invalid identity, 403 for insufficient
 permission/invalid CSRF, 404 for absent resources, 409 for conflicts, and 429 for
 hook capacity. Do not interpret HTTP health as a successful remote build.
 
+
+## Event feed
+
+`GET /api/v1/feed?after=CURSOR&limit=N&wait=30s` returns events in order:
+
+```json
+{ "events": [ { "seq": 42, "kind": "emit", "repo": "team/project", "run": "…",
+                "ref": "main", "commit": "…", "created_at": 1794844800000,
+                "job": "release", "event": "release", "data": { "tag": "v1" } } ],
+  "cursor": 42 }
+```
+
+- A signed-in identity is required, and each caller only sees events of the
+  repositories its token can read.
+- Pass the returned `cursor` as `after` next time. Delivery is at least once:
+  store the cursor after handling events and deduplicate by `seq`.
+- `wait` (at most 60s) holds the request until an event arrives. `limit` is
+  1 to 1000 and defaults to 500.
+- Events are kept for `retention.feed-age` (default 14 days). A cursor older
+  than that gets `410 Gone` with the newest `cursor` in the body: resynchronise
+  from `/api/v1/runs`, then continue from that cursor.
+- Every event carries `repo`, `run`, `ref`, `commit`, `trusted` and `url`, the
+  page of its run or job, plus `change` for change runs. The kinds are:
+
+  | Kind | When | Extra fields |
+  |---|---|---|
+  | `run.created` | a run is queued, or requeued by a restart | `status` |
+  | `run.planned` | evaluation finished and building starts | `recipes`, `jobs` (`name`, `needs`, `when`, `optional`) |
+  | `job.started` | a CI job was handed to a worker, or a recipe's first build started | `job`, `type`, `job_id` (jobs), `worker` |
+  | `job.finished` | a CI job ended, or all builds of a recipe did | `job`, `type`, `job_id` (jobs), `status`, `result`, `error`, `builds` (recipes) |
+  | `run.finished` | the run ended | `status` (`succeeded`, `failed`, `cancelled`), `error` |
+  | `emit` | a job that called `step.emit` succeeded | `job`, `job_id`, `event`, `data`, `artifacts` |
+
+- `type` is `job` for a CI job and `recipe` for a recipe, whose events sum up
+  its builds. `result` is `success`, `failure`, `cancelled`, `skipped` (the
+  reason is in `error`) or `interrupted`; `status` is the stored state, such as
+  `succeeded`, `unneeded` or `cached`. A cancelled or superseded run announces
+  each job and recipe it stopped, CI jobs as `cancelled`.
+- `emit` events come from [`step.emit`](recipes.md#run-functions). Muros
+  doesn't interpret them; an integration acts on the kinds it knows.
+  `artifacts` lists the job's stored artifacts (`name`, `size`, `files`,
+  `nix_linked`, and `url`, which downloads it with a token that can read the
+  repository).

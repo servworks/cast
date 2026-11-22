@@ -20,6 +20,12 @@ pub struct RepoConfig {
     pub cache: CacheConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipes: Option<Vec<Recipe>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<Vec<crate::jobs::JobSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<Vec<crate::schedule::Schedule>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<crate::schedule::Input>>,
 }
 
 impl Default for RepoConfig {
@@ -33,6 +39,9 @@ impl Default for RepoConfig {
             trigger: None,
             cache: CacheConfig::default(),
             recipes: None,
+            jobs: None,
+            schedules: None,
+            inputs: None,
         }
     }
 }
@@ -219,6 +228,29 @@ impl RepoConfig {
                 recipe.config().validate()?;
             }
         }
+        crate::schedule::validate(
+            self.schedules.as_deref().unwrap_or_default(),
+            self.inputs.as_deref().unwrap_or_default(),
+        )?;
+        if let Some(jobs) = &self.jobs {
+            let names: Vec<String> = self
+                .recipes
+                .iter()
+                .flatten()
+                .map(|recipe| recipe.name.clone())
+                .collect();
+            crate::jobs::validate_all(jobs, &names)?;
+            let recipes: std::collections::HashSet<_> = self
+                .recipes
+                .iter()
+                .flatten()
+                .map(|recipe| &recipe.name)
+                .collect();
+            ensure!(
+                jobs.iter().all(|job| !recipes.contains(&job.name)),
+                "a job and a recipe cannot share a name"
+            );
+        }
         for path in [&self.flake_dir, &self.lock_file] {
             ensure!(
                 !path.as_os_str().is_empty()
@@ -253,6 +285,40 @@ impl RepoConfig {
             Pattern::new(pattern)?;
         }
         Ok(())
+    }
+
+    pub fn validate_source(&self) -> Result<()> {
+        ensure!(
+            self.trigger.is_none() || self.branches.is_empty(),
+            "branches has no effect when trigger is set; list branch patterns in trigger.branches"
+        );
+        self.validate_pin_templates()
+    }
+
+    fn validate_pin_templates(&self) -> Result<()> {
+        let render = |config: &RepoConfig, recipe: Option<&str>| -> Result<()> {
+            if !config.cache.pin {
+                return Ok(());
+            }
+            let template = &config.cache.pin_name;
+            ensure!(
+                recipe.is_some() || !template.contains("{recipe}"),
+                "pin name {template:?} uses {{recipe}}, which is only available inside recipes"
+            );
+            super::publish::validate_pin_name(
+                &template
+                    .replace("{recipe}", recipe.unwrap_or_default())
+                    .replace("{name}", "package")
+                    .replace("{system}", "x86_64-linux"),
+            )
+            .with_context(|| format!("invalid pin name template {template:?}"))
+        };
+        match &self.recipes {
+            Some(recipes) => recipes
+                .iter()
+                .try_for_each(|recipe| render(&recipe.config(), Some(&recipe.name))),
+            None => render(self, None),
+        }
     }
 
     pub fn selection(&self) -> String {
@@ -374,6 +440,39 @@ pub fn validate_recipe_name(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_templates_render_per_recipe_and_reject_recipe_outside_recipes() {
+        let mut config = RepoConfig::default();
+        config.cache.pin = true;
+        config.cache.pin_name = "{recipe}-{name}".into();
+        assert!(config.validate_pin_templates().is_err());
+        config.cache.pin_name = "{name}-{system}".into();
+        config.validate_pin_templates().unwrap();
+        let mut cache = config.cache.clone();
+        cache.pin_name = "{recipe}-{name}".into();
+        let recipe = |name: &str, cache: CacheConfig| Recipe {
+            name: name.into(),
+            flake_dir: ".".into(),
+            attribute: None,
+            discovery: default_discovery(),
+            lock_file: "flake.lock".into(),
+            cache,
+        };
+        config.recipes = Some(vec![recipe("static", cache.clone())]);
+        config.validate_pin_templates().unwrap();
+        cache.pin_name = "{recipe}/{name}".into();
+        config.recipes = Some(vec![recipe("static", cache)]);
+        assert!(config.validate_pin_templates().is_err());
+        let mut both = RepoConfig {
+            branches: vec!["release/*".into()],
+            trigger: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(both.validate_source().is_err());
+        both.branches.clear();
+        both.validate_source().unwrap();
+    }
 
     #[test]
     fn explicit_cache_overrides_server_default() -> Result<()> {

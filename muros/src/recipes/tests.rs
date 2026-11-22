@@ -44,13 +44,21 @@ fn run(source: &str) -> Result<RepoConfig> {
 fn repository_recipe_builds_binaries_in_the_server_default_cache() -> Result<()> {
     let config = run(include_str!("../../../.muros.lua"))?;
     let recipes = config.recipes.as_ref().unwrap();
-    assert_eq!(recipes.len(), 1);
     assert_eq!(recipes[0].name, "build");
     assert_eq!(
         recipes[0].attribute.as_deref(),
         Some("artifacts.x86_64-linux")
     );
-    assert!(recipes[0].cache.default.is_none());
+    assert!(recipes.iter().all(|recipe| recipe.cache.default.is_none()));
+    let checks = &recipes[1..];
+    assert!(checks.len() > 20 && checks.iter().any(|recipe| recipe.name == "vm-jobs"));
+    for recipe in checks {
+        let check = recipe.name.strip_prefix("vm-").unwrap();
+        assert_eq!(
+            recipe.attribute.as_deref(),
+            Some(format!("checks.x86_64-linux.{check}").as_str())
+        );
+    }
     assert_eq!(
         config
             .publish_target("build::muros", "x86_64-linux", true)?
@@ -291,18 +299,21 @@ fn path_escape_symlinks_and_file_bounds() -> Result<()> {
     std::os::unix::fs::symlink(outside.path(), root.path().join("escape"))?;
     std::os::unix::fs::symlink(outside.path().join("secret"), root.path().join("secret"))?;
     let files = files::Files::new(root.path())?;
-    for path in [
-        "/etc/passwd",
-        "../secret",
-        ".git/config",
-        "x/../../secret",
-        "escape/secret",
-        "secret",
-    ] {
+    for path in ["/etc/passwd", "../secret", ".git/config", "x/../../secret"] {
         assert!(files.read(path).is_err(), "read {path}");
         assert!(files.exists(path).is_err(), "found {path}");
     }
-    assert!(files.glob("**")?.is_empty());
+    std::fs::write(root.path().join("plain"), "plain")?;
+    for path in ["escape/secret", "secret", "plain/child"] {
+        assert!(files.read(path).is_err(), "read {path}");
+        assert!(!files.exists(path)?, "found {path}");
+        assert!(
+            !files.is_file(path)? && !files.is_dir(path)?,
+            "typed {path}"
+        );
+    }
+    assert_eq!(files.glob("**")?, ["plain"]);
+    assert_eq!(files.glob("**")?, ["plain"]);
     std::fs::write(root.path().join("huge"), vec![b'x'; files::FILE_LIMIT + 1])?;
     assert!(files.read("huge").is_err());
     std::fs::write(root.path().join("binary"), [255])?;
@@ -431,6 +442,18 @@ fn runtime_and_module_errors_include_the_source_line() -> Result<()> {
             "local x = 1\nmuros.recipe { name = '../invalid' }",
             ".muros.lua:2:",
         ),
+        (
+            "local x = 1\nmuros.job { name = 'a', run = 'true', timout = '5m' }",
+            ".muros.lua:2:",
+        ),
+        (
+            "local x = 1\n\nmuros.job { name = 'a', run = 'true', shell = 3 }",
+            ".muros.lua:3:",
+        ),
+        (
+            "local x = 1\nmuros.defaults = { conccurency = 'x' }",
+            ".muros.lua:2:",
+        ),
     ] {
         std::fs::write(root.path().join(".muros.lua"), source)?;
         let error = evaluate(root.path(), ".muros.lua", &context(), &Limits::default())
@@ -438,5 +461,174 @@ fn runtime_and_module_errors_include_the_source_line() -> Result<()> {
             .unwrap();
         assert!(error.contains(expected), "{error}");
     }
+    Ok(())
+}
+
+#[test]
+fn jobs_register_by_name_inherit_defaults_and_survive_snapshots() -> Result<()> {
+    let config = run(r#"
+        local muros = require("muros")
+        muros.defaults = { shell = ".#ci", timeout = "20m" }
+        muros.recipe { name = "static", attribute = "packages" }
+        muros.job { name = "test", run = "cargo test" }
+        muros.job { name = "test", run = "cargo test --locked" }
+        muros.job { name = "hello", run = "hello", packages = { "hello" } }
+    "#)?;
+    let jobs = config.jobs.unwrap();
+    assert_eq!(jobs[0].shell.as_deref(), Some(".#ci"));
+    assert_eq!(jobs[1].shell, None, "packages replaces an inherited shell");
+    assert_eq!(jobs[1].packages, ["hello"]);
+    assert_eq!(jobs[1].timeout_seconds, 1200);
+    let inherited = run(r#"
+        local muros = require("muros")
+        muros.defaults = { packages = { "hello" } }
+        muros.recipe { name = "static", attribute = "packages" }
+        muros.job { name = "test", shell = ".#ci", run = "cargo test" }
+    "#)?;
+    let job = &inherited.jobs.unwrap()[0];
+    assert!(job.packages.is_empty() && job.shell.as_deref() == Some(".#ci"));
+    let error = run(r#"
+        local muros = require("muros")
+        muros.recipe { name = "static", attribute = "packages" }
+        muros.job { name = "both", run = "true", shell = ".#ci", packages = { "hello" } }
+    "#)
+    .err()
+    .map(|error| format!("{error:#}"));
+    assert!(
+        error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("set shell or packages"),
+        "{error:?}"
+    );
+    let config = run(r#"
+        local muros = require("muros")
+        muros.defaults = { timeout = "20m" }
+        muros.recipe { name = "static", attribute = "packages" }
+        muros.job { name = "test", shell = ".#ci", run = "cargo test" }
+        muros.job { name = "test", shell = ".#ci", run = "cargo test --locked" }
+        muros.job { name = "hello", run = "hello", packages = { "hello" } }
+    "#)?;
+    let jobs = config.jobs.clone().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].name, "test");
+    assert_eq!(jobs[0].run, "cargo test --locked");
+    assert_eq!(jobs[0].timeout_seconds, 1200);
+    assert_eq!(jobs[1].packages, ["hello"]);
+    let restored = RepoConfig::from_snapshot(config.snapshot()?)?;
+    assert_eq!(restored.jobs, config.jobs);
+    assert!(run("local muros = require('muros'); muros.defaults = 3").is_err());
+    assert!(run("local muros = require('muros'); muros.job = nil").is_err());
+    assert!(run("local muros = require('muros'); muros.recipe { name = 'x' }; muros.job { name = 'x', run = 'true' }").is_err());
+    Ok(())
+}
+
+#[test]
+fn schedules_and_inputs_register_and_reach_the_context() -> Result<()> {
+    let config = run(r#"
+        local muros = require("muros")
+        muros.schedule { name = "nightly", cron = "17 3 * * *" }
+        muros.input { name = "seconds", default = "600", description = "fuzz seconds" }
+        muros.recipe { name = "build" }
+    "#)?;
+    let schedules = config.schedules.unwrap();
+    assert_eq!(schedules[0].cron, "17 3 * * *");
+    assert_eq!(config.inputs.unwrap()[0].default.as_deref(), Some("600"));
+    assert!(run("local muros = require('muros'); muros.schedule { name = 'bad', cron = 'never' }; muros.recipe { name = 'x' }").is_err());
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join(".muros.lua"),
+        r#"local muros = require("muros")
+        assert(muros.context.event == "schedule")
+        assert(muros.context.schedule == "nightly")
+        assert(muros.context.inputs.seconds == "60")
+        muros.recipe { name = "fuzz" }"#,
+    )?;
+    let mut scheduled = context();
+    scheduled.event = "schedule".into();
+    scheduled.schedule = Some("nightly".into());
+    scheduled.inputs.insert("seconds".into(), "60".into());
+    evaluate(root.path(), ".muros.lua", &scheduled, &Limits::default()).config()?;
+    Ok(())
+}
+
+#[test]
+fn a_separate_config_root_supplies_lua_while_files_come_from_the_worktree() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let head = tempfile::tempdir()?;
+    std::fs::create_dir_all(base.path().join(".muros/lua/lib"))?;
+    std::fs::write(
+        base.path().join(".muros/lua/lib/helpers.lua"),
+        "return { name = 'from-base' }",
+    )?;
+    std::fs::write(
+        base.path().join(".muros.lua"),
+        r#"local muros = require("muros")
+        local helpers = require("lib.helpers")
+        assert(muros.context.change.trusted == false)
+        if muros.files.exists("marker") then
+            muros.recipe { name = helpers.name }
+        end"#,
+    )?;
+    std::fs::write(
+        head.path().join(".muros.lua"),
+        "local muros = require('muros'); muros.recipe { name = 'from-head' }",
+    )?;
+    std::fs::write(head.path().join("marker"), "head file")?;
+    let mut untrusted = context();
+    untrusted.event = "change".into();
+    untrusted.change = Some(Change {
+        id: "7".into(),
+        base_ref: "refs/heads/main".into(),
+        head_ref: None,
+        trusted: false,
+        meta: Default::default(),
+    });
+    let report = evaluate_with(
+        base.path(),
+        head.path(),
+        ".muros.lua",
+        &untrusted,
+        &Limits::default(),
+    );
+    let config = report.config()?;
+    let names: Vec<_> = config
+        .recipes
+        .unwrap()
+        .into_iter()
+        .map(|recipe| recipe.name)
+        .collect();
+    assert_eq!(names, ["from-base"]);
+    Ok(())
+}
+
+#[test]
+fn file_hashes_are_stable_and_follow_content() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("Cargo.lock"), "first")?;
+    std::fs::write(root.path().join("other.lock"), "other")?;
+    let script = r#"local muros = require("muros")
+    local one = muros.files.hash("Cargo.lock")
+    assert(one == muros.files.hash("Cargo.lock"))
+    assert(#one == 64)
+    assert(one ~= muros.files.hash("Cargo.lock", "*.lock"))
+    muros.recipe { name = "r" .. string.sub(one, 1, 8) }"#;
+    std::fs::write(root.path().join(".muros.lua"), script)?;
+    let first = evaluate(root.path(), ".muros.lua", &context(), &Limits::default()).config()?;
+    std::fs::write(root.path().join("Cargo.lock"), "second")?;
+    let second = evaluate(root.path(), ".muros.lua", &context(), &Limits::default()).config()?;
+    assert_ne!(
+        first.recipes.unwrap()[0].name,
+        second.recipes.unwrap()[0].name
+    );
+    std::fs::write(
+        root.path().join(".muros.lua"),
+        "local muros = require('muros'); muros.files.hash()",
+    )?;
+    assert!(
+        evaluate(root.path(), ".muros.lua", &context(), &Limits::default())
+            .config()
+            .is_err()
+    );
     Ok(())
 }

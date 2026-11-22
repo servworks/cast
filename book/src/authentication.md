@@ -43,6 +43,14 @@ authentication. ID-token signature, issuer, audience, authorized party, nonce
 and times are checked. Only an exact configured admin value in a string or
 string-array claim grants administrator access.
 
+Provider metadata and signing keys are cached for ten minutes and fetched again
+when an ID token names a key the cache does not have. Logins and callbacks use
+separate pools of eight concurrent requests, and each client address may hold at
+most 20 unfinished logins (a finished login frees its place), so a flood of
+anonymous login requests cannot lock real users out. Behind a reverse proxy,
+list it in `auth.oidc.trusted-proxies` so the limit applies to the browser
+address in `X-Forwarded-For` rather than to the proxy.
+
 Sessions survive daemon restarts and expire at the earlier of twelve hours or
 ID-token expiry. Role changes apply at the next sign-in or session expiry.
 Changing issuer, client ID or claim policy invalidates old sessions. Access,

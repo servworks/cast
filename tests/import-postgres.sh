@@ -13,4 +13,5 @@ trap 'cat "$state/postgres.log" 2>/dev/null || true' ERR
 "$postgres/pg_ctl" -D "$state/data" -l "$state/postgres.log" -o "-h '' -k $state -F" -w start
 export MUROS_TEST_IMPORT_POSTGRES="postgresql:///postgres?host=$state&user=muros_fixture"
 cargo test --locked -p muros-server --test import_state
+MUROS_TEST_SCHEMA_POSTGRES="$MUROS_TEST_IMPORT_POSTGRES" cargo test --locked -p muros-server --test schema
 echo MUROS_IMPORT_POSTGRES_OK

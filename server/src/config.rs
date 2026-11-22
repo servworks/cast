@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
@@ -24,7 +23,21 @@ pub struct Config {
     pub publish: Publish,
     pub auth: Auth,
     pub token: Token,
-    pub forges: BTreeMap<String, crate::forge::Instance>,
+    pub forges: Option<toml::Value>,
+    pub api: Api,
+    pub retention: Retention,
+    pub ui: Ui,
+    pub secrets: Secrets,
+    pub artifacts: Artifacts,
+    pub jobs: Jobs,
+}
+
+/// CI job runtime settings.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Jobs {
+    /// `muros-step` executables for worker systems other than murosd's own.
+    pub muros_step: std::collections::BTreeMap<String, PathBuf>,
 }
 
 impl Default for Config {
@@ -42,7 +55,119 @@ impl Default for Config {
             publish: Publish::default(),
             auth: Auth::default(),
             token: Token::default(),
-            forges: BTreeMap::new(),
+            forges: None,
+            api: Api::default(),
+            retention: Retention::default(),
+            ui: Ui::default(),
+            secrets: Secrets::default(),
+            artifacts: Artifacts::default(),
+            jobs: Jobs::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Secrets {
+    pub key_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Ui {
+    pub public_infrastructure: bool,
+}
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            public_infrastructure: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Retention {
+    #[serde(with = "humantime_serde")]
+    pub run_age: Duration,
+    pub runs_per_repo: usize,
+    pub orphans: bool,
+    #[serde(with = "humantime_serde")]
+    pub interval: Duration,
+    #[serde(with = "humantime_serde")]
+    pub feed_age: Duration,
+    #[serde(with = "humantime_serde")]
+    pub artifact_age: Duration,
+}
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            run_age: Duration::from_secs(90 * 86400),
+            runs_per_repo: 50,
+            orphans: true,
+            interval: Duration::from_secs(3600),
+            feed_age: Duration::from_secs(14 * 86400),
+            artifact_age: Duration::from_secs(30 * 86400),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Artifacts {
+    pub max_size: String,
+    pub max_run_size: String,
+}
+impl Default for Artifacts {
+    fn default() -> Self {
+        Self {
+            max_size: "2GiB".into(),
+            max_run_size: "10GiB".into(),
+        }
+    }
+}
+impl Artifacts {
+    pub fn max_bytes(&self) -> Result<u64> {
+        bytes(&self.max_size).context("artifacts.max-size")
+    }
+
+    pub fn max_run_bytes(&self) -> Result<u64> {
+        bytes(&self.max_run_size).context("artifacts.max-run-size")
+    }
+}
+
+/// Parses a size such as `512KiB`, `64MiB` or `2GiB`; a bare number is bytes.
+pub fn bytes(text: &str) -> Result<u64> {
+    let text = text.trim();
+    let (number, scale) = [
+        ("TiB", 1u64 << 40),
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1 << 10),
+        ("B", 1),
+    ]
+    .into_iter()
+    .find_map(|(suffix, scale)| Some((text.strip_suffix(suffix)?, scale)))
+    .unwrap_or((text, 1));
+    number
+        .trim()
+        .parse::<u64>()
+        .with_context(|| format!("invalid size {text:?}"))?
+        .checked_mul(scale)
+        .context("size overflow")
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Api {
+    pub max_log_streams: usize,
+    pub admin_log_streams: usize,
+}
+impl Default for Api {
+    fn default() -> Self {
+        Self {
+            max_log_streams: 32,
+            admin_log_streams: 4,
         }
     }
 }
@@ -83,6 +208,8 @@ pub struct Eval {
     pub procfs: muros::eval::ProcfsMode,
     #[serde(with = "humantime_serde")]
     pub timeout: Duration,
+    pub max_jobs: usize,
+    pub concurrency: usize,
 }
 impl Default for Eval {
     fn default() -> Self {
@@ -93,6 +220,8 @@ impl Default for Eval {
             sandbox: true,
             procfs: muros::eval::ProcfsMode::Private,
             timeout: Duration::from_secs(3600),
+            max_jobs: 20_000,
+            concurrency: 1,
         }
     }
 }
@@ -115,6 +244,9 @@ pub struct Build {
     #[serde(with = "humantime_serde")]
     pub probe_timeout: Duration,
     pub post_build: Vec<Vec<String>>,
+    #[serde(with = "humantime_serde")]
+    pub shutdown_grace: Duration,
+    pub default_nixpkgs: String,
 }
 impl Default for Build {
     fn default() -> Self {
@@ -131,6 +263,8 @@ impl Default for Build {
             probe_expression: None,
             probe_timeout: Duration::from_secs(300),
             post_build: vec![],
+            shutdown_grace: Duration::ZERO,
+            default_nixpkgs: "github:NixOS/nixpkgs/nixos-unstable".into(),
         }
     }
 }
@@ -162,6 +296,8 @@ pub struct Publish {
     pub default_cache: String,
     pub attic_token_file: Option<PathBuf>,
     pub pin_token_file: Option<PathBuf>,
+    pub max_attempts: i32,
+    pub concurrency: usize,
 }
 impl Default for Publish {
     fn default() -> Self {
@@ -173,6 +309,8 @@ impl Default for Publish {
             default_cache: "packages".into(),
             attic_token_file: None,
             pin_token_file: None,
+            max_attempts: 10,
+            concurrency: 4,
         }
     }
 }
@@ -194,6 +332,9 @@ pub struct Oidc {
     pub admin_claim: String,
     #[serde(default = "admin_value")]
     pub admin_value: String,
+    /// Reverse proxies whose `X-Forwarded-For` names the browser for login limits.
+    #[serde(default)]
+    pub trusted_proxies: Vec<IpAddr>,
 }
 fn admin_claim() -> String {
     "build_role".into()
@@ -230,13 +371,30 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         self.lua.validate()?;
         ensure!(
-            self.forges.len() <= 16,
-            "at most 16 forge instances are supported"
+            (1..=100).contains(&self.publish.max_attempts),
+            "publish.max-attempts must be between 1 and 100"
         );
-        for (name, forge) in &self.forges {
-            muros::builder::validate_word(name)?;
-            forge.validate()?;
+        ensure!(
+            (1..=64).contains(&self.publish.concurrency),
+            "publish.concurrency must be between 1 and 64"
+        );
+        ensure!(
+            (1..=16).contains(&self.eval.concurrency),
+            "eval.concurrency must be between 1 and 16"
+        );
+        ensure!(
+            self.retention.interval >= Duration::from_secs(60),
+            "retention.interval must be at least one minute"
+        );
+        if self.publish.attic_endpoint.is_some() && self.publish.direct_endpoint.is_none() {
+            tracing::warn!(
+                "publish.attic-endpoint is set without publish.direct-endpoint; NARs over 95 MB will fail to publish"
+            );
         }
+        ensure!(
+            self.forges.is_none(),
+            "[forges.*] moved to muros-forge; configure webhooks and statuses there"
+        );
         ensure!(self.state.path.is_absolute(), "state.path must be absolute");
         ensure!(
             self.build
@@ -415,25 +573,22 @@ impl Config {
             );
         }
         self.log_cap_bytes()?;
+        ensure!(
+            self.artifacts.max_bytes()? >= 1024 && self.artifacts.max_run_bytes()? >= 1024,
+            "artifact limits must be at least 1 KiB"
+        );
+        for (system, path) in &self.jobs.muros_step {
+            muros::builder::validate_word(system).context("jobs.muros-step system")?;
+            ensure!(
+                path.starts_with("/nix/store/") && path.ends_with("bin/muros-step"),
+                "jobs.muros-step.{system} must be a Nix store path ending in bin/muros-step"
+            );
+        }
         Ok(())
     }
 
     pub fn log_cap_bytes(&self) -> Result<u64> {
-        let cap = self.build.log_cap.trim();
-        let (number, scale) = if let Some(n) = cap.strip_suffix("MiB") {
-            (n, 1024 * 1024)
-        } else if let Some(n) = cap.strip_suffix("KiB") {
-            (n, 1024)
-        } else if let Some(n) = cap.strip_suffix('B') {
-            (n, 1)
-        } else {
-            (cap, 1)
-        };
-        let bytes = number
-            .trim()
-            .parse::<u64>()?
-            .checked_mul(scale)
-            .context("log cap overflow")?;
+        let bytes = bytes(&self.build.log_cap).context("build.log-cap")?;
         ensure!(bytes >= 1024, "log cap must be at least 1 KiB");
         Ok(bytes)
     }
@@ -482,6 +637,44 @@ mod tests {
         assert_eq!(config.build.timeout, Duration::from_secs(10800));
         assert_eq!(config.log_cap_bytes()?, 64 * 1024 * 1024);
         assert_eq!(config.auth.oidc.unwrap().admin_value, "admin");
+        assert_eq!(config.artifacts.max_bytes()?, 2 << 30);
+        assert_eq!(config.artifacts.max_run_bytes()?, 10 << 30);
+        assert_eq!(
+            config.retention.artifact_age,
+            Duration::from_secs(30 * 86400)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sizes_take_binary_suffixes() -> Result<()> {
+        assert_eq!(bytes("512")?, 512);
+        assert_eq!(bytes("1 KiB")?, 1024);
+        assert_eq!(bytes("3MiB")?, 3 << 20);
+        assert_eq!(bytes("2GiB")?, 2 << 30);
+        assert_eq!(bytes("1TiB")?, 1 << 40);
+        for bad in ["", "GiB", "1.5GiB", "-1", "1GB", "99999999999TiB"] {
+            assert!(bytes(bad).is_err(), "{bad}");
+        }
+        let config: Config = toml::from_str("[artifacts]\nmax-size = '512B'")?;
+        assert!(config.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn job_step_paths_name_a_system_and_a_store_executable() -> Result<()> {
+        let config: Config = toml::from_str(
+            "[jobs.muros-step]\naarch64-linux = '/nix/store/abc-muros-static/bin/muros-step'",
+        )?;
+        config.validate()?;
+        for bad in [
+            "aarch64-linux = '/usr/bin/muros-step'",
+            "aarch64-linux = '/nix/store/abc-muros/bin/murosd'",
+            "'bad system' = '/nix/store/abc-muros/bin/muros-step'",
+        ] {
+            let config: Config = toml::from_str(&format!("[jobs.muros-step]\n{bad}"))?;
+            assert!(config.validate().is_err(), "{bad}");
+        }
         Ok(())
     }
 
@@ -540,6 +733,7 @@ mod tests {
             client_secret_file: "/run/secret".into(),
             admin_claim: "build_role".into(),
             admin_value: "admin".into(),
+            trusted_proxies: Vec::new(),
         });
         config.validate()?;
         assert_eq!(

@@ -20,7 +20,7 @@ macro_rules! entity {
 }
 
 entity!(repo, "repo", {
-    forge: String, url: String, owner: String, name: String,
+    url: String, owner: String, name: String,
     default_branch: String, enabled: bool, poll_interval: i64,
     credentials_ref: Option<String>, added_by: String, created_at: i64,
 });
@@ -57,17 +57,10 @@ entity!(oidc_login, "oidc_login", {
     browser_hash: String, nonce: String, verifier: String, provider: String,
     expires_at: i64, previous_session_id: Option<String>,
 });
-entity!(hook_delivery, "hook_delivery", {
+entity!(trigger_delivery, "trigger_delivery", {
     provider: String, body_hash: String, repo_id: String, repo_url: String, branch: String, commit: String,
     status: String, attempts: i32, next_attempt_at: i64, received_at: i64, last_error: Option<String>,
 });
-entity!(forge_status, "forge_status", {
-    provider: String, binding: String, throttle_key: String,
-    repo_id: String, repo_url: String, run_id: String, owner: String, name: String, commit: String,
-    payload: Json, generation: i64, acknowledged: i64, status: String,
-    attempts: i32, next_attempt_at: i64, updated_at: i64, last_error: Option<String>,
-});
-entity!(forge_cooldown, "forge_cooldown", { until: i64 });
 entity!(job_eval, "job_eval", { warnings: Json, raw: Json });
 entity!(job_runtime, "job_runtime", { ordinal: i64, cancel_requested: bool });
 entity!(job_restart, "job_restart", {});
@@ -100,3 +93,34 @@ entity!(build_observation, "build_observation", {
     attempt_id: String, sequence: i64, observed_at: i64, kind: String,
     derivation: String, endpoint: Option<String>, authorized: bool, evidence: Json,
 });
+entity!(pin_owner, "pin_owner", { repo_id: String, endpoint: String, name: String, claimed_at: i64 });
+entity!(repo_cache, "repo_cache", { caches: Json });
+entity!(run_lock, "run_lock", { locks: Json });
+entity!(secret, "secret", {
+    repo_id: Option<String>, name: String, refs: Json, nonce: String, ciphertext: String,
+    created_at: i64,
+});
+entity!(worker_policy, "worker_policy", { trusted: bool, labels: Json });
+entity!(run_context, "run_context", { context: Json });
+entity!(worker_jobs, "worker_jobs", { slots: i32, probe: Option<Json> });
+
+pub mod feed {
+    use sea_orm::entity::prelude::*;
+    use serde::Serialize;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
+    #[sea_orm(table_name = "feed")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub seq: i64,
+        pub repo_id: String,
+        pub run_id: Option<String>,
+        pub kind: String,
+        pub data: Json,
+        pub created_at: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}

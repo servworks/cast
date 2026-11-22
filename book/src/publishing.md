@@ -37,6 +37,38 @@ but do not occupy remote-build capacity while waiting. The queue stores immutabl
 named outputs and independent GC roots, attempts, backoff and sanitized errors.
 Restart resumes pending work. Job API responses expose the publication state.
 
+Transient failures (connection errors, timeouts, 5xx, 408 and 429 responses,
+uncertain upstream answers, and a post-build command that exits non-zero) retry
+with backoff up to `publish.max-attempts` (default 10, about 1.8 hours), so a
+post-build command can wait for an outside condition by failing until it
+holds. Permanent failures stop at once: other 4xx responses, a NAR over 95 MB
+without `publish.direct-endpoint`, an output set without a primary `out`, a
+missing token, and an invalid cache or pin name. Either way the publication becomes
+`failed`, the job fails with `publication failed: …`, its roots are released and
+the run finishes; the previous pin stays. An administrator can retry a failed
+publication with **Retry publication** on the run page or
+`POST /api/v1/publications/{id}/retry`, which resumes post-build commands from
+their checkpoint.
+
+Up to `publish.concurrency` publications (default 4) run at once. Two
+publications for the same job, or for the same pin name, never run together.
+
+## Repository isolation
+
+A pin belongs to the first repository that publishes it. A publication from any
+other repository fails permanently with `pin NAME is owned by OWNER/REPO`, so
+one repository's `.muros.lua` or admin cannot repoint another's deployment pin.
+Ownership is seeded from existing pins at startup. Global administrators manage
+it with `murosadm pin list`, `murosadm pin release NAME` and
+`murosadm pin transfer NAME OWNER/REPO`, or through `GET /api/v1/pins`,
+`DELETE /api/v1/pins/{key}` and `POST /api/v1/pins/{key}/transfer`.
+
+A repository may publish only to `publish.default-cache` until a global
+administrator allows more with `muros repo caches OWNER/NAME CACHE…` or
+`PUT /api/v1/repos/{owner}/{name}/caches`. Evaluation logs warn about
+configured caches outside the list, and publishing to one fails permanently.
+`GET` on the same path reports the caches and whether they are the default.
+
 Cancelling stops pending work but cannot undo an accepted upload or pin. Deleting
 a repository alone does not discard already queued publication: its own output
 roots remain until completion/cancellation. Cancel first when deleting should

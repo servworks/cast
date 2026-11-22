@@ -16,6 +16,8 @@ memory-limit = 12884901888 # bytes across the evaluation cgroup
 sandbox = true
 procfs = "private" # private or explicitly selected parent-read-only
 timeout = "1h"
+# max-jobs = 20000 # an evaluation producing more jobs fails
+# concurrency = 1   # evaluations at once, at most one per repository; each may use memory-limit
 
 [lua]
 fuel = 5000000
@@ -35,6 +37,35 @@ cancel-running = false
 ssh-key-runtime-dir = "/run/murosd" # private copy for the Nix daemon's SSH client
 extra-substituters = []
 post-build = [] # argv arrays, executed after publishing
+# shutdown-grace = "0s" # wait this long for running builds before stopping; keep below TimeoutStopSec
+# default-nixpkgs = "github:NixOS/nixpkgs/nixos-unstable" # for job packages when the repository flake has no nixpkgs input
+
+[retention]
+# run-age = "90d"      # finished runs older than this are deleted; "0s" keeps them forever
+# runs-per-repo = 50   # the newest runs per repository are always kept
+# orphans = true       # delete logs no run, job or attempt refers to
+# interval = "1h"
+# feed-age = "14d"    # event feed entries older than this are deleted
+# artifact-age = "30d" # CI job artifacts of runs finished this long ago are deleted; "0s" keeps them
+
+[artifacts]
+# max-size = "2GiB"      # one artifact of a CI job
+# max-run-size = "10GiB" # all artifacts of one run
+
+[jobs.muros-step]
+# CI jobs run only on workers whose native system has a muros-step; murosd's own
+# system uses the one installed next to murosd. Build others from the same muros.
+# aarch64-linux = "/nix/store/...-muros-static/bin/muros-step"
+
+[secrets]
+# key-file = "/run/credentials/murosd.service/secrets-key" # 32 bytes, hex or base64; enables job secrets
+
+[ui]
+# public-infrastructure = true # false hides builder addresses, users, errors and repository credentials refs from anonymous users
+
+[api]
+# max-log-streams = 32   # concurrent raw and SSE log reads
+# admin-log-streams = 4  # extra reads reserved for signed-in administrators
 
 [polling]
 default-interval = "60s"
@@ -48,6 +79,8 @@ upstream = "https://cache.nixos.org"
 default-cache = "packages"
 # attic-token-file = "/run/credentials/murosd.service/attic-token"
 # pin-token-file = "/run/credentials/murosd.service/pin-token"
+# max-attempts = 10 # transient failures retry with backoff; then the job fails
+# concurrency = 4   # publications that upload or run post-build commands at once
 
 [auth.oidc]
 issuer = "https://id.bresilla.com/oauth2/openid/build"
@@ -55,6 +88,7 @@ client-id = "build"
 client-secret-file = "/run/credentials/murosd.service/oidc-secret"
 admin-claim = "build_role"
 admin-value = "admin"
+# trusted-proxies = ["127.0.0.1"] # proxies whose X-Forwarded-For names the browser for login limits
 
 # Use auth.proxy instead of auth.oidc for a trusted authentication proxy.
 # [auth.proxy]
@@ -65,19 +99,3 @@ admin-value = "admin"
 
 [token]
 hs256-secret-file = "/run/credentials/murosd.service/token-secret"
-
-# [forges.github]
-# kind = "github"
-# origin = "https://github.com/"
-# api-endpoint = "https://api.github.com/"
-# webhook-secret-file = "/run/credentials/murosd.service/github-hook"
-# token-file = "/run/credentials/murosd.service/github-token"
-# status-context = "muros"
-
-# [forges.gitea]
-# kind = "gitea"
-# origin = "https://git.example.org/"
-# api-endpoint = "https://git.example.org/api/v1/"
-# webhook-secret-file = "/run/credentials/murosd.service/gitea-hook"
-# token-file = "/run/credentials/murosd.service/gitea-token"
-# status-context = "muros"

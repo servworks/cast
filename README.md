@@ -3,8 +3,8 @@
 Muros builds Nix flakes on remote builders and publishes their results to attic.
 `murosd` is the daemon, `murosadm` administers it, and `muros` is the user CLI.
 
-Implementation is in progress. See [IMPLEMENTATION.md](IMPLEMENTATION.md) for
-verified milestones and remaining work; `PLAN.md` is the full specification.
+Implementation is in progress. See [the status page](book/src/status.md) for what
+works today and what is not implemented yet.
 
 ## Commands
 
@@ -65,7 +65,7 @@ oslo make build
 ## CLI
 
 ```sh
-muros login local https://build.example.org TOKEN
+printf %s "$TOKEN" | muros login local https://build.example.org -
 muros use local
 muros repo add https://example.org/team/project.git --branch main --interval 60s
 muros repo list
@@ -91,6 +91,10 @@ muros builder capabilities remote
 muros system set aarch64-linux remote
 muros system list
 muros builder remove remote
+muros builder policy remote --trusted --label kvm --slots 2
+muros exec test                 # run a job of this checkout locally
+muros repo run team/project --input seconds=60
+printf %s "$KEY" | muros secret set DEPLOY_KEY --repo team/project --ref main
 murosadm -f /etc/murosd.toml check-builders
 ```
 
@@ -307,120 +311,28 @@ sign-out must be configured separately ([oauth2-proxy endpoints](https://oauth2-
 
 Successful sign-in redirects to the repository page at `/`.
 
-## Forge webhooks, statuses and badges
+## Integrations, forges and badges
 
-Polling remains enabled; webhooks are an optional additional change source.
-Register the repository with `--forge github` or `--forge gitea`, then configure
-an instance matching its actual remote (local owner/name aliases are allowed):
+Muros has no Gitea or GitHub code. Integrations use three generic pieces:
+`POST /api/v1/repos/{owner}/{name}/triggers` hints that a ref moved (Muros
+verifies it against the repository itself), `GET /api/v1/feed` reports run and
+job lifecycle events, and `step.emit` lets a job ask the integration to act.
+`murosadm integration add NAME --repos 'team/*'` issues a scoped token. See
+[Integrations](book/src/integrations.md).
 
-```toml
-[forges.github]
-kind = "github"
-origin = "https://github.com/"
-api-endpoint = "https://api.github.com/"
-webhook-secret-file = "/run/credentials/murosd.service/github-hook"
-token-file = "/run/credentials/murosd.service/github-token"
-status-context = "muros"
-
-[forges.gitea]
-kind = "gitea"
-origin = "https://git.example.org/"
-api-endpoint = "https://git.example.org/api/v1/"
-webhook-secret-file = "/run/credentials/murosd.service/gitea-hook"
-token-file = "/run/credentials/murosd.service/gitea-token"
-status-context = "muros"
-```
-
-Enable JSON push deliveries to `/api/v1/hooks/github` or `/api/v1/hooks/gitea`
-on Muros's public origin. Give each configured instance a different random
-secret, stored in an absolute runtime file outside `/nix/store`; the file is
-limited to 4096 bytes and the value must contain at least 16 bytes. Trailing
-CR/LF is removed. Files are reread for rotation. With the NixOS module, supply
-the corresponding `services.murosd.credentials` entry for `LoadCredential`.
-HTTPS is required for forge endpoints except loopback test addresses. Any
-authentication proxy must allow these routes through; Muros authenticates
-them using the webhook signature, not a browser cookie or bearer token.
-
-Muros verifies HMAC-SHA256 over the exact raw body before parsing JSON:
-[GitHub's prefixed signature header](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
-and [Gitea's signature and delivery headers](https://docs.gitea.com/usage/repository/webhooks/)
-are handled separately. Payload URLs cannot select fetch credentials or API
-endpoints; only a uniquely matching, enabled registration is eligible. Default
-branches and configured branch globs are accepted; tags and deletion events
-are ignored. The worker fetches the registered remote's current branch head
-before enqueueing. Poll and webhook observations serialize per repository in
-the monolithic daemon, so a slow observation cannot overtake a newer one.
-
-Accepted work is durable before HTTP 202. Duplicate authenticated deliveries
-do not create another run; reuse of a queued delivery ID with a changed body
-is rejected. Receipt digests are retained for seven days after receipt, while
-pending work is never discarded by retention. The limits are 1 MiB per body,
-10 seconds to read it, eight concurrent receivers, 10,000 pending deliveries
-and 100,000 retained receipts. Capacity exhaustion returns 429; fetch failures
-retry with bounded backoff. SQLite and PostgreSQL retain the queue across
-restart. Polling also remains a fallback for missed or stale deliveries.
+`muros-forge`, shipped in the same package and as `services.muros-forge`, is
+the reference integration: signed Gitea/GitHub push webhooks become triggers,
+the feed becomes an aggregate `muros` commit status plus `muros/JOB` per CI
+job, and `release` emits create releases with the job's artifacts. See
+[Forges](book/src/forges.md). Polling needs no integration at all.
 
 `GET /badge/{owner}/{name}.svg` returns the latest default-branch build state;
-`?branch=release%2Fstable` selects another branch. Use the registered local
-owner/name, not necessarily the forge's name. The SVG uses fixed labels, has
-no executable content and is served without caching. Disabled repositories
-and branches without runs have explicit states.
+`?branch=release%2Fstable` selects another branch. The SVG uses fixed labels,
+has no executable content and is served without caching.
 
-`nix develop -c oslo make test-forge` tests signatures, real Git head checks,
-durability, bounds and badges; `test-forge-postgres` repeats against a disposable
-PostgreSQL cluster. `test-forge-browser` renders badge states in Chromium and
-saves light/dark captures under `target/forge-captures/`.
-
-### Commit statuses
-
-`token-file` enables aggregate commit statuses independently of webhooks; omit
-it for webhook-only use, or omit `webhook-secret-file` for polling plus statuses.
-Only one status-enabled instance may match a registered source. The token is a
-runtime file under the same bounds as hook secrets, containing printable ASCII
-without spaces. Files are read for each attempt. Systemd `LoadCredential` takes
-a service-start snapshot, so restart the service after rotating its source file.
-Use a GitHub token with
-[Commit statuses write permission](https://docs.github.com/en/rest/commits/statuses#create-a-commit-status)
-or a Gitea token authorized to write repository statuses.
-
-Queued, evaluating and building runs share one `pending` report. Successful
-runs report `success`; failed or cancelled runs report `failure`, with a distinct
-cancellation description. Each report links to its Muros run page. Fast runs
-can finish before pending is sent; the latest result supersedes intermediate
-reports. These are commit statuses, not GitHub Check Runs or per-attribute checks.
-
-Run creation, cancellation, completion and manual restart persist the desired
-report in the same database transaction. One outbox row represents each
-forge/source/commit/context. The most recently enqueued or manually restarted
-run owns that row; an older run finishing cannot take it back. Generations
-prevent late acknowledgements or retry errors from changing newer local work.
-Startup preserves existing ownership and backfills missing reports from the
-newest historical run per key. Disabling polling does not suppress reports for
-existing runs. Repository deletion removes its queued reports; cancel first and
-wait for delivery if a terminal status must reach the forge before deletion.
-
-The single dispatcher uses the configured API endpoint, never a payload URL.
-It verifies TLS, refuses redirects, bounds token reads to five seconds and HTTP
-requests to twenty seconds, and caps successful response bodies at 64 KiB.
-Failures retry with exponential backoff; client errors wait at least a minute
-unless the server specifies another delay. `Retry-After` and exhausted GitHub
-rate-limit windows impose a durable provider-wide cooldown, capped at one day.
-Diagnostics omit response bodies and credentials. Changing a forge endpoint,
-context or repository source invalidates queued reports for the old binding.
-
-Delivery is **at least once**: a lost acknowledgement can produce a duplicate
-external status. The local dispatcher orders its requests, but a forge accepting
-an earlier timed-out request late cannot be fenced without remote generation
-support. Muros does not claim external exactly-once or strict late-commit ordering.
-
-Run pages show result and delivery state separately. The public
-`GET /api/v1/runs/{id}/forge-status` endpoint includes generation, acknowledgement,
-attempts and sanitized errors. An empty list can mean reporting is unconfigured
-or another run owns this commit/context. `test-forge-status-browser` checks the
-delivery UI at desktop and narrow widths, saving `target/forge-status-captures/`.
-`test-forge-vm` exercises a disposable real Gitea service, remote builder and
-PostgreSQL rather than using any live forge account. Its acceptance status is
-recorded in `IMPLEMENTATION.md`.
+`nix develop -c oslo make test-forge` runs muros-forge against an in-process
+murosd and a fake forge; `test-forge-vm` uses a real Gitea, a remote worker and
+PostgreSQL; `test-forge-browser` renders badge states in Chromium.
 
 ## Migration and documentation
 
@@ -439,9 +351,14 @@ with `nix develop -c oslo make docs` or `nix build .#book`.
 ## Self-hosted CI
 
 The root `.muros.lua` registers a `build` recipe selecting `artifacts.x86_64-linux`:
-one native package containing `muros`, `murosd` and `murosadm`. Publication uses
-the server's default cache (`packages` on Hive). It does not schedule ARM jobs,
-test-only outputs, static variants or worker helpers.
+one native package containing `muros`, `murosd` and `murosadm`, and `fmt`,
+`clippy` and `test` jobs in the `.#ci` shell with a cargo cache. Pushes to `main`
+and `develop` run them. A `v*` tag also builds the static packages for
+`x86_64-linux` and `aarch64-linux`, runs `tests/check-static.sh` and
+`tests/smoke.sh` on a worker of each system, and has a `release` job emit a
+release with `muros-linux-amd64` and `muros-linux-arm64` artifacts, which
+[`muros-forge`](book/src/forges.md) attaches to the forge release. Publication
+uses the server's default cache (`packages` unless configured).
 
 `oslo make test-nix` runs the separate `ci.x86_64-linux` crane tests, Clippy and
 formatting checks. `oslo make test-selfhost` installs
@@ -449,7 +366,9 @@ formatting checks. `oslo make test-selfhost` installs
 fixture, with the unmodified repository under `source/`. That
 recipe runs the same three checks through a disposable Muros server and SSH
 builder after removing the check outputs, then verifies publication to the
-fixture's `muros-ci` cache in a real atticd.
+fixture's `muros-ci` cache in a real atticd. `oslo make test-selfhost-jobs` runs
+them as CI jobs instead, in the `.#ci` shell on a job worker, with cargo offline
+against the vendored crates of `cargoVendor.x86_64-linux`.
 Registering this repository on a persistent CI service is a separate operator action.
 
 ## Lua recipes

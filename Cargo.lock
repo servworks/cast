@@ -1978,6 +1978,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "muros-forge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "futures-util",
+ "hmac 0.12.1",
+ "httpdate",
+ "muros",
+ "muros-server",
+ "muros-token",
+ "reqwest",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "muros-server"
 version = "0.1.0"
 dependencies = [
@@ -2001,6 +2030,7 @@ dependencies = [
  "openidconnect",
  "p256 0.13.2",
  "reqwest",
+ "ring",
  "sea-orm",
  "sea-orm-migration",
  "serde",

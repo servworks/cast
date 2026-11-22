@@ -22,6 +22,9 @@ async fn fixture(
     );
     if publishing {
         config.publish.attic_endpoint = Some("http://127.0.0.1:1".parse()?);
+        let token = root.path().join("attic-token");
+        std::fs::write(&token, "fixture-attic-token")?;
+        config.publish.attic_token_file = Some(token);
     }
     let state = AppState::new(config).await?;
     let repo = database::add_repo(
@@ -203,12 +206,6 @@ async fn publication_retry_is_durable_and_cancellation_ignores_backoff() -> Resu
     let failed = wait_for(&state, &queued.id, |row| row.last_error.is_some()).await?;
     assert_eq!(failed.attempts, 1);
     assert_eq!(failed.status, "queued");
-    assert!(
-        failed
-            .last_error
-            .unwrap()
-            .contains("attic token file is not configured")
-    );
     assert!(failed.next_attempt_at > database::now());
     assert_eq!(
         job::Entity::find_by_id(&target.id)
@@ -252,11 +249,44 @@ async fn post_commands_resume_from_checkpoint_with_immutable_context() -> Result
     let (queued, _, _) = handoff(&state, &parent, &target).await?;
     let (stop, stopped) = watch::channel(false);
     let worker = tokio::spawn(run_loop(state.clone(), stopped));
-    let failed = wait_for(&state, &queued.id, |row| row.last_error.is_some()).await?;
+    let waiting = wait_for(&state, &queued.id, |row| row.last_error.is_some()).await?;
     stop.send(true)?;
     worker.await?;
-    assert!(!failed.last_error.unwrap().contains("private-diagnostic"));
-    assert_eq!(failed.status, "post-build");
+    assert!(!waiting.last_error.unwrap().contains("private-diagnostic"));
+    assert_eq!(
+        (waiting.status.as_str(), waiting.attempts),
+        ("post-build", 1)
+    );
+    assert!(waiting.next_attempt_at > database::now());
+    let mut config = (*state.config).clone();
+    config.publish.max_attempts = 1;
+    state.db.close().await?;
+    let state = AppState::new(config).await?;
+    publish_queue::Entity::update_many()
+        .col_expr(publish_queue::Column::NextAttemptAt, Expr::value(0))
+        .exec(&state.db)
+        .await?;
+    let (stop, stopped) = watch::channel(false);
+    let worker = tokio::spawn(run_loop(state.clone(), stopped));
+    let failed = wait_for(&state, &queued.id, |row| row.status == "failed").await?;
+    stop.send(true)?;
+    worker.await?;
+    assert_eq!(failed.attempts, 2);
+    let job = job::Entity::find_by_id(&target.id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(job.status, "failed");
+    assert!(job.error.unwrap().starts_with("publication failed:"));
+    assert_eq!(
+        run::Entity::find_by_id(&parent.id)
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .status,
+        "failed"
+    );
+    assert!(!root_directory(&state, &queued.id)?.exists());
     assert_eq!(
         publish_payload::Entity::find_by_id(&queued.id)
             .one(&state.db)
@@ -276,10 +306,8 @@ async fn post_commands_resume_from_checkpoint_with_immutable_context() -> Result
         .exec(&state.db)
         .await?;
     tokio::fs::write(state.config.state.path.join("allow"), "").await?;
-    publish_queue::Entity::update_many()
-        .col_expr(publish_queue::Column::NextAttemptAt, Expr::value(0))
-        .exec(&state.db)
-        .await?;
+    assert!(retry_failed(&state, &queued.id).await?);
+    assert!(retry_failed(&state, &queued.id).await.is_err());
     let (stop, stopped) = watch::channel(false);
     let worker = tokio::spawn(run_loop(state.clone(), stopped));
     wait_for(&state, &queued.id, |row| row.status == "succeeded").await?;
@@ -480,5 +508,346 @@ async fn cancelling_live_post_command_kills_its_descendants() -> Result<()> {
     tokio::time::sleep(Duration::from_millis(2200)).await;
     assert!(!state.config.state.path.join("escaped").exists());
     assert!(!root_directory(&state, &queued.id)?.exists());
+    Ok(())
+}
+
+async fn sibling(state: &AppState, parent: &run::Model, id: &str) -> Result<job::Model> {
+    let generation = uuid::Uuid::new_v4().to_string();
+    log::ActiveModel {
+        id: Set(generation.clone()),
+        path: Set("unused".into()),
+        size: Set(0),
+        truncated: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+    let target = job::ActiveModel {
+        id: Set(id.into()),
+        run_id: Set(parent.id.clone()),
+        attr: Set(format!("checks.x86_64-linux.{id}")),
+        system: Set("x86_64-linux".into()),
+        drv_path: Set(format!("{OUT}.drv")),
+        outputs: Set(json!({"out": OUT})),
+        cache_status: Set("notBuilt".into()),
+        status: Set("building".into()),
+        builder: Set(None),
+        started_at: Set(Some(database::now())),
+        finished_at: Set(None),
+        log_id: Set(Some(generation)),
+        error: Set(None),
+        attempts: Set(1),
+    }
+    .insert(&state.db)
+    .await?;
+    job_runtime::ActiveModel {
+        id: Set(target.id.clone()),
+        ordinal: Set(1),
+        cancel_requested: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+    let outputs = BTreeMap::from([("out".into(), OUT.into())]);
+    assert!(
+        enqueue(
+            state,
+            parent,
+            &target,
+            target.log_id.as_deref().unwrap(),
+            outputs,
+            false
+        )
+        .await?
+    );
+    Ok(target)
+}
+
+async fn publication(state: &AppState, job: &str) -> Result<publish_queue::Model> {
+    Ok(publish_queue::Entity::find()
+        .filter(publish_queue::Column::JobId.eq(job))
+        .one(&state.db)
+        .await?
+        .unwrap())
+}
+
+#[tokio::test]
+async fn transient_failures_stop_at_the_attempt_limit_and_release_the_run() -> Result<()> {
+    let (_root, state, parent, target) = fixture(vec![], true).await?;
+    let (queued, _, _) = handoff(&state, &parent, &target).await?;
+    let error = anyhow::anyhow!("connection refused");
+    for attempt in 1..=state.config.publish.max_attempts {
+        publish_queue::Entity::update_many()
+            .col_expr(publish_queue::Column::Attempts, Expr::value(attempt))
+            .exec(&state.db)
+            .await?;
+        retry(&state, &queued, &error).await?;
+        let row = publish_queue::Entity::find_by_id(&queued.id)
+            .one(&state.db)
+            .await?
+            .unwrap();
+        let expected = if attempt < state.config.publish.max_attempts {
+            "queued"
+        } else {
+            "failed"
+        };
+        assert_eq!(row.status, expected, "attempt {attempt}");
+    }
+    let job = job::Entity::find_by_id(&target.id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(job.status, "failed");
+    assert_eq!(
+        job.error.as_deref(),
+        Some("publication failed: connection refused")
+    );
+    let run = run::Entity::find_by_id(&parent.id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(run.status, "failed");
+    assert!(!root_directory(&state, &queued.id)?.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn permanent_failures_fail_on_the_first_attempt() -> Result<()> {
+    let (_root, state, parent, target) = fixture(vec![], true).await?;
+    let (queued, _, _) = handoff(&state, &parent, &target).await?;
+    publish_queue::Entity::update_many()
+        .col_expr(publish_queue::Column::Attempts, Expr::value(1))
+        .exec(&state.db)
+        .await?;
+    let error = muros::publish::permanent(anyhow::anyhow!("unauthorized"));
+    retry(&state, &queued, &error).await?;
+    let row = publish_queue::Entity::find_by_id(&queued.id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.attempts, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn publications_run_concurrently_except_for_a_shared_pin_and_cancel_alone() -> Result<()> {
+    let wait =
+        "touch \"started-$CI_JOB_ID\"; while [ ! -f \"release-$CI_JOB_ID\" ]; do sleep 0.02; done";
+    let (_root, state, parent, first) =
+        fixture(vec![vec!["sh".into(), "-c".into(), wait.into()]], false).await?;
+    handoff(&state, &parent, &first).await?;
+    let second = sibling(&state, &parent, "second").await?;
+    let third = sibling(&state, &parent, "third").await?;
+    publish_queue::Entity::update_many()
+        .col_expr(publish_queue::Column::PinName, Expr::value("shared"))
+        .filter(publish_queue::Column::JobId.is_in([second.id.clone(), third.id.clone()]))
+        .exec(&state.db)
+        .await?;
+    let path = |name: &str| state.config.state.path.join(name);
+    let (stop, stopped) = watch::channel(false);
+    let worker = tokio::spawn(run_loop(state.clone(), stopped));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !(path(&format!("started-{}", first.id)).exists()
+            && path("started-second").exists() | path("started-third").exists())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!(path("started-second").exists() && path("started-third").exists()));
+    job_runtime::Entity::update_many()
+        .col_expr(job_runtime::Column::CancelRequested, Expr::value(true))
+        .filter(job_runtime::Column::Id.eq(&first.id))
+        .exec(&state.db)
+        .await?;
+    let cancelled = publication(&state, &first.id).await?;
+    wait_for(&state, &cancelled.id, |row| row.status == "cancelled").await?;
+    let (running, waiting) = if path("started-second").exists() {
+        ("second", "third")
+    } else {
+        ("third", "second")
+    };
+    tokio::fs::write(path(&format!("release-{running}")), "").await?;
+    wait_for(&state, &publication(&state, running).await?.id, |row| {
+        row.status == "succeeded"
+    })
+    .await?;
+    tokio::fs::write(path(&format!("release-{waiting}")), "").await?;
+    wait_for(&state, &publication(&state, waiting).await?.id, |row| {
+        row.status == "succeeded"
+    })
+    .await?;
+    stop.send(true)?;
+    worker.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pins_belong_to_the_first_repository_that_publishes_them() -> Result<()> {
+    let (_root, state, parent, target) = fixture(vec![vec!["true".into()]], false).await?;
+    let (queued, payload, snapshot) = handoff(&state, &parent, &target).await?;
+    let endpoint = "https://cache.example.org".parse()?;
+    assert!(reserve_pin(&state, &endpoint, "pkg", &queued, &payload, &snapshot).await?);
+    let other = database::add_repo(
+        &state.db,
+        serde_json::from_value(
+            json!({"url":"https://example.org/team/other", "owner":"team", "name":"other"}),
+        )?,
+        "test",
+    )
+    .await?;
+    let mut intruder = snapshot.clone();
+    intruder.repo_id = other.id.clone();
+    intruder.run_created_at += 1;
+    let error = reserve_pin(&state, &endpoint, "pkg", &queued, &payload, &intruder)
+        .await
+        .unwrap_err();
+    assert!(muros::publish::is_permanent(&error));
+    assert!(
+        format!("{error:#}").contains("owned by team/project"),
+        "{error:#}"
+    );
+    assert!(reserve_pin(&state, &endpoint, "pkg", &queued, &payload, &snapshot).await?);
+    pin_owner::Entity::delete_many().exec(&state.db).await?;
+    recover(&state).await?;
+    assert_eq!(pin_owner::Entity::find().count(&state.db).await?, 0);
+    assert!(reserve_pin(&state, &endpoint, "pkg", &queued, &payload, &intruder).await?);
+    let owner = pin_owner::Entity::find().one(&state.db).await?.unwrap();
+    assert_eq!(owner.repo_id, other.id);
+    assert_eq!(owner.name, "pkg");
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_gives_pins_of_earlier_publications_to_their_repository() -> Result<()> {
+    let (_root, state, parent, target) = fixture(vec![vec!["true".into()]], true).await?;
+    let (queued, _, snapshot) = handoff(&state, &parent, &target).await?;
+    let mut named = queued.clone().into_active_model();
+    named.pin_name = Set(Some("pkg".into()));
+    named.update(&state.db).await?;
+    let endpoint = state.config.publish.attic_endpoint.clone().unwrap();
+    let (_, key) = pin_key(&endpoint, "pkg")?;
+    pin_generation::ActiveModel {
+        id: Set(key.clone()),
+        run_created_at: Set(snapshot.run_created_at),
+        queued_at: Set(database::now()),
+        publication_id: Set(queued.id.clone()),
+    }
+    .insert(&state.db)
+    .await?;
+    pin_owner::Entity::delete_many().exec(&state.db).await?;
+    recover(&state).await?;
+    let owner = pin_owner::Entity::find_by_id(&key)
+        .one(&state.db)
+        .await?
+        .expect("startup seeds the owner from the existing pin generation");
+    assert_eq!(owner.repo_id, parent.repo_id);
+    assert_eq!(owner.name, "pkg");
+    recover(&state).await?;
+    assert_eq!(
+        pin_owner::Entity::find().count(&state.db).await?,
+        1,
+        "seeding is idempotent"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn publications_only_reach_caches_the_repository_may_use() -> Result<()> {
+    let (_root, state, parent, target) = fixture(vec![], true).await?;
+    assert!(allowed_caches(&state, &parent.repo_id).await?.is_none());
+    crate::api::isolation::store_caches(&state, &parent.repo_id, &["other".into()])
+        .await
+        .map_err(|_| anyhow::anyhow!("storing caches"))?;
+    let outputs = BTreeMap::from([("out".into(), OUT.into())]);
+    let error = enqueue(
+        &state,
+        &parent,
+        &target,
+        target.log_id.as_deref().unwrap(),
+        outputs.clone(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(muros::publish::is_permanent(&error));
+    assert!(
+        format!("{error:#}").contains("cache packages is not allowed"),
+        "{error:#}"
+    );
+    assert_eq!(publish_queue::Entity::find().count(&state.db).await?, 0);
+    let plain = muros::repo_config::RepoConfig::default();
+    assert_eq!(
+        disallowed_caches(&state, &parent.repo_id, &plain).await?,
+        std::slice::from_ref(&state.config.publish.default_cache),
+        "a configuration without a cache falls back to the server default"
+    );
+    let mut named = plain.clone();
+    named.cache.default = Some("other".into());
+    assert!(
+        disallowed_caches(&state, &parent.repo_id, &named)
+            .await?
+            .is_empty()
+    );
+    crate::api::isolation::store_caches(
+        &state,
+        &parent.repo_id,
+        &["other".into(), "packages".into()],
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("storing caches"))?;
+    assert!(
+        enqueue(
+            &state,
+            &parent,
+            &target,
+            target.log_id.as_deref().unwrap(),
+            outputs,
+            false
+        )
+        .await?
+    );
+    assert_eq!(
+        allowed_caches(&state, &parent.repo_id).await?.unwrap(),
+        ["other", "packages"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn publications_sharing_a_pin_key_or_a_job_never_run_together() -> Result<()> {
+    let row = |id: &str, job: &str, pin: Option<&str>| publish_queue::Model {
+        id: id.into(),
+        job_id: job.into(),
+        target_cache: "packages".into(),
+        pin_name: pin.map(str::to_owned),
+        attempts: 0,
+        last_error: None,
+        next_attempt_at: 0,
+        status: "queued".into(),
+    };
+    let idle = tokio::spawn(async {}).abort_handle();
+    let active = HashMap::from([(
+        "running".to_owned(),
+        Active {
+            queued: row("running", "job-a", Some("pkg")),
+            task: idle,
+        },
+    )]);
+    let endpoint: url::Url = "https://cache.example.org/".parse()?;
+    for check in [Some(&endpoint), None] {
+        assert!(conflicts(
+            &active,
+            &row("same-pin", "job-b", Some("pkg")),
+            check
+        ));
+        assert!(conflicts(&active, &row("same-job", "job-a", None), check));
+        assert!(!conflicts(
+            &active,
+            &row("other-pin", "job-c", Some("lib")),
+            check
+        ));
+        assert!(!conflicts(&active, &row("unpinned", "job-d", None), check));
+    }
     Ok(())
 }

@@ -34,8 +34,6 @@ pub struct AddRepo {
     pub default_branch: String,
     #[serde(default = "default_interval")]
     pub poll_interval: u64,
-    #[serde(default)]
-    pub forge: Forge,
     pub credentials_ref: Option<String>,
 }
 
@@ -45,25 +43,6 @@ fn default_branch() -> String {
 
 fn default_interval() -> u64 {
     60
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Forge {
-    Gitea,
-    Github,
-    #[default]
-    Plain,
-}
-
-impl Forge {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Gitea => "gitea",
-            Self::Github => "github",
-            Self::Plain => "plain",
-        }
-    }
 }
 
 pub fn validate_repo_component(value: &str) -> anyhow::Result<()> {

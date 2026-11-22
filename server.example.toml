@@ -1,0 +1,19 @@
+# Local development configuration for `oslo make run`.
+# Copy to server.toml and adjust; server.toml is ignored by Git.
+# server/src/config-template.toml documents every key for production.
+
+listen = "127.0.0.1:8090"
+api-endpoint = "http://localhost:8090/"
+allowed-hosts = ["localhost", "127.0.0.1"]
+
+[database]
+url = "sqlite:///tmp/muros-dev/server.db?mode=rwc"
+
+[state]
+path = "/tmp/muros-dev"
+
+[eval]
+sandbox = false # cgroup delegation is only available under the NixOS service
+
+[build]
+gc-roots = "/tmp/muros-dev/roots"

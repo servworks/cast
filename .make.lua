@@ -10,8 +10,12 @@ make.recipe { name = "build", desc = "build all three programs",
   run = function() sh.cargo("build", "--workspace", "--all-targets") end }
 make.alias("b", "build")
 
-make.recipe { name = "run", desc = "start murosd with server.toml",
-  run = function() sh.cargo("run", "--bin", "murosd", "--", "-f", "server.toml") end }
+make.recipe { name = "run", desc = "start murosd with server.toml (copy server.example.toml first)",
+  run = function()
+    assert(oslo.run { "test", "-f", "server.toml" }.ok,
+      "server.toml is missing; copy server.example.toml to server.toml and adjust it")
+    sh.cargo("run", "--bin", "murosd", "--", "-f", "server.toml")
+  end }
 make.alias("r", "run")
 
 make.recipe { name = "test", desc = "test every workspace target",
@@ -36,45 +40,32 @@ make.recipe { name = "test-artifacts", desc = "production artifact selection and
 make.recipe { name = "test-lua-worker", desc = "actual isolated Luna worker, offline CLI and process limits",
   run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "recipes", "--", "--include-ignored", "--nocapture") end }
 
-make.recipe { name = "test-hive-sudo", desc = "temporary sudoers validation, private bind mount, revoke and failure cleanup",
-  run = function() script("tests/hive-temporary-sudo.sh") end }
-
-make.recipe { name = "test-hive-ui", desc = "read-only browser checks against the live Hive deployment",
-  run = function()
-    assert(oslo.run { assert(os.getenv("MUROS_TEST_NODE")), "tests/hive-browser.cjs" }.ok)
-  end }
-
-make.recipe { name = "test-hive-parity", desc = "original Hive pages, pixel comparisons, real Muros controls and CSRF",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "ui", "hive_parity", "--", "--ignored", "--nocapture") end }
-
-make.recipe { name = "test-hive-live-parity", desc = "compare active Hive HTML with the original read-only renderer",
-  run = function()
-    assert(oslo.run { assert(os.getenv("MUROS_TEST_NODE")), "tests/hive-live-parity.cjs" }.ok)
-  end }
+make.recipe { name = "test-logs", desc = "appends stay fast while readers decode a 64 MiB live log",
+  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--lib", "logs::tests", "--", "--include-ignored") end }
 
 make.recipe { name = "test-cli", desc = "CLI parsing, raw log streams, exit codes and executable API workflows",
   run = function() sh.cargo("test", "--locked", "-p", "muros-client", "--all-targets", "--", "--nocapture") end }
 
+make.recipe { name = "test-exec", desc = "muros exec: sandboxed Lua, discovered recipes, needed jobs and printed emits",
+  run = function() sh.cargo("test", "--locked", "-p", "muros-client", "--test", "exec", "--", "--ignored", "--nocapture") end }
+
 make.recipe { name = "test-import", desc = "state snapshot validation, atomic import and executable admin workflows",
   run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "import_state", "--", "--nocapture") end }
 
-make.recipe { name = "test-import-postgres", desc = "atomic state imports and conflicts on disposable PostgreSQL",
+make.recipe { name = "test-import-postgres", desc = "atomic state imports, conflicts and the frozen schema on disposable PostgreSQL",
   run = function() script("tests/import-postgres.sh") end }
 
 make.recipe { name = "test-import-vm", desc = "SQLite/PostgreSQL imports, SSH source preservation and actual remote builds",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.import-state", "--no-link") end }
 
-make.recipe { name = "test-forge", desc = "signed webhooks, durable delivery, real Git heads and SVG badges",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "forge", "--test", "forge_status", "--", "--nocapture") end }
+make.recipe { name = "test-forge", desc = "muros-forge: signed webhooks to triggers, feed to statuses, release emits, SVG badges",
+  run = function() sh.cargo("test", "--locked", "-p", "muros-forge", "-p", "muros-server", "--test", "end_to_end", "--test", "badge", "--", "--nocapture") end }
 
-make.recipe { name = "test-forge-postgres", desc = "forge protocol and concurrent delivery on disposable PostgreSQL",
+make.recipe { name = "test-forge-postgres", desc = "trigger admission, repository rules and the dispatch window on disposable PostgreSQL",
   run = function() script("tests/forge-postgres.sh") end }
 
 make.recipe { name = "test-forge-browser", desc = "render SVG badge states in Chromium on light and dark backgrounds",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "forge", "browser_badges", "--", "--ignored", "--nocapture") end }
-
-make.recipe { name = "test-forge-status-browser", desc = "render pending, failed and delivered forge status information in Chromium",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "forge_status", "browser_status_delivery", "--", "--ignored", "--nocapture") end }
+  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "badge", "browser_badges", "--", "--ignored", "--nocapture") end }
 
 make.recipe { name = "test-forge-vm", desc = "real Gitea webhooks, remote builds, commit statuses and crash recovery",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.forge", "--no-link") end }
@@ -131,6 +122,12 @@ make.recipe { name = "test-fairness", desc = "three queued repositories rotate t
 make.recipe { name = "test-container", desc = "user-namespaced deployment-style container, sandbox isolation and real SSH build",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.container", "--no-link") end }
 
+make.recipe { name = "test-release", desc = "the v* release block of .muros.lua on an x86 and an emulated aarch64 worker (needs aarch64 emulation on the host)",
+  run = function() script("tests/nix-build.sh", "checks.x86_64-linux.release", "--no-link") end }
+
+make.recipe { name = "test-selfhost-jobs", desc = "Muros runs its own fmt, Clippy and tests as CI jobs on a worker, offline from vendored crates",
+  run = function() script("tests/nix-build.sh", "checks.x86_64-linux.selfhost-jobs", "--no-link") end }
+
 make.recipe { name = "test-selfhost", desc = "Muros runs its actual Rust tests, Clippy and fmt remotely and publishes the results",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.selfhost", "--no-link") end }
 
@@ -181,7 +178,7 @@ make.recipe { name = "test-pipeline", desc = "repository-to-remote-build, logs, 
 make.recipe { name = "test-lua-vm", desc = "Lua conditions, multiple remote recipes, restart, failure and recovery VM",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.recipes", "--no-link") end }
 
-make.recipe { name = "test-retry", desc = "real cache transport failures and exactly one retry VM test",
+make.recipe { name = "test-retry", desc = "a cached output that fails to download is fetched again or built on a worker",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.retry", "--no-link") end }
 
 make.recipe { name = "test-reuse", desc = "failed-result reuse, provenance, manual retry and available-output precedence VM test",
@@ -189,6 +186,9 @@ make.recipe { name = "test-reuse", desc = "failed-result reuse, provenance, manu
 
 make.recipe { name = "test-publish-queue", desc = "durable post-build queue, named outputs, GC retention and crash recovery VM test",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.publish-queue", "--no-link") end }
+
+make.recipe { name = "test-jobs", desc = "Lua CI jobs in DynamicUser units on a real worker VM test",
+  run = function() script("tests/nix-build.sh", "checks.x86_64-linux.jobs", "--no-link") end }
 
 make.recipe { name = "test-publish", desc = "real atticd, deployment pins, HTTP faults and large direct-upload VM test",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.publish", "--no-link") end }

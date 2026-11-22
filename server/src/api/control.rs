@@ -16,7 +16,9 @@ use crate::{
     access::Identity,
     database::{
         self,
-        entities::{job, job_restart, job_reuse, job_runtime, repo, run, run_policy},
+        entities::{
+            job, job_restart, job_reuse, job_runtime, publish_queue, repo, run, run_policy,
+        },
     },
     scheduler,
 };
@@ -26,6 +28,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/runs/{id}/cancel", post(cancel))
         .route("/api/v1/runs/{id}/restart", post(restart))
         .route("/api/v1/jobs/{id}/restart", post(restart_job))
+        .route("/api/v1/publications/{id}/retry", post(retry_publication))
 }
 
 async fn authorize(
@@ -57,19 +60,27 @@ pub(crate) async fn cancel(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     authorize(&state, &identity, &id).await?;
+    if cancel_run(&state, &id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::Conflict)
+    }
+}
+
+pub(crate) async fn cancel_run(state: &AppState, id: &str) -> anyhow::Result<bool> {
     let tx = state.db.begin().await?;
     let changed = run::Entity::update_many()
         .col_expr(run::Column::Status, Expr::value("cancelled"))
         .col_expr(run::Column::FinishedAt, Expr::value(database::now()))
-        .filter(run::Column::Id.eq(&id))
+        .filter(run::Column::Id.eq(id))
         .filter(run::Column::Status.is_in(["queued", "evaluating", "building"]))
         .exec(&tx)
         .await?;
     if changed.rows_affected == 0 {
-        return Err(ApiError::Conflict);
+        return Ok(false);
     }
     let jobs = job::Entity::find()
-        .filter(job::Column::RunId.eq(&id))
+        .filter(job::Column::RunId.eq(id))
         .all(&tx)
         .await?;
     job_runtime::Entity::update_many()
@@ -77,17 +88,13 @@ pub(crate) async fn cancel(
         .filter(job_runtime::Column::Id.is_in(jobs.iter().map(|job| job.id.clone())))
         .exec(&tx)
         .await?;
-    job::Entity::update_many()
-        .col_expr(job::Column::Status, Expr::value("skipped"))
-        .col_expr(job::Column::FinishedAt, Expr::value(database::now()))
-        .filter(job::Column::RunId.eq(&id))
-        .filter(job::Column::Status.eq("queued"))
-        .exec(&tx)
-        .await?;
-    crate::forge::status::record(&state, &tx, &id, false).await?;
+    crate::ci::cancel_queued(&tx, id, "run cancelled").await?;
+    crate::feed::record_run(&tx, id).await?;
     tx.commit().await?;
-    scheduler::finish_run(&state, &id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    state.feed.notify();
+    scheduler::finish_run(state, id).await?;
+    state.dispatch.notify_one();
+    Ok(true)
 }
 
 pub(crate) async fn restart(
@@ -107,6 +114,31 @@ pub(crate) async fn restart_enabled(
     schedule_restart(state, identity, id, None, true, Some(event)).await
 }
 
+pub(crate) async fn retry_publication(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let publication = publish_queue::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let job = job::Entity::find_by_id(&publication.job_id)
+        .one(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    authorize(&state, &identity, &job.run_id).await?;
+    if !crate::publishing::retry_failed(&state, &id)
+        .await
+        .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?
+    {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(
+        json!({"id": id, "run_id": job.run_id, "status": "queued"}),
+    ))
+}
+
 pub(crate) async fn restart_job(
     State(state): State<AppState>,
     identity: Identity,
@@ -116,6 +148,25 @@ pub(crate) async fn restart_job(
         .one(&state.db)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if job.status == "interrupted" {
+        authorize(&state, &identity, &job.run_id).await?;
+        let requeued = job::Entity::update_many()
+            .col_expr(job::Column::Status, Expr::value("queued"))
+            .col_expr(job::Column::Error, Expr::value(Option::<String>::None))
+            .col_expr(job::Column::StartedAt, Expr::value(Option::<i64>::None))
+            .col_expr(job::Column::FinishedAt, Expr::value(Option::<i64>::None))
+            .filter(job::Column::Id.eq(&id))
+            .filter(job::Column::Status.eq("interrupted"))
+            .exec(&state.db)
+            .await?;
+        if requeued.rows_affected != 1 {
+            return Err(ApiError::Conflict);
+        }
+        state.dispatch.notify_one();
+        return Ok(Json(
+            json!({"id": job.run_id, "run_id": job.run_id, "status": "queued"}),
+        ));
+    }
     schedule_restart(&state, &identity, &job.run_id, Some(&id), false, None).await
 }
 
@@ -175,7 +226,7 @@ async fn schedule_restart(
         if target.run_id != id
             || !matches!(
                 target.status.as_str(),
-                "succeeded" | "cached" | "failed" | "skipped"
+                "succeeded" | "cached" | "failed" | "skipped" | "cancelled"
             )
         {
             return Err(ApiError::Conflict);
@@ -247,8 +298,9 @@ async fn schedule_restart(
         .filter(run::Column::Id.eq(id))
         .exec(&tx)
         .await?;
-    crate::forge::status::record(state, &tx, id, true).await?;
+    crate::feed::record_run(&tx, id).await?;
     tx.commit().await?;
+    state.feed.notify();
     Ok(Json(
         json!({"id": selected.unwrap_or(id), "run_id": id, "status": "queued"}),
     ))

@@ -86,11 +86,15 @@ impl TriggerRules {
         matches(&self.tags, tag, false) && !matches(&self.tags_ignore, tag, false)
     }
 
-    pub fn changed(&self, files: &[String]) -> bool {
-        if self.paths.is_empty() && self.paths_ignore.is_empty() {
+    pub fn filters_paths(&self) -> bool {
+        !self.paths.is_empty() || !self.paths_ignore.is_empty()
+    }
+
+    pub fn changed(&self, changes: &crate::git::Changes) -> bool {
+        if !self.filters_paths() || !changes.complete {
             return true;
         }
-        files.iter().any(|path| {
+        changes.files.iter().any(|path| {
             (self.paths.is_empty() || matches(&self.paths, path, true))
                 && !matches(&self.paths_ignore, path, true)
         })
@@ -133,9 +137,15 @@ mod tests {
         assert!(!rules.branch("develop", "develop"));
         assert!(rules.tag("v0.6.4"));
         assert!(!rules.tag("v0.6.4-rc1"));
-        assert!(rules.changed(&["src/main.rs".into()]));
-        assert!(!rules.changed(&["src/docs/readme.md".into(), "README.md".into()]));
-        assert!(TriggerRules::default().changed(&[]));
+        let changes = |files: &[&str], complete| crate::git::Changes {
+            files: files.iter().map(|file| (*file).to_owned()).collect(),
+            complete,
+        };
+        assert!(rules.changed(&changes(&["src/main.rs"], true)));
+        assert!(!rules.changed(&changes(&["src/docs/readme.md", "README.md"], true)));
+        assert!(rules.changed(&changes(&["src/docs/readme.md"], false)));
+        assert!(TriggerRules::default().changed(&changes(&[], true)));
+        assert!(rules.filters_paths() && !TriggerRules::default().filters_paths());
         Ok(())
     }
 }

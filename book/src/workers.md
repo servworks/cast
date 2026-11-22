@@ -26,6 +26,55 @@ services.muros-worker = {
 };
 ```
 
+`jobs.enable = true` also lets the worker run [Lua jobs](recipes.md#jobs). The
+session then accepts one more operation, which starts a transient
+`muros-job-*.service` through `systemd-run`. A polkit rule allows the worker
+account to start only units with that prefix. The unit runs the `muros-step`
+store path the server copied, as a `DynamicUser` with `PrivateTmp`,
+`ProtectSystem=strict`, `ProtectHome`, `NoNewPrivileges`, `PrivateDevices` and
+`jobs.memoryMax` (default `8G`) and `jobs.tasksMax` (default 4096). The SSH
+account itself still never runs repository code. Without `jobs.enable` the
+operation is refused, and the worker only builds. A job may ask for less memory
+or for CPUs (`resources`), up to `jobs.cpusMax` (default 256), and a timeout up
+to `jobs.timeoutMax` seconds (default 86400). The worker's v3 session profile
+reports these ceilings and its `jobs.features`, so the server sends a job only
+to workers whose ceilings fit it and says which ceiling refused it otherwise.
+
+Before a worker gets its first job, the server probes it: it starts a job unit
+that only reports the UID it runs as, its `muros-step` version and the native
+system it runs on, and the worker is used for jobs only if
+that UID is a `DynamicUser`, the version is the server's and the system is the
+worker's own. A failed probe is retried after ten minutes.
+`muros builder probe-jobs NAME` probes at once, and
+`GET /api/v1/builders/{name}/policy` shows the result. A worker runs as many
+jobs at once as its Nix `jobs` count, or `muros builder policy NAME --slots N`.
+Jobs wait while every suitable worker is busy, and queued jobs of different runs
+take turns. A job whose worker failed it for an infrastructure reason, such as
+a dropped SSH session, runs once more, on another worker when one fits.
+
+Jobs also respect the worker's policy: `--trusted` workers receive secrets and
+never run untrusted changes, `--label` values must cover a job's `labels` and
+`features`, and `jobs.features` lists the sandbox relaxations (`kvm`, `userns`)
+the operator allows. Every ten minutes the worker deletes [job
+caches](recipes.md#jobs) unused for `jobs.cacheAge` (default `14d`), then the
+least recently used ones until all fit in `jobs.cacheSize` (default `50G`).
+`muros builder inspect NAME` shows the result of the last pass under `caches`:
+its size, entries, limits and what it evicted. A job runs only on a worker
+whose native system is the job's `system`, even if the worker can also build
+that system under emulation; emulated job systems are not supported.
+
+The server runs its own `muros-step` on workers of its own system. Workers of
+another system need a `muros-step` built from the same muros for that system,
+such as the static package:
+
+```nix
+services.murosd.stepPackages.aarch64-linux = muros.packages.aarch64-linux.muros-static;
+```
+
+This sets `jobs.muros-step.aarch64-linux` in the server's TOML. The job probe
+checks that the worker's `muros-step` has the server's version and runs as the
+worker's native system.
+
 Activation is a separate administrator operation. The dedicated account defaults
 to `muros-worker`; register that username in Muros. No emulator is installed by
 default. The explicit emulation option affects the host kernel's binfmt setup.
@@ -101,7 +150,10 @@ availability is not a claim of acceptance on all systemd distributions or versio
 Configure `build.ssh-key-file` and `build.probe-expression` on the coordinator.
 The NixOS service module supplies the pinned `muros-probe` expression package.
 Other installations must supply the same expression explicitly; an arbitrary
-user-provided expression is not an equivalent execution test.
+user-provided expression is not an equivalent execution test. Builds reach
+workers through the coordinator's nix-daemon, so on a coordinator outside NixOS
+set `NIX_SSHOPTS` (batch mode, strict host keys, only the given identity) on the
+nix-daemon service rather than on murosd; the NixOS module does this for you.
 
 ```sh
 muros builder add remote --address builder.example.org \

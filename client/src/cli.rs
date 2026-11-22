@@ -18,7 +18,12 @@ pub enum Command {
     Login {
         name: String,
         url: url::Url,
+        #[arg(
+            help = "Token, or - to read it from stdin; MUROS_TOKEN is used when omitted. A literal token is visible in shell history and process listings"
+        )]
         token: Option<String>,
+        #[arg(long, help = "Allow plain HTTP to a host other than loopback")]
+        insecure_http: bool,
     },
     Use {
         name: String,
@@ -35,6 +40,11 @@ pub enum Command {
         #[command(subcommand)]
         command: JobCommand,
     },
+    #[command(about = "List or download a CI job's artifacts")]
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactCommand,
+    },
     Log {
         id: String,
         #[arg(long)]
@@ -45,6 +55,27 @@ pub enum Command {
     Builder {
         #[command(subcommand)]
         command: BuilderCommand,
+    },
+    #[command(about = "Run a job of this checkout locally, as a worker would")]
+    Exec {
+        job: String,
+        #[arg(long, default_value = "push")]
+        event: String,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long = "input", value_parser = input_pair, help = "NAME=VALUE for muros.input; repeatable")]
+        inputs: Vec<(String, String)>,
+        #[arg(long = "secret", value_parser = input_pair, help = "NAME=VALUE or NAME=@FILE; repeatable")]
+        secrets: Vec<(String, String)>,
+        #[arg(long, help = "Run only this job, not the jobs it needs")]
+        only: bool,
+        #[arg(long, help = "Run without the bubblewrap sandbox")]
+        no_sandbox: bool,
+    },
+    #[command(about = "Manage job secrets; values are read from stdin and never shown again")]
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
     },
     System {
         #[command(subcommand)]
@@ -65,8 +96,6 @@ pub enum RepoCommand {
         branch: String,
         #[arg(long, default_value = "60s", value_parser = humantime::parse_duration)]
         interval: Duration,
-        #[arg(long, default_value = "plain", value_parser = ["plain", "gitea", "github"])]
-        forge: String,
         #[arg(long)]
         credentials_ref: Option<String>,
     },
@@ -79,6 +108,17 @@ pub enum RepoCommand {
     },
     Disable {
         repo: String,
+    },
+    #[command(about = "Start a run of the default branch, giving values for muros.input")]
+    Run {
+        repo: String,
+        #[arg(long = "input", value_parser = input_pair, help = "NAME=VALUE; repeatable")]
+        inputs: Vec<(String, String)>,
+    },
+    #[command(about = "Show the caches a repository may publish to, or replace them (admin)")]
+    Caches {
+        repo: String,
+        caches: Vec<String>,
     },
 }
 
@@ -116,6 +156,10 @@ pub enum RunCommand {
 
 #[derive(Subcommand)]
 pub enum JobCommand {
+    #[command(about = "Requeue one job of a finished run, or an interrupted CI job")]
+    Restart {
+        id: String,
+    },
     Attempts {
         id: String,
     },
@@ -129,7 +173,60 @@ pub enum JobCommand {
 }
 
 #[derive(Subcommand)]
+pub enum ArtifactCommand {
+    #[command(about = "List a job's artifacts")]
+    List { job: String },
+    #[command(about = "Download one artifact as a tar archive")]
+    Get {
+        job: String,
+        name: String,
+        #[arg(long, short, help = "Write to this file instead of stdout")]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SecretCommand {
+    Set {
+        name: String,
+        #[arg(
+            long,
+            help = "Scope the secret to OWNER/NAME instead of the whole server"
+        )]
+        repo: Option<String>,
+        #[arg(
+            long = "ref",
+            help = "Branch or tag pattern allowed to use it; repeatable"
+        )]
+        refs: Vec<String>,
+    },
+    List {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    Rm {
+        name: String,
+        #[arg(long)]
+        repo: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum BuilderCommand {
+    #[command(about = "Mark a worker trusted (it may receive secrets) and set its labels")]
+    Policy {
+        name: String,
+        #[arg(long)]
+        trusted: bool,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        #[arg(long, help = "CI jobs this worker runs at once")]
+        slots: Option<i32>,
+    },
+    #[command(about = "Run a trivial job on a worker to verify the job sandbox")]
+    ProbeJobs {
+        name: String,
+    },
     List,
     #[command(about = "Create or replace a builder; disabled unless --enabled is supplied")]
     Add {
@@ -201,4 +298,11 @@ fn poll_interval(value: &str) -> Result<Duration, String> {
         return Err("poll interval must be between 100ms and 60s".into());
     }
     Ok(duration)
+}
+
+fn input_pair(value: &str) -> Result<(String, String), String> {
+    value
+        .split_once('=')
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .ok_or_else(|| "expected NAME=VALUE".into())
 }

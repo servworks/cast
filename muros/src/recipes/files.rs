@@ -49,6 +49,14 @@ impl Files {
     }
 
     fn open(&self, path: &str) -> Result<Option<File>> {
+        self.open_as(path, false)
+    }
+
+    fn probe(&self, path: &str) -> Result<Option<File>> {
+        self.open_as(path, true)
+    }
+
+    fn open_as(&self, path: &str, probe: bool) -> Result<Option<File>> {
         self.charge()?;
         validate_path(path)?;
         let mut directory = self.root.try_clone()?;
@@ -70,6 +78,7 @@ impl Files {
             ) {
                 Ok(fd) => fd,
                 Err(Errno::ENOENT) => return Ok(None),
+                Err(Errno::ELOOP | Errno::ENOTDIR) if probe => return Ok(None),
                 Err(error) => {
                     return Err(error).with_context(|| {
                         format!("opening repository path {path:?}; symlinks are not allowed")
@@ -79,6 +88,9 @@ impl Files {
             // Takes ownership of the descriptor returned by openat.
             directory = unsafe { File::from_raw_fd(fd) };
             let metadata = directory.metadata()?;
+            if probe && !metadata.is_file() && !metadata.is_dir() {
+                return Ok(None);
+            }
             ensure!(
                 metadata.is_file() || metadata.is_dir(),
                 "repository path is not a regular file or directory"
@@ -88,12 +100,12 @@ impl Files {
     }
 
     pub fn exists(&self, path: &str) -> Result<bool> {
-        Ok(self.open(path)?.is_some())
+        Ok(self.probe(path)?.is_some())
     }
 
     pub fn is_file(&self, path: &str) -> Result<bool> {
         Ok(self
-            .open(path)?
+            .probe(path)?
             .map(|file| file.metadata())
             .transpose()?
             .is_some_and(|meta| meta.is_file()))
@@ -101,13 +113,42 @@ impl Files {
 
     pub fn is_dir(&self, path: &str) -> Result<bool> {
         Ok(self
-            .open(path)?
+            .probe(path)?
             .map(|file| file.metadata())
             .transpose()?
             .is_some_and(|meta| meta.is_dir()))
     }
 
     pub fn read(&self, path: &str) -> Result<String> {
+        String::from_utf8(self.read_bytes(path)?).context("repository file is not UTF-8")
+    }
+
+    pub fn hash(&self, patterns: &[String]) -> Result<String> {
+        use sha2::Digest;
+        ensure!(
+            !patterns.is_empty() && patterns.len() <= 64,
+            "files.hash needs 1 to 64 patterns"
+        );
+        let mut paths = std::collections::BTreeSet::new();
+        for pattern in patterns {
+            if pattern.contains(['*', '?', '[']) {
+                paths.extend(self.glob(pattern)?);
+            } else if self.is_file(pattern)? {
+                paths.insert(pattern.clone());
+            }
+        }
+        let mut digest = sha2::Sha256::new();
+        for path in paths {
+            let bytes = self.read_bytes(&path)?;
+            digest.update(path.as_bytes());
+            digest.update([0]);
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(&bytes);
+        }
+        Ok(format!("{:x}", digest.finalize()))
+    }
+
+    fn read_bytes(&self, path: &str) -> Result<Vec<u8>> {
         let file = self
             .open(path)?
             .with_context(|| format!("repository file {path:?} does not exist"))?;
@@ -121,7 +162,7 @@ impl Files {
         let total = self.bytes.get().saturating_add(bytes.len());
         self.bytes.set(total);
         ensure!(total <= TOTAL_BYTES, "repository read budget exceeds 8 MiB");
-        String::from_utf8(bytes).context("repository file is not UTF-8")
+        Ok(bytes)
     }
 
     pub fn glob(&self, pattern: &str) -> Result<Vec<String>> {
@@ -130,7 +171,15 @@ impl Files {
         let pattern = glob::Pattern::new(pattern)?;
         let mut entries = Vec::new();
         let mut visited = 0;
-        Self::walk(self.root.try_clone()?, "", 0, &mut visited, &mut entries)?;
+        let fresh = openat(
+            Some(self.root.as_raw_fd()),
+            ".",
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        // Takes ownership of a second root descriptor with its own read position.
+        let root = unsafe { File::from_raw_fd(fresh) };
+        Self::walk(root, "", 0, &mut visited, &mut entries)?;
         entries.retain(|path| {
             pattern.matches_with(
                 path,

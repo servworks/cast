@@ -1,4 +1,7 @@
-mod recipe_plan;
+pub mod jobs;
+pub(crate) mod recipe_plan;
+
+const ERROR_BYTES: usize = 16 * 1024;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -15,8 +18,8 @@ use muros::{
     git::Git,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
-    QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
+    TransactionTrait,
     sea_query::{Expr, OnConflict},
 };
 use serde_json::{Value, json};
@@ -40,6 +43,10 @@ pub struct Pipeline {
     stop: watch::Sender<bool>,
     tasks: JoinSet<()>,
 }
+
+/// How long a settings save or Build now waits behind a poll of the same repository;
+/// the lock is first-come, first-served.
+pub(crate) const SOURCE_WAIT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub(crate) struct SourceLocks {
@@ -74,7 +81,6 @@ impl Pipeline {
         crate::scheduler::recover(&state).await?;
         crate::workers::recover(&state).await?;
         crate::roots::recover(&state).await?;
-        crate::forge::status::recover(&state).await?;
         let cgroups = match CgroupRoot::prepare() {
             Ok(root) => Some(root),
             Err(error) => {
@@ -88,14 +94,10 @@ impl Pipeline {
         tasks.spawn(crate::scheduler::run_loop(state.clone(), stopped.clone()));
         tasks.spawn(crate::workers::run_loop(state.clone(), stopped.clone()));
         tasks.spawn(crate::publishing::run_loop(state.clone(), stopped.clone()));
-        tasks.spawn(crate::forge::hooks::run_loop(
-            state.clone(),
-            stopped.clone(),
-        ));
-        tasks.spawn(crate::forge::status::run_loop(
-            state.clone(),
-            stopped.clone(),
-        ));
+        tasks.spawn(crate::retention::run_loop(state.clone(), stopped.clone()));
+        tasks.spawn(crate::ci::run_loop(state.clone(), stopped.clone()));
+        tasks.spawn(crate::schedules::run_loop(state.clone(), stopped.clone()));
+        tasks.spawn(crate::triggers::run_loop(state.clone(), stopped.clone()));
         tasks.spawn(eval_loop(state, Arc::new(cgroups), stopped));
         Ok(Self { stop, tasks })
     }
@@ -116,12 +118,7 @@ async fn recover(state: &AppState) -> Result<()> {
         .all(&state.db)
         .await?
     {
-        fail_run(
-            state,
-            &interrupted.id,
-            "evaluation interrupted by server restart",
-        )
-        .await?;
+        requeue_run(state, &interrupted.id).await?;
         if let Some(id) = &interrupted.eval_log_id {
             crate::logs::recover(state, id).await?;
         }
@@ -147,7 +144,42 @@ async fn recover(state: &AppState) -> Result<()> {
         )
         .await;
     }
+    sweep_temporary(state).await;
     Ok(())
+}
+
+async fn sweep_temporary(state: &AppState) {
+    use std::os::unix::fs::MetadataExt;
+    let uid = nix::unistd::getuid().as_raw();
+    let stale = state.config.build.timeout + Duration::from_secs(3600);
+    for (directory, prefix, age) in [
+        (state.config.state.path.as_path(), ".tmp", None),
+        (Path::new("/tmp"), "muros-events-", Some(stale)),
+    ] {
+        let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let Ok(metadata) = tokio::fs::symlink_metadata(entry.path()).await else {
+                continue;
+            };
+            let old = age.is_none_or(|age| {
+                metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.elapsed().ok())
+                    .is_some_and(|elapsed| elapsed > age)
+            });
+            if entry.file_name().to_string_lossy().starts_with(prefix)
+                && metadata.is_dir()
+                && metadata.uid() == uid
+                && old
+                && let Err(error) = tokio::fs::remove_dir_all(entry.path()).await
+            {
+                tracing::warn!(path = %entry.path().display(), %error, "removing stale temporary directory");
+            }
+        }
+    }
 }
 
 async fn poll_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
@@ -394,25 +426,22 @@ async fn enqueue_inner(
         .collect();
     let cancelled: Vec<_> = superseded.iter().map(|run| run.id.clone()).collect();
     for old in superseded {
-        job::Entity::update_many()
-            .col_expr(job::Column::Status, Expr::value("skipped"))
-            .col_expr(job::Column::FinishedAt, Expr::value(database::now()))
-            .filter(job::Column::RunId.eq(&old.id))
-            .filter(job::Column::Status.eq("queued"))
-            .exec(&transaction)
-            .await?;
+        crate::ci::cancel_queued(&transaction, &old.id, "superseded by a newer run").await?;
         let mut old = old.into_active_model();
         old.status = Set("cancelled".into());
         old.finished_at = Set(Some(database::now()));
         old.update(&transaction).await?;
     }
     for old in cancelled {
-        crate::forge::status::record(state, &transaction, &old, false).await?;
+        crate::feed::record_run(&transaction, &old).await?;
     }
-    crate::forge::status::record(state, &transaction, &id, true).await?;
+    crate::feed::record_run(&transaction, &id).await?;
     transaction.commit().await?;
-    for id in old_builds {
-        crate::scheduler::finish_run(state, &id).await?;
+    state.feed.notify();
+    for old in old_builds {
+        if let Err(error) = crate::scheduler::finish_run(state, &old).await {
+            tracing::error!(run = %old, %error, "finishing superseded run");
+        }
     }
     Ok(Some(id))
 }
@@ -422,44 +451,85 @@ async fn eval_loop(
     cgroups: Arc<Option<CgroupRoot>>,
     mut stopped: watch::Receiver<bool>,
 ) {
+    let mut tasks = JoinSet::new();
+    let mut repositories = HashMap::<tokio::task::Id, String>::new();
     loop {
         tokio::select! {
             _ = stopped.changed() => break,
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-        }
-        let next = run::Entity::find()
-            .filter(run::Column::Status.eq("queued"))
-            .order_by_asc(run::Column::CreatedAt)
-            .one(&state.db)
-            .await;
-        let run = match next {
-            Ok(Some(run)) => run,
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::error!(%error, "loading evaluation queue");
+            Some(done) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                let id = match done {
+                    Ok((id, ())) => id,
+                    Err(error) => {
+                        tracing::error!(%error, "evaluation task stopped");
+                        error.id()
+                    }
+                };
+                repositories.remove(&id);
                 continue;
             }
-        };
-        let active = match EvaluationGuard::new(&state, &run.id) {
-            Ok(active) => active,
-            Err(error) => {
-                tracing::error!(%error, "registering evaluation");
-                break;
-            }
-        };
-        let result = evaluate(&state, &run, cgroups.as_ref().as_ref(), &mut stopped).await;
-        if let Err(error) = result {
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+        while tasks.len() < state.config.eval.concurrency {
+            let busy = repositories.values().cloned().collect::<Vec<_>>();
+            let run = match next_evaluation(&state, busy).await {
+                Ok(Some(run)) => run,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::error!(%error, "loading evaluation queue");
+                    break;
+                }
+            };
+            let repository = run.repo_id.clone();
+            let task = tasks.spawn(evaluate_one(
+                state.clone(),
+                cgroups.clone(),
+                run,
+                stopped.clone(),
+            ));
+            repositories.insert(task.id(), repository);
+        }
+    }
+    while tasks.join_next().await.is_some() {}
+}
+
+/// The oldest queued run of a repository that has no evaluation running.
+async fn next_evaluation(state: &AppState, busy: Vec<String>) -> Result<Option<run::Model>> {
+    Ok(run::Entity::find()
+        .filter(run::Column::Status.eq("queued"))
+        .filter(run::Column::RepoId.is_not_in(busy))
+        .order_by_asc(run::Column::CreatedAt)
+        .one(&state.db)
+        .await?)
+}
+
+async fn evaluate_one(
+    state: AppState,
+    cgroups: Arc<Option<CgroupRoot>>,
+    run: run::Model,
+    mut stopped: watch::Receiver<bool>,
+) {
+    let active = match EvaluationGuard::new(&state, &run.id) {
+        Ok(active) => active,
+        Err(error) => {
+            tracing::error!(%error, "registering evaluation");
+            return;
+        }
+    };
+    let result = evaluate(&state, &run, cgroups.as_ref().as_ref(), &mut stopped).await;
+    if let Err(error) = result {
+        let persisted = if *stopped.borrow() {
+            tracing::info!(run = %run.id, "evaluation interrupted by shutdown; requeued");
+            requeue_run(&state, &run.id).await
+        } else {
             tracing::warn!(run = %run.id, %error, "evaluation failed");
-            if let Err(error) = fail_run(&state, &run.id, &format!("{error:#}")).await {
-                tracing::error!(%error, "persisting evaluation failure");
-            }
+            fail_run(&state, &run.id, &format!("{error:#}")).await
+        };
+        if let Err(error) = persisted {
+            tracing::error!(%error, "persisting evaluation result");
         }
-        if let Err(error) = finish_evaluation(&state, &run.id, active).await {
-            tracing::error!(%error, "cleaning up evaluation");
-        }
-        if *stopped.borrow() {
-            break;
-        }
+    }
+    if let Err(error) = finish_evaluation(&state, &run.id, active).await {
+        tracing::error!(%error, "cleaning up evaluation");
     }
 }
 
@@ -545,7 +615,12 @@ async fn evaluate(
     let roots = state.config.state.path.join("gcroots").join(&run.id);
     let result = evaluate_inner(state, run, &repository, &worktree, &roots, cgroups, stopped).await;
     let _ = tokio::fs::remove_dir_all(&worktree).await;
-    if result.is_err() {
+    if result.is_err()
+        && run::Entity::find_by_id(&run.id)
+            .one(&state.db)
+            .await?
+            .is_none_or(|current| current.status != "building")
+    {
         let _ = tokio::fs::remove_dir_all(&roots).await;
     }
     result
@@ -629,6 +704,13 @@ async fn evaluate_inner(
     let mut group = None;
     let result = async {
     let config = recipe_plan::load(state, run, repository, worktree, stopped, &capture).await?;
+    if state.config.publish.attic_endpoint.is_some() {
+        for cache in crate::publishing::disallowed_caches(state, &repository.id, &config).await? {
+            capture
+                .append(format!("[muros: cache {cache} is not allowed for this repository; its publications will fail]\n").into_bytes())
+                .await?;
+        }
+    }
     let input_locks = crate::manifests::input_locks(worktree, &config)?;
     run::Entity::update_many()
         .col_expr(run::Column::TreeHash, Expr::value(tree))
@@ -649,6 +731,7 @@ async fn evaluate_inner(
         netrc_file: None,
         substituters,
         trusted_public_keys,
+        lock_override: None,
     };
     group = if settings.sandbox {
         Some(
@@ -659,8 +742,10 @@ async fn evaluate_inner(
     } else {
         None
     };
+    let locks = crate::locks::resolve(state, run, &config, worktree, &settings, group.as_ref(), &capture).await?;
+    let input_locks = generated_locks(input_locks, &locks.digests);
         let (sender, mut receiver) = mpsc::channel(2);
-        let evaluation = recipe_plan::evaluate(worktree, &config, &settings, group.as_ref(), selected.clone(), sender);
+        let evaluation = recipe_plan::evaluate(worktree, &config, &settings, group.as_ref(), selected.clone(), &locks.overrides, sender);
         tokio::pin!(evaluation);
         let mut done = None;
         let mut errors = 0;
@@ -678,8 +763,12 @@ async fn evaluate_inner(
                                 Some(id)
                             } else { None };
                             errors += usize::from(evaluated.error.is_some());
+                            if job_count >= state.config.eval.max_jobs {
+                                break Err(anyhow::anyhow!("evaluation produced more than {} jobs; narrow the selection or raise eval.max-jobs", state.config.eval.max_jobs));
+                            }
+                            let ordinal = job_count as i64;
                             job_count += 1;
-                            if let Err(error) = store_job(state, &run.id, evaluated, replacement.as_deref(), recipe.as_deref()).await { break Err(error); }
+                            if let Err(error) = store_job_at(state, &run.id, evaluated, replacement.as_deref(), recipe.as_deref(), ordinal).await { break Err(error); }
                         }
                         Some(recipe_plan::Event::Diagnostic(bytes)) => {
                             if let Err(error) = capture.append(bytes).await { break Err(error); }
@@ -695,6 +784,13 @@ async fn evaluate_inner(
                 }
             }
         };
+        let stream_result = match (stream_result, config.jobs.as_ref().filter(|jobs| !jobs.is_empty() && selected.is_none())) {
+            (Ok(()), Some(jobs)) => {
+                let environments = jobs::evaluate(state, run, &config, worktree, &settings, group.as_ref(), &locks, jobs, &capture, job_count).await;
+                environments.map(|stored| { job_count += stored; })
+            }
+            (result, _) => result,
+        };
         crate::manifests::record(state, run, &config, input_locks, stream_result.as_ref().err().map(|e| format!("{e:#}"))).await?;
         stream_result?;
         ensure!(job_count > 0 || config.recipes.as_ref().is_some_and(Vec::is_empty), "selection contains no buildable derivations");
@@ -706,6 +802,11 @@ async fn evaluate_inner(
         let updated = run::Entity::update_many().col_expr(run::Column::Status, Expr::value("building"))
             .filter(run::Column::Id.eq(&run.id)).filter(run::Column::Status.eq("evaluating")).exec(&state.db).await?;
         ensure!(updated.rows_affected == 1, "evaluation cancelled before job handoff");
+        if let Err(error) = crate::feed::append_run(state, &run.id).await {
+            tracing::warn!(run = %run.id, %error, "recording the planned run in the feed");
+            let _ = capture.append(format!("[muros: warning: the event feed missed this run's plan: {error:#}]\n").into_bytes()).await;
+        }
+        state.dispatch.notify_one();
         Ok(())
     }.await;
     if let Err(error) = &result {
@@ -713,12 +814,33 @@ async fn evaluate_inner(
             .append(format!("\n[muros: {error:#}]\n").into_bytes())
             .await;
     }
-    let log_result = crate::logs::finish(state, &log_id, &capture).await;
     let group_result = if let Some(group) = group {
         group.cleanup().await
     } else {
         Ok(())
     };
+    close_evaluation(state, run, result, group_result, &log_id, &capture).await
+}
+
+/// Records late cleanup failures in the evaluation log and closes it; only a failure of the
+/// evaluation itself is returned, so a run that was handed off keeps building.
+async fn close_evaluation(
+    state: &AppState,
+    run: &run::Model,
+    result: Result<()>,
+    group_result: Result<()>,
+    log_id: &str,
+    capture: &Arc<crate::logs::LiveLog>,
+) -> Result<()> {
+    if let (Ok(()), Err(error)) = (&result, &group_result) {
+        let _ = capture
+            .append(
+                format!("[muros: warning: cleaning up the evaluation cgroup failed: {error:#}]\n")
+                    .into_bytes(),
+            )
+            .await;
+    }
+    let log_result = crate::logs::finish(state, log_id, capture).await;
     if let Err(error) = result {
         let bytes = capture.subscribe().await?.0.bytes;
         let tail = &bytes[bytes.len().saturating_sub(4096)..];
@@ -727,10 +849,18 @@ async fn evaluate_inner(
             String::from_utf8_lossy(tail)
         )));
     }
-    log_result?;
-    group_result
+    for (what, result) in [
+        ("closing evaluation log", log_result),
+        ("cleaning up evaluation cgroup", group_result),
+    ] {
+        if let Err(error) = result {
+            tracing::warn!(run = %run.id, %error, "{what} after job handoff");
+        }
+    }
+    Ok(())
 }
 
+#[cfg(test)]
 async fn store_job(
     state: &AppState,
     run_id: &str,
@@ -738,11 +868,33 @@ async fn store_job(
     replacement: Option<&str>,
     recipe: Option<&str>,
 ) -> Result<()> {
-    let transaction = state.db.begin().await?;
+    use sea_orm::PaginatorTrait;
     let ordinal = job::Entity::find()
         .filter(job::Column::RunId.eq(run_id))
-        .count(&transaction)
+        .count(&state.db)
         .await? as i64;
+    store_job_at(state, run_id, evaluated, replacement, recipe, ordinal).await
+}
+
+async fn store_job_at(
+    state: &AppState,
+    run_id: &str,
+    mut evaluated: EvalJob,
+    replacement: Option<&str>,
+    recipe: Option<&str>,
+    ordinal: i64,
+) -> Result<()> {
+    if let Some(error) = &mut evaluated.error
+        && error.len() > ERROR_BYTES
+    {
+        let mut end = ERROR_BYTES;
+        while !error.is_char_boundary(end) {
+            end -= 1;
+        }
+        error.truncate(end);
+        error.push_str("\n[muros: evaluation error truncated]");
+    }
+    let transaction = state.db.begin().await?;
     let status = if evaluated.error.is_some() {
         "failed"
     } else {
@@ -816,14 +968,66 @@ async fn store_job(
     Ok(())
 }
 
-async fn fail_run(state: &AppState, id: &str, error: &str) -> Result<()> {
+fn generated_locks(mut inputs: Value, digests: &HashMap<Option<String>, String>) -> Value {
+    if let Some(entries) = inputs.as_array_mut() {
+        for entry in entries {
+            let recipe = entry["recipe"].as_str().map(str::to_owned);
+            if let Some(digest) = digests.get(&recipe) {
+                entry["generated_lock_sha256"] = json!(digest);
+            }
+        }
+    }
+    inputs
+}
+
+async fn requeue_run(state: &AppState, id: &str) -> Result<()> {
     let transaction = state.db.begin().await?;
+    let restarting = job_restart::Entity::find().all(&transaction).await?;
+    let selected = job::Entity::find()
+        .filter(job::Column::RunId.eq(id))
+        .filter(job::Column::Id.is_in(restarting.into_iter().map(|row| row.id)))
+        .one(&transaction)
+        .await?
+        .is_some();
+    let requeued = run::Entity::update_many()
+        .col_expr(run::Column::Status, Expr::value("queued"))
+        .col_expr(run::Column::StartedAt, Expr::value(Option::<i64>::None))
+        .filter(run::Column::Id.eq(id))
+        .filter(run::Column::Status.eq("evaluating"))
+        .exec(&transaction)
+        .await?;
+    if requeued.rows_affected == 1 && !selected {
+        job::Entity::delete_many()
+            .filter(job::Column::RunId.eq(id))
+            .exec(&transaction)
+            .await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn fail_run(state: &AppState, id: &str, error: &str) -> Result<()> {
+    let mut end = error.len().min(4096);
+    while !error.is_char_boundary(end) {
+        end -= 1;
+    }
+    let error = &error[..end];
+    let transaction = state.db.begin().await?;
+    let Some(current) = run::Entity::find_by_id(id).one(&transaction).await? else {
+        return Ok(());
+    };
+    if !matches!(
+        current.status.as_str(),
+        "queued" | "evaluating" | "cancelled"
+    ) {
+        return Ok(());
+    }
     run::Entity::update_many()
         .col_expr(run::Column::Status, Expr::value("failed"))
         .col_expr(run::Column::Error, Expr::value(error))
         .col_expr(run::Column::FinishedAt, Expr::value(database::now()))
         .filter(run::Column::Id.eq(id))
-        .filter(run::Column::Status.ne("cancelled"))
+        .filter(run::Column::Status.is_in(["queued", "evaluating"]))
         .exec(&transaction)
         .await?;
     job::Entity::update_many()
@@ -834,14 +1038,16 @@ async fn fail_run(state: &AppState, id: &str, error: &str) -> Result<()> {
         .filter(job::Column::Status.eq("queued"))
         .exec(&transaction)
         .await?;
-    crate::forge::status::record(state, &transaction, id, false).await?;
+    crate::feed::record_run(&transaction, id).await?;
     transaction.commit().await?;
+    state.feed.notify();
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::PaginatorTrait;
 
     #[tokio::test]
     async fn source_observations_serialize_per_repo_and_release_on_cancellation() -> Result<()> {
@@ -878,7 +1084,6 @@ mod tests {
                 name: "project".into(),
                 default_branch: "main".into(),
                 poll_interval: 60,
-                forge: Default::default(),
                 credentials_ref: None,
             },
             "test",
@@ -1202,28 +1407,193 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persists_warnings_and_recovery_is_permanent() -> Result<()> {
-        let (root, mut state, repo) = fixture().await?;
-        let repo = repo::ActiveModel {
-            id: Set(repo.id),
-            forge: Set("github".into()),
-            ..Default::default()
-        }
-        .update(&state.db)
-        .await?;
-        let token = root.path().join("forge-token");
-        std::fs::write(&token, "fixture-status-token")?;
-        Arc::make_mut(&mut state.config).forges.insert(
-            "forge".into(),
-            crate::forge::Instance {
-                kind: crate::forge::Kind::Github,
-                origin: "https://example.org/".parse()?,
-                api_endpoint: "https://api.example.org/".parse()?,
-                webhook_secret_file: None,
-                token_file: Some(token),
-                status_context: "muros".into(),
-            },
+    async fn startup_removes_stale_temporary_directories_only() -> Result<()> {
+        let (root, state, _repo) = fixture().await?;
+        let stale = root.path().join(".tmpAbC123");
+        let kept = root.path().join("logs");
+        std::fs::create_dir_all(stale.join("nested"))?;
+        std::fs::create_dir_all(&kept)?;
+        std::fs::write(root.path().join(".tmpfile"), "file")?;
+        recover(&state).await?;
+        assert!(!stale.exists());
+        assert!(kept.exists() && root.path().join(".tmpfile").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_evaluation_errors_and_manifests_are_bounded() -> Result<()> {
+        let (_root, state, repo) = fixture().await?;
+        let id = enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        let mut failing = evaluated()?;
+        failing.error = Some("é".repeat(40_000));
+        store_job_at(&state, &id, failing, None, None, 7).await?;
+        let job = job::Entity::find().one(&state.db).await?.unwrap();
+        let error = job.error.unwrap();
+        assert!(
+            error.len() < ERROR_BYTES + 64
+                && error.ends_with("[muros: evaluation error truncated]")
         );
+        let raw = job_eval::Entity::find_by_id(&job.id)
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .raw;
+        assert_eq!(raw["error"].as_str(), Some(error.as_str()));
+        assert_eq!(
+            job_runtime::Entity::find_by_id(&job.id)
+                .one(&state.db)
+                .await?
+                .unwrap()
+                .ordinal,
+            7
+        );
+        let parent = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+        crate::manifests::record(
+            &state,
+            &parent,
+            &muros::repo_config::RepoConfig::default(),
+            json!([]),
+            None,
+        )
+        .await?;
+        let manifest = crate::database::entities::run_manifest::Entity::find()
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .content;
+        assert_eq!(manifest["job_count"], 1);
+        assert_eq!(manifest["jobs_truncated"], false);
+        assert!(manifest["jobs"][0].get("evaluation").is_none());
+        assert_eq!(
+            manifest["jobs"][0]["error_sha256"].as_str().map(str::len),
+            Some(64)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_cleanup_after_handoff_is_logged_and_keeps_the_run() -> Result<()> {
+        let (root, state, repo) = fixture().await?;
+        let id = enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        run::Entity::update_many()
+            .col_expr(run::Column::Status, Expr::value("building"))
+            .filter(run::Column::Id.eq(&id))
+            .exec(&state.db)
+            .await?;
+        let parent = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+        let path = root.path().join("logs").join("cleanup");
+        let capture = state.logs.create("cleanup", path.clone(), 1 << 20).await?;
+        crate::database::entities::log::ActiveModel {
+            id: Set("cleanup".into()),
+            path: Set(path.display().to_string()),
+            size: Set(0),
+            truncated: Set(false),
+        }
+        .insert(&state.db)
+        .await?;
+        let failed = Err(anyhow::anyhow!("cgroup is still busy"));
+        close_evaluation(&state, &parent, Ok(()), failed, "cleanup", &capture).await?;
+        let (_, bytes) = muros::logstore::read(&path)?;
+        let text = String::from_utf8(bytes)?;
+        assert!(
+            text.contains("cleaning up the evaluation cgroup failed: cgroup is still busy"),
+            "{text}"
+        );
+        let current = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+        assert_eq!(
+            current.status, "building",
+            "the handed-off run keeps building"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_evaluations_never_take_two_runs_of_one_repository() -> Result<()> {
+        let (_root, state, first) = fixture().await?;
+        let second = database::add_repo(
+            &state.db,
+            serde_json::from_value(
+                json!({"url":"https://example.org/team/other", "owner":"team", "name":"other"}),
+            )?,
+            "test",
+        )
+        .await?;
+        let older = enqueue(&state, &first.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        enqueue(&state, &first.id, "feature", &"b".repeat(40))
+            .await?
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let other = enqueue(&state, &second.id, "main", &"c".repeat(40))
+            .await?
+            .unwrap();
+        let next = next_evaluation(&state, Vec::new()).await?.unwrap();
+        assert_eq!(next.id, older, "the oldest queued run goes first");
+        let next = next_evaluation(&state, vec![first.id.clone()])
+            .await?
+            .unwrap();
+        assert_eq!(next.id, other, "a busy repository's next run waits");
+        assert!(
+            next_evaluation(&state, vec![first.id.clone(), second.id.clone()])
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failures_after_job_handoff_leave_the_run_building() -> Result<()> {
+        let (_root, state, repo) = fixture().await?;
+        let id = enqueue(&state, &repo.id, "main", &"a".repeat(40))
+            .await?
+            .unwrap();
+        store_job(&state, &id, evaluated()?, None, None).await?;
+        for (status, run_after, job_after) in [
+            ("building", "building", "queued"),
+            ("cancelled", "cancelled", "skipped"),
+        ] {
+            run::Entity::update_many()
+                .col_expr(run::Column::Status, Expr::value(status))
+                .filter(run::Column::Id.eq(&id))
+                .exec(&state.db)
+                .await?;
+            job::Entity::update_many()
+                .col_expr(job::Column::Status, Expr::value("queued"))
+                .filter(job::Column::RunId.eq(&id))
+                .exec(&state.db)
+                .await?;
+            fail_run(&state, &id, &"x".repeat(10_000)).await?;
+            let current = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+            assert_eq!(current.status, run_after);
+            assert!(current.error.is_none());
+            let job = job::Entity::find().one(&state.db).await?.unwrap();
+            assert_eq!(job.status, job_after);
+        }
+        run::Entity::update_many()
+            .col_expr(run::Column::Status, Expr::value("evaluating"))
+            .filter(run::Column::Id.eq(&id))
+            .exec(&state.db)
+            .await?;
+        fail_run(&state, &id, &format!("x{}", "é".repeat(5_000))).await?;
+        let current = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+        assert_eq!(current.status, "failed");
+        assert_eq!(
+            current.error.unwrap().len(),
+            4095,
+            "4 KiB, cut on a character boundary"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persists_warnings_and_recovery_requeues_evaluations() -> Result<()> {
+        let (root, state, repo) = fixture().await?;
         let id = enqueue(&state, &repo.id, "main", &"a".repeat(40))
             .await?
             .unwrap();
@@ -1251,19 +1621,16 @@ mod tests {
         tokio::fs::create_dir_all(&checkout).await?;
         tokio::fs::create_dir_all(&roots).await?;
         recover(&state).await?;
-        assert_eq!(
-            run::Entity::find_by_id(&id)
-                .one(&state.db)
-                .await?
-                .unwrap()
-                .status,
-            "failed"
-        );
-        let reports = crate::forge::status::for_run(&state, &id).await?;
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].payload["state"], "failure");
-        assert_eq!(reports[0].generation, 2);
-        assert_eq!(reports[0].acknowledged, 0);
+        let requeued = run::Entity::find_by_id(&id).one(&state.db).await?.unwrap();
+        assert_eq!(requeued.status, "queued");
+        assert!(requeued.error.is_none() && requeued.finished_at.is_none());
+        assert!(job::Entity::find().all(&state.db).await?.is_empty());
+        let events = crate::database::entities::feed::Entity::find()
+            .all(&state.db)
+            .await?;
+        assert!(events.iter().any(
+            |event| event.kind == "run.created" && event.run_id.as_deref() == Some(id.as_str())
+        ));
         assert!(!checkout.exists() && !roots.exists());
         assert!(
             enqueue(&state, &repo.id, "main", &"a".repeat(40))

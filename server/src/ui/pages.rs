@@ -8,7 +8,7 @@ use axum::{
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
 use serde::Deserialize;
 
-use super::{Error, elapsed, render, time};
+use super::{Error, elapsed, render, size, time};
 use crate::{
     AppState,
     access::Identity,
@@ -59,14 +59,14 @@ pub async fn repos(
         .order_by_asc(repo::Column::Name)
         .offset(query.offset()?)
         .limit(101)
-        .all(&state.db)
+        .all(&state.reader)
         .await?;
     let more = repos.len() > 100;
     repos.truncate(100);
     let latest: HashMap<_, _> = run::Entity::find()
         .filter(run::Column::RepoId.is_in(repos.iter().map(|repo| repo.id.clone())))
         .filter(Expr::cust("NOT EXISTS (SELECT 1 FROM run AS newer WHERE newer.repo_id = run.repo_id AND (newer.created_at > run.created_at OR (newer.created_at = run.created_at AND newer.id > run.id)))"))
-        .all(&state.db).await?.into_iter().map(|run| (run.repo_id.clone(), run)).collect();
+        .all(&state.reader).await?.into_iter().map(|run| (run.repo_id.clone(), run)).collect();
     let rows = repos
         .into_iter()
         .map(|repo| {
@@ -111,6 +111,7 @@ struct Repository<'a> {
     rows: Vec<RunRow>,
     page: u32,
     more: bool,
+    inputs: Vec<muros::schedule::Input>,
 }
 
 pub async fn repository(
@@ -119,7 +120,7 @@ pub async fn repository(
     Path((owner, name)): Path<(String, String)>,
     Query(query): Query<PageQuery>,
 ) -> Result<Response, Error> {
-    let repo = database::find_repo(&state.db, &owner, &name)
+    let repo = database::find_repo(&state.reader, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
     let mut runs = run::Entity::find()
@@ -128,7 +129,7 @@ pub async fn repository(
         .order_by_desc(run::Column::Id)
         .offset(query.offset()?)
         .limit(101)
-        .all(&state.db)
+        .all(&state.reader)
         .await?;
     let more = runs.len() > 100;
     runs.truncate(100);
@@ -140,6 +141,12 @@ pub async fn repository(
             run,
         })
         .collect();
+    let inputs = crate::rules::settings(&state, &repo)
+        .await?
+        .resolved
+        .and_then(|resolved| muros::repo_config::RepoConfig::from_snapshot(resolved).ok())
+        .and_then(|config| config.inputs)
+        .unwrap_or_default();
     let title = format!("{owner}/{name}");
     render(&state, identity, &title, "repos", |identity| {
         Repository {
@@ -148,6 +155,7 @@ pub async fn repository(
             rows,
             page: query.page,
             more,
+            inputs,
         }
         .render()
     })
@@ -160,15 +168,13 @@ struct JobRow {
     warnings: String,
     publications: Vec<publish_queue::Model>,
     source: Option<job_reuse::Model>,
+    artifacts: Vec<ArtifactLink>,
 }
 
-struct ForgeRow {
-    provider: String,
-    context: String,
-    desired: String,
-    status: String,
-    attempts: i32,
-    error: Option<String>,
+struct ArtifactLink {
+    name: String,
+    size: String,
+    nix_linked: String,
 }
 
 #[derive(Template)]
@@ -178,7 +184,6 @@ struct Run<'a> {
     repo: repo::Model,
     run: run::Model,
     rows: Vec<JobRow>,
-    forge: Vec<ForgeRow>,
     created: String,
     duration: String,
     terminal: bool,
@@ -190,30 +195,30 @@ pub async fn run(
     Path(id): Path<String>,
 ) -> Result<Response, Error> {
     let run = run::Entity::find_by_id(&id)
-        .one(&state.db)
+        .one(&state.reader)
         .await?
         .ok_or(ApiError::NotFound)?;
     let repo = repo::Entity::find_by_id(&run.repo_id)
-        .one(&state.db)
+        .one(&state.reader)
         .await?
         .ok_or(ApiError::NotFound)?;
     let jobs = job::Entity::find()
         .filter(job::Column::RunId.eq(&id))
         .order_by_asc(job::Column::Attr)
         .order_by_asc(job::Column::System)
-        .all(&state.db)
+        .all(&state.reader)
         .await?;
     let ids: Vec<_> = jobs.iter().map(|job| job.id.clone()).collect();
     let mut metadata: HashMap<_, _> = job_eval::Entity::find()
         .filter(job_eval::Column::Id.is_in(ids.clone()))
-        .all(&state.db)
+        .all(&state.reader)
         .await?
         .into_iter()
         .map(|row| (row.id, row.warnings))
         .collect();
     let mut sources: HashMap<_, _> = job_reuse::Entity::find()
         .filter(job_reuse::Column::Id.is_in(ids.clone()))
-        .all(&state.db)
+        .all(&state.reader)
         .await?
         .into_iter()
         .map(|row| (row.id.clone(), row))
@@ -222,7 +227,7 @@ pub async fn run(
     for item in publish_queue::Entity::find()
         .filter(publish_queue::Column::JobId.is_in(ids))
         .order_by_asc(publish_queue::Column::TargetCache)
-        .all(&state.db)
+        .all(&state.reader)
         .await?
     {
         publications
@@ -241,24 +246,22 @@ pub async fn run(
                 .unwrap_or_default(),
             publications: publications.remove(&job.id).unwrap_or_default(),
             source: sources.remove(&job.id),
+            artifacts: crate::ci::job_name(&job.attr)
+                .map(|name| crate::ci::artifact_index(&state, &job.run_id, name))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|artifact| ArtifactLink {
+                    size: size(artifact.size),
+                    nix_linked: artifact.nix_linked.join("\n"),
+                    name: artifact.name,
+                })
+                .collect(),
             job,
         })
         .collect();
     let created = time(Some(run.created_at));
     let duration = elapsed(run.started_at, run.finished_at);
     let terminal = matches!(run.status.as_str(), "succeeded" | "failed" | "cancelled");
-    let forge = crate::forge::status::for_run(&state, &id)
-        .await?
-        .into_iter()
-        .map(|row| ForgeRow {
-            provider: row.provider,
-            context: row.payload["context"].as_str().unwrap_or("unknown").into(),
-            desired: row.payload["state"].as_str().unwrap_or("unknown").into(),
-            status: row.status,
-            attempts: row.attempts,
-            error: row.last_error,
-        })
-        .collect();
     render(&state, identity, "Run", "repos", |identity| {
         Run {
             identity,
@@ -268,7 +271,6 @@ pub async fn run(
             created,
             duration,
             terminal,
-            forge,
         }
         .render()
     })
@@ -290,7 +292,7 @@ pub async fn eval_log(
     Path(id): Path<String>,
 ) -> Result<Response, Error> {
     let run = run::Entity::find_by_id(&id)
-        .one(&state.db)
+        .one(&state.reader)
         .await?
         .ok_or(ApiError::NotFound)?;
     render(&state, identity, "Evaluation log", "repos", |_| {
@@ -311,7 +313,7 @@ pub async fn job_log(
     Path(id): Path<String>,
 ) -> Result<Response, Error> {
     let job = job::Entity::find_by_id(&id)
-        .one(&state.db)
+        .one(&state.reader)
         .await?
         .ok_or(ApiError::NotFound)?;
     render(&state, identity, "Build log", "repos", |_| {
@@ -346,7 +348,7 @@ pub async fn builders(
     identity: Identity,
 ) -> Result<Response, Error> {
     let metadata: HashMap<_, _> = builder::Entity::find()
-        .all(&state.db)
+        .all(&state.reader)
         .await?
         .into_iter()
         .map(|row| (row.name.clone(), row))
@@ -376,7 +378,20 @@ pub async fn builders(
                 builder,
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let rows = if identity.hides_infrastructure(&state) {
+        rows.into_iter()
+            .map(|mut row| {
+                row.builder.address = "hidden".into();
+                row.builder.user = "hidden".into();
+                row.builder.host_key.clear();
+                row.error.clear();
+                row
+            })
+            .collect()
+    } else {
+        rows
+    };
     render(&state, identity, "Builders", "builders", |identity| {
         Builders { identity, rows }.render()
     })

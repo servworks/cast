@@ -47,6 +47,7 @@ async fn evaluate(source: &str, config: RepoConfig) -> Result<Vec<EvalJob>> {
         netrc_file: None,
         substituters: vec![],
         trusted_public_keys: vec![],
+        lock_override: None,
     };
     std::fs::create_dir(&settings.gc_roots)?;
     let command = eval::command(root.path(), &config, &settings, None)?;
@@ -263,5 +264,207 @@ async fn prefer_local_and_dependency_derivations_cannot_execute_on_controller() 
             "missing explicit execution-platform rejection: {log}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the Nix development shell; evaluates fixtures without building them"]
+async fn unlocked_inputs_are_locked_outside_the_repository_and_then_evaluate() -> Result<()> {
+    let dependency = tempfile::tempdir()?;
+    std::fs::write(
+        dependency.path().join("flake.nix"),
+        FLAKE.replace("muros-discovery", "muros-locked-input"),
+    )?;
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join("flake.nix"),
+        format!(
+            "{{ inputs.dependency.url = \"path:{}\"; outputs = {{ dependency, ... }}: {{ checks = dependency.checks; }}; }}",
+            dependency.path().display()
+        ),
+    )?;
+    git(root.path(), &["init", "-b", "main"]).await?;
+    git(root.path(), &["add", "flake.nix"]).await?;
+    git(root.path(), &["commit", "-m", "test:unlocked input"]).await?;
+    let revision = git(root.path(), &["rev-parse", "HEAD"]).await?;
+    let locks = tempfile::tempdir()?;
+    let output = locks.path().join("generated.lock");
+    let mut settings = EvalSettings {
+        revision,
+        workers: 1,
+        max_memory_size: 128,
+        sandbox: false,
+        procfs: ProcfsMode::Private,
+        timeout: Duration::from_secs(60),
+        gc_roots: root.path().join("roots"),
+        netrc_file: None,
+        substituters: vec![],
+        trusted_public_keys: vec![],
+        lock_override: None,
+    };
+    std::fs::create_dir(&settings.gc_roots)?;
+    let config = RepoConfig {
+        attribute: Some("checks".into()),
+        ..Default::default()
+    };
+    let mut command = eval::lock_command(root.path(), &config, &settings, None, &output)?;
+    let result = muros::process::output(&mut command, settings.timeout, 1024 * 1024).await?;
+    ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let lock: serde_json::Value = serde_json::from_slice(&std::fs::read(&output)?)?;
+    ensure!(lock["nodes"]["dependency"]["locked"].is_object(), "{lock}");
+    ensure!(
+        !root.path().join("flake.lock").exists(),
+        "the repository was written to"
+    );
+    ensure!(
+        git(root.path(), &["status", "--porcelain"])
+            .await?
+            .is_empty()
+    );
+    settings.lock_override = Some(output);
+    let command = eval::command(root.path(), &config, &settings, None)?;
+    let (tx, mut rx) = mpsc::channel(16);
+    let task = eval::run(command, settings.timeout, tx, None);
+    let collect = async {
+        let mut jobs = Vec::new();
+        while let Some(event) = rx.recv().await {
+            if let EvalEvent::Job(job) = event {
+                jobs.push(job);
+            }
+        }
+        jobs
+    };
+    let (result, jobs) = tokio::join!(task, collect);
+    result?;
+    ensure!(
+        jobs.iter().any(|job| job
+            .drv_path
+            .as_deref()
+            .is_some_and(|drv| drv.contains("muros-locked-input"))),
+        "{jobs:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the Nix development shell; evaluates fixtures without building them"]
+async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let nixpkgs = std::env::var("MUROS_TEST_NIXPKGS")?;
+    std::fs::write(
+        root.path().join("flake.nix"),
+        format!(
+            "{{ inputs.nixpkgs.url = \"path:{nixpkgs}\"; outputs = {{ nixpkgs, ... }}: let pkgs = nixpkgs.legacyPackages.x86_64-linux; in {{ devShells.x86_64-linux.ci = pkgs.mkShell {{ packages = [ pkgs.hello ]; }}; }}; }}"
+        ),
+    )?;
+    git(root.path(), &["init", "-b", "main"]).await?;
+    git(root.path(), &["add", "flake.nix"]).await?;
+    git(root.path(), &["commit", "-m", "test:job environments"]).await?;
+    let revision = git(root.path(), &["rev-parse", "HEAD"]).await?;
+    let locks = tempfile::tempdir()?;
+    let mut settings = EvalSettings {
+        revision,
+        workers: 1,
+        max_memory_size: 1024,
+        sandbox: false,
+        procfs: ProcfsMode::Private,
+        timeout: Duration::from_secs(120),
+        gc_roots: root.path().join("roots"),
+        netrc_file: None,
+        substituters: vec![],
+        trusted_public_keys: vec![],
+        lock_override: None,
+    };
+    std::fs::create_dir(&settings.gc_roots)?;
+    let config = RepoConfig::default();
+    let output = locks.path().join("run.lock");
+    let mut lock = eval::lock_command(root.path(), &config, &settings, None, &output)?;
+    let locked = muros::process::output(&mut lock, settings.timeout, 1024 * 1024).await?;
+    ensure!(
+        locked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&locked.stderr)
+    );
+    settings.lock_override = Some(output);
+    let job = |name: &str, shell: Option<&str>, packages: &[&str]| muros::jobs::JobSpec {
+        name: name.into(),
+        run: "hello".into(),
+        shell: shell.map(str::to_owned),
+        packages: packages
+            .iter()
+            .map(|package| (*package).to_owned())
+            .collect(),
+        system: "x86_64-linux".into(),
+        timeout_seconds: 60,
+        needs: Vec::new(),
+        when: Default::default(),
+        optional: false,
+        artifacts: Vec::new(),
+        secrets: Vec::new(),
+        function: false,
+        cache: None,
+        cancel: true,
+        concurrency: None,
+        labels: Vec::new(),
+        features: Vec::new(),
+        network: true,
+        resources: None,
+    };
+    let jobs = [
+        job("shell", Some(".#ci"), &[]),
+        job("listed", None, &["hello"]),
+        job("base", None, &[]),
+    ];
+    let select = muros::envs::select(&jobs, None, &Default::default())?;
+    let command = eval::env_command(root.path(), &config, &settings, None, &select, true)?;
+    let (tx, mut rx) = mpsc::channel(16);
+    let task = eval::run(command, settings.timeout, tx, None);
+    let collect = async {
+        let mut jobs = Vec::new();
+        while let Some(event) = rx.recv().await {
+            match event {
+                EvalEvent::Job(job) => jobs.push(job),
+                EvalEvent::Diagnostic(bytes) => eprint!("{}", String::from_utf8_lossy(&bytes)),
+            }
+        }
+        jobs
+    };
+    let (result, evaluated) = tokio::join!(task, collect);
+    result?;
+    let mut names: Vec<_> = evaluated.iter().map(|job| job.attr.clone()).collect();
+    names.sort();
+    ensure!(names == ["base", "listed", "shell"], "{evaluated:?}");
+    ensure!(
+        evaluated.iter().all(|job| job.error.is_none()
+            && job
+                .drv_path
+                .as_deref()
+                .is_some_and(|drv| drv.contains("muros-env-"))),
+        "{evaluated:?}"
+    );
+    let standalone = muros::envs::select(
+        &[job("bare", None, &["hello"])],
+        Some(&format!("path:{nixpkgs}")),
+        &Default::default(),
+    )?;
+    let command = eval::env_command(root.path(), &config, &settings, None, &standalone, false)?;
+    let (tx, mut rx) = mpsc::channel(16);
+    let task = eval::run(command, settings.timeout, tx, None);
+    let collect = async {
+        let mut jobs = Vec::new();
+        while let Some(event) = rx.recv().await {
+            if let EvalEvent::Job(job) = event {
+                jobs.push(job);
+            }
+        }
+        jobs
+    };
+    let (result, bare) = tokio::join!(task, collect);
+    result?;
+    ensure!(bare.len() == 1 && bare[0].error.is_none(), "{bare:?}");
     Ok(())
 }

@@ -5,7 +5,6 @@ use muros_server::config::Config;
 fn documented_toml_examples_match_typed_configuration() -> Result<()> {
     for page in [
         include_str!("../../book/src/authentication.md"),
-        include_str!("../../book/src/forges.md"),
         include_str!("../../book/src/publishing.md"),
     ] {
         for block in page.split("```toml\n").skip(1) {
@@ -15,6 +14,8 @@ fn documented_toml_examples_match_typed_configuration() -> Result<()> {
         }
     }
     let config: Config = toml::from_str(include_str!("../src/config-template.toml"))?;
+    config.validate()?;
+    let config: Config = toml::from_str(include_str!("../../server.example.toml"))?;
     config.validate()?;
     Ok(())
 }
@@ -37,6 +38,7 @@ fn documented_lua_examples_and_selfhost_plan_execute() -> Result<()> {
         include_str!("../../book/src/recipes.md"),
         include_str!("../../book/src/configuration.md"),
         include_str!("../../book/src/discovery.md"),
+        include_str!("../../book/src/cutover.md"),
         include_str!("../../README.md"),
     ] {
         for block in page.split("```lua\n").skip(1) {
@@ -45,7 +47,10 @@ fn documented_lua_examples_and_selfhost_plan_execute() -> Result<()> {
             let report =
                 muros::recipes::evaluate(root.path(), ".muros.lua", &context, &Default::default());
             let config = report.config()?;
-            assert!(!config.recipes.unwrap().is_empty());
+            assert!(
+                !config.recipes.unwrap().is_empty()
+                    || config.jobs.is_some_and(|jobs| !jobs.is_empty())
+            );
         }
     }
     std::fs::write(

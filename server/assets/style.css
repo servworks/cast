@@ -51,6 +51,9 @@ form.inline { display: inline; margin: 0; }
 a { color: var(--accent); }
 summary { cursor: pointer; color: var(--accent); }
 details { margin: 16px 0; }
+pre details { margin: 0; padding-left: 12px; border-left: 2px solid color-mix(in srgb, var(--accent) 30%, transparent); }
+pre details.failed { border-left-color: #d14343; }
+pre summary { font-weight: bold; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 ::selection { background: color-mix(in srgb, var(--accent) 40%, transparent); }
 .skip { position: absolute; top: -100px; padding: 10px; background: var(--bg); }

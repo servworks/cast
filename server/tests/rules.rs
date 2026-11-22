@@ -79,7 +79,6 @@ async fn fixture() -> Result<(tempfile::TempDir, std::path::PathBuf, AppState, r
             name: "project".into(),
             default_branch: "main".into(),
             poll_interval: 60,
-            forge: Default::default(),
             credentials_ref: None,
         },
         "fixture",
@@ -273,5 +272,185 @@ async fn push_and_release_events_keep_distinct_history_for_the_same_commit() -> 
             assert_eq!(run.status, "queued");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_policy_loads_never_queue_builds_and_keep_the_last_good_rules() -> Result<()> {
+    let (_root, source, state, repository) = fixture().await?;
+    commit(&source, ".muros.lua", "this is not a usable policy").await?;
+    for _ in 0..2 {
+        assert!(rules::poll(&state, &repository).await.is_err());
+        assert!(runs(&state).await?.is_empty());
+        let record = rules::settings(&state, &repository).await?;
+        assert!(record.error.is_some() && record.resolved.is_none());
+    }
+    git(&source, &["rm", "-q", ".muros.lua"]).await?;
+    git(&source, &["commit", "-qm", "test:remove policy"]).await?;
+    rules::poll(&state, &repository).await?;
+    assert_eq!(runs(&state).await?.len(), 1);
+    let good = rules::settings(&state, &repository).await?;
+    assert!(good.error.is_none() && good.resolved.is_some());
+    commit(&source, ".muros.lua", "this is not a usable policy").await?;
+    rules::poll(&state, &repository).await?;
+    let record = rules::settings(&state, &repository).await?;
+    assert_eq!(record.resolved, good.resolved);
+    assert_eq!(record.source_head, good.source_head);
+    assert!(record.error.unwrap().contains("last good rules"));
+    assert_eq!(record.decision, "Queued 1 matching build(s)");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rule_edits_that_keep_tag_patterns_keep_the_tag_baseline() -> Result<()> {
+    let (_root, source, state, repository) = fixture().await?;
+    let tag_rules = |paths_ignore: Vec<String>| TriggerRules {
+        mode: Mode::Tag,
+        paths_ignore,
+        ..Default::default()
+    };
+    configure(&state, &repository, tag_rules(Vec::new())).await?;
+    git(&source, &["tag", "v0.1"]).await?;
+    rules::poll(&state, &repository).await?;
+    assert_eq!(runs(&state).await?.len(), 1);
+    commit(&source, "second", "second release").await?;
+    git(&source, &["tag", "v0.2"]).await?;
+    commit(&source, "third", "third release").await?;
+    git(&source, &["tag", "v0.3"]).await?;
+    configure(&state, &repository, tag_rules(vec!["docs/**".into()])).await?;
+    rules::poll(&state, &repository).await?;
+    let mut tags = Vec::new();
+    for run in runs(&state).await? {
+        tags.push(rules::event(&state, &run.id).await?.unwrap().tag.unwrap());
+    }
+    tags.sort();
+    assert_eq!(tags, ["v0.1", "v0.2", "v0.3"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_changes_still_build_and_advance_the_baseline() -> Result<()> {
+    for filtered in [false, true] {
+        let (_root, source, state, repository) = fixture().await?;
+        if filtered {
+            configure(
+                &state,
+                &repository,
+                TriggerRules {
+                    paths: vec!["src/**".into()],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        let bulk = source.join("bulk");
+        std::fs::create_dir_all(&bulk)?;
+        for index in 0..25_000 {
+            std::fs::write(bulk.join(format!("{index}.txt")), "x")?;
+        }
+        let head = commit(&source, "marker", "bulk change").await?;
+        rules::poll(&state, &repository).await?;
+        let all = runs(&state).await?;
+        assert_eq!(all.len(), 1, "filtered={filtered}");
+        assert_eq!(all[0].commit, head);
+        let record = rules::settings(&state, &repository).await?;
+        assert_eq!(record.observed["branch:main"], head);
+        assert_eq!(
+            record.decision.contains("exceeded the listing limit"),
+            filtered,
+            "{}",
+            record.decision
+        );
+        let event = rules::event(&state, &all[0].id).await?.unwrap();
+        assert_eq!(event.changed_incomplete, filtered);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tag_scans_with_many_tags_stay_fast_and_pick_the_newest() -> Result<()> {
+    let (_root, source, state, repository) = fixture().await?;
+    configure(
+        &state,
+        &repository,
+        TriggerRules {
+            mode: Mode::Tag,
+            ..Default::default()
+        },
+    )
+    .await?;
+    for index in 0..300 {
+        git(
+            &source,
+            &["tag", "-a", "-m", "release", &format!("v1.{index}")],
+        )
+        .await?;
+    }
+    let newest = commit(&source, "newest", "newest release").await?;
+    git(&source, &["tag", "v2.0"]).await?;
+    let started = std::time::Instant::now();
+    rules::poll(&state, &repository).await?;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let all = runs(&state).await?;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].commit, newest);
+    assert_eq!(
+        rules::event(&state, &all[0].id)
+            .await?
+            .unwrap()
+            .tag
+            .as_deref(),
+        Some("v2.0")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedules_fire_once_per_matching_minute_after_first_sight() -> Result<()> {
+    let (_root, _source, state, repository) = fixture().await?;
+    rules::poll(&state, &repository).await?;
+    let first = runs(&state).await?.len();
+    let mut record = rules::settings(&state, &repository).await?;
+    let mut config = RepoConfig::from_snapshot(record.resolved.clone().unwrap())?;
+    config.schedules = Some(vec![muros::schedule::Schedule {
+        name: "hourly".into(),
+        cron: "0 * * * *".into(),
+    }]);
+    config.inputs = Some(vec![muros::schedule::Input {
+        name: "seconds".into(),
+        default: Some("600".into()),
+        description: String::new(),
+    }]);
+    record.resolved = Some(config.snapshot()?);
+    rules::save(&state, record).await?;
+    let hour = 1_794_844_800_000_i64;
+    assert_eq!(
+        muros_server::schedules::tick(&state, &repository, hour - 30 * 60_000).await?,
+        0
+    );
+    assert_eq!(
+        muros_server::schedules::tick(&state, &repository, hour - 60_000).await?,
+        0
+    );
+    assert_eq!(
+        muros_server::schedules::tick(&state, &repository, hour + 5 * 60_000).await?,
+        1
+    );
+    assert_eq!(
+        muros_server::schedules::tick(&state, &repository, hour + 6 * 60_000).await?,
+        0
+    );
+    let all = runs(&state).await?;
+    assert_eq!(all.len(), first + 1);
+    let event = rules::event(&state, &all.last().unwrap().id)
+        .await?
+        .unwrap();
+    assert_eq!(event.kind, "schedule");
+    assert_eq!(event.schedule.as_deref(), Some("hourly"));
+    assert_eq!(event.inputs["seconds"], "600");
     Ok(())
 }

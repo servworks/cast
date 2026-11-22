@@ -15,7 +15,7 @@ use tokio::{
 
 use crate::{api::CacheStatus, cgroup::Cgroup, process::Process, repo_config::RepoConfig};
 
-const LINE_LIMIT: usize = 64 * 1024 * 1024;
+const LINE_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,6 +136,7 @@ pub struct EvalSettings {
     pub netrc_file: Option<PathBuf>,
     pub substituters: Vec<String>,
     pub trusted_public_keys: Vec<String>,
+    pub lock_override: Option<PathBuf>,
 }
 
 pub fn executable(name: &str) -> Result<PathBuf> {
@@ -148,12 +149,20 @@ pub fn executable(name: &str) -> Result<PathBuf> {
     anyhow::bail!("{name} is not in PATH")
 }
 
-pub fn command(
+struct Prepared {
+    worktree: PathBuf,
+    lock: PathBuf,
+    args: Vec<OsString>,
+    reference: String,
+}
+
+fn prepare(
     worktree: &Path,
     config: &RepoConfig,
     settings: &EvalSettings,
     cgroup: Option<&Cgroup>,
-) -> Result<Command> {
+    writable: Option<&Path>,
+) -> Result<Prepared> {
     config.validate()?;
     ensure!(
         settings.workers > 0 && settings.max_memory_size > 0,
@@ -179,7 +188,6 @@ pub fn command(
             "lock file escapes worktree"
         );
     }
-    let evaluator = executable("nix-eval-jobs")?;
     let mut args: Vec<OsString> = Vec::new();
     if settings.sandbox {
         args.push(executable("bwrap")?.into_os_string());
@@ -198,6 +206,12 @@ pub fn command(
             ),
         ] {
             args.extend([flag.into(), source.into(), target.into()]);
+        }
+        if let Some(directory) = writable {
+            args.extend(["--bind".into(), directory.into(), directory.into()]);
+        }
+        if let Some(lock) = &settings.lock_override {
+            args.extend(["--ro-bind".into(), lock.into(), lock.into()]);
         }
         for name in [
             "/etc/resolv.conf",
@@ -229,7 +243,6 @@ pub fn command(
             "--".into(),
         ]);
     }
-    args.push(evaluator.into_os_string());
     crate::git::validate_object_id(&settings.revision)?;
     let mut reference = url::Url::from_directory_path(&worktree)
         .map_err(|_| anyhow::anyhow!("invalid flake path"))?;
@@ -249,9 +262,207 @@ pub fn command(
     }
     reference.set_fragment(config.attribute.as_deref());
     let reference = reference.as_str().replacen("file:", "git+file:", 1);
+    Ok(Prepared {
+        worktree,
+        lock,
+        args,
+        reference,
+    })
+}
+
+fn wrap(args: Vec<OsString>, worktree: &Path, cgroup: Option<&Cgroup>) -> Result<Command> {
+    let mut command = if let Some(group) = cgroup {
+        let mut command = Command::new(executable("sh")?);
+        command
+            .args([
+                "-ec",
+                "printf '%s' \"$$\" > \"$1/cgroup.procs\"; shift; exec \"$@\"",
+                "muros-eval",
+            ])
+            .arg(group.path())
+            .args(args);
+        command
+    } else {
+        let mut command = Command::new(&args[0]);
+        command.args(&args[1..]);
+        command
+    };
+    command
+        .env_clear()
+        .current_dir(worktree)
+        .env("HOME", "/tmp")
+        .env("NIX_REMOTE", "daemon")
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
+    Ok(command)
+}
+
+fn reference_lock(
+    prepared: &Prepared,
+    config: &RepoConfig,
+    settings: &EvalSettings,
+) -> Option<PathBuf> {
+    settings
+        .lock_override
+        .clone()
+        .or_else(|| (config.lock_file != Path::new("flake.lock")).then(|| prepared.lock.clone()))
+}
+
+pub fn metadata_command(
+    worktree: &Path,
+    config: &RepoConfig,
+    settings: &EvalSettings,
+    cgroup: Option<&Cgroup>,
+    reference: &str,
+) -> Result<Command> {
+    ensure!(
+        reference.contains(':')
+            && !reference
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control()),
+        "invalid flake reference {reference:?}"
+    );
+    let mut plan = config.clone();
+    plan.attribute = None;
+    plan.recipes = None;
+    plan.jobs = None;
+    let prepared = prepare(worktree, &plan, settings, cgroup, None)?;
+    let mut args = prepared.args.clone();
+    args.extend([
+        executable("nix")?.into_os_string(),
+        "--extra-experimental-features".into(),
+        "nix-command flakes".into(),
+        "--option".into(),
+        "accept-flake-config".into(),
+        "false".into(),
+        "flake".into(),
+        "metadata".into(),
+        "--json".into(),
+        "--no-write-lock-file".into(),
+        reference.into(),
+    ]);
+    wrap(args, &prepared.worktree, cgroup)
+}
+
+pub fn lock_command(
+    worktree: &Path,
+    config: &RepoConfig,
+    settings: &EvalSettings,
+    cgroup: Option<&Cgroup>,
+    output: &Path,
+) -> Result<Command> {
+    let directory = output.parent().context("lock output has no directory")?;
+    let prepared = prepare(worktree, config, settings, cgroup, Some(directory))?;
+    let mut args = prepared.args.clone();
+    let reference = prepared
+        .reference
+        .split('#')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    args.extend([
+        executable("nix")?.into_os_string(),
+        "--extra-experimental-features".into(),
+        "nix-command flakes".into(),
+        "--option".into(),
+        "accept-flake-config".into(),
+        "false".into(),
+        "--option".into(),
+        "substituters".into(),
+        settings.substituters.join(" ").into(),
+        "--option".into(),
+        "trusted-public-keys".into(),
+        settings.trusted_public_keys.join(" ").into(),
+        "flake".into(),
+        "lock".into(),
+        reference.into(),
+        "--output-lock-file".into(),
+        output.into(),
+    ]);
+    if let Some(lock) = reference_lock(&prepared, config, settings)
+        && lock.exists()
+    {
+        args.extend(["--reference-lock-file".into(), lock.into_os_string()]);
+    }
+    wrap(args, &prepared.worktree, cgroup)
+}
+
+pub fn env_command(
+    worktree: &Path,
+    config: &RepoConfig,
+    settings: &EvalSettings,
+    cgroup: Option<&Cgroup>,
+    select: &str,
+    flake: bool,
+) -> Result<Command> {
+    let mut plan = config.clone();
+    plan.attribute = None;
+    plan.recipes = None;
+    plan.jobs = None;
+    let prepared = prepare(worktree, &plan, settings, cgroup, None)?;
+    let reference = prepared.reference.clone();
+    let mut args = prepared.args.clone();
+    args.push(executable("nix-eval-jobs")?.into_os_string());
+    if flake {
+        args.extend([
+            "--flake".into(),
+            reference.into(),
+            "--select".into(),
+            select.into(),
+        ]);
+    } else {
+        args.extend(["--expr".into(), crate::envs::standalone(select).into()]);
+    }
+    args.extend(common_options(settings));
+    if flake && let Some(lock) = reference_lock(&prepared, &plan, settings) {
+        args.extend(["--reference-lock-file".into(), lock.into_os_string()]);
+    }
+    wrap(args, &prepared.worktree, cgroup)
+}
+
+fn common_options(settings: &EvalSettings) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "--check-cache-status".into(),
+        "--force-recurse".into(),
+        "--workers".into(),
+        settings.workers.to_string().into(),
+        "--max-memory-size".into(),
+        settings.max_memory_size.to_string().into(),
+        "--gc-roots-dir".into(),
+        settings.gc_roots.clone().into_os_string(),
+    ];
+    for (name, value) in [
+        (
+            "extra-experimental-features",
+            "nix-command flakes".to_owned(),
+        ),
+        ("accept-flake-config", "false".into()),
+        ("max-jobs", "0".into()),
+        ("allow-import-from-derivation", "false".into()),
+        ("builders", String::new()),
+        ("substituters", settings.substituters.join(" ")),
+        (
+            "trusted-public-keys",
+            settings.trusted_public_keys.join(" "),
+        ),
+    ] {
+        args.extend(["--option".into(), name.into(), value.into()]);
+    }
+    args
+}
+
+pub fn command(
+    worktree: &Path,
+    config: &RepoConfig,
+    settings: &EvalSettings,
+    cgroup: Option<&Cgroup>,
+) -> Result<Command> {
+    let prepared = prepare(worktree, config, settings, cgroup, None)?;
+    let mut args = prepared.args.clone();
+    args.push(executable("nix-eval-jobs")?.into_os_string());
     args.extend([
         "--flake".into(),
-        reference.into(),
+        prepared.reference.clone().into(),
         "--check-cache-status".into(),
         "--force-recurse".into(),
         "--apply".into(),
@@ -289,33 +500,10 @@ pub fn command(
         "trusted-public-keys".into(),
         settings.trusted_public_keys.join(" ").into(),
     ]);
-    if config.lock_file != Path::new("flake.lock") {
+    if let Some(lock) = reference_lock(&prepared, config, settings) {
         args.extend(["--reference-lock-file".into(), lock.into_os_string()]);
     }
-    let mut command = if let Some(group) = cgroup {
-        let mut command = Command::new(executable("sh")?);
-        command
-            .args([
-                "-ec",
-                "printf '%s' \"$$\" > \"$1/cgroup.procs\"; shift; exec \"$@\"",
-                "muros-eval",
-            ])
-            .arg(group.path())
-            .args(args);
-        command
-    } else {
-        let mut command = Command::new(&args[0]);
-        command.args(&args[1..]);
-        command
-    };
-    command
-        .env_clear()
-        .current_dir(&worktree)
-        .env("HOME", "/tmp")
-        .env("NIX_REMOTE", "daemon")
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
-    Ok(command)
+    wrap(args, &prepared.worktree, cgroup)
 }
 
 pub async fn read_line(
@@ -464,6 +652,7 @@ mod tests {
             netrc_file: None,
             substituters: vec![],
             trusted_public_keys: vec![],
+            lock_override: None,
         };
         std::os::unix::fs::symlink(outside.path(), root.path().join("flake"))?;
         let config = RepoConfig {

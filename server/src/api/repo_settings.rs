@@ -79,31 +79,29 @@ pub(crate) async fn write(
     }
     let config = RepoConfig::from_snapshot(input)
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    if config.cache.pin {
-        muros::publish::validate_pin_name(
-            &config
-                .cache
-                .pin_name
-                .replace("{name}", "package")
-                .replace("{system}", "x86_64-linux")
-                .replace("{recipe}", "recipe"),
-        )
-        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    }
+    config
+        .validate_source()
+        .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?;
     let repo = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
     let _source = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        crate::pipeline::SOURCE_WAIT,
         state.source_locks.lock(&repo.id),
     )
     .await
-    .map_err(|_| ApiError::BadRequest("repository is busy; try again".into()))??;
+    .map_err(|_| {
+        ApiError::BadRequest(
+            "a poll of this repository took longer than two minutes; try again".into(),
+        )
+    })??;
     let mut record = rules::settings(&state, &repo).await?;
     record.config = config.snapshot()?;
     record.resolved = None;
     record.source_head = None;
-    record.observed = json!({});
+    if let Some(observed) = record.observed.as_object_mut() {
+        observed.remove("scan");
+    }
     record.error = None;
     record.decision = "Saved; effective rules refresh on the next poll or Build now".into();
     rules::save(&state, record).await?;

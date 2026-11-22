@@ -39,5 +39,6 @@ pkgs.testers.runNixOSTest {
     sqlite.succeed("test -f /var/lib/murosd/server.db")
     sqlite.succeed("muros --help; murosadm --help; murosd --help")
     postgres.succeed("sudo -u postgres psql murosd -c 'SELECT * FROM seaql_migrations'")
+    print("MUROS_SERVICE_OK")
   '';
 }

@@ -11,7 +11,8 @@ let
       || pkgs.lib.hasSuffix ".css" path
       || pkgs.lib.hasSuffix ".svg" path
       || pkgs.lib.hasSuffix ".js" path
-      || pkgs.lib.hasSuffix ".lua" path;
+      || pkgs.lib.hasSuffix ".lua" path
+      || pkgs.lib.hasSuffix ".sql" path;
   };
   common = {
     inherit src;
@@ -29,6 +30,7 @@ let
   };
   cargoArtifacts = craneLib.buildDepsOnly common;
 in {
+  vendor = common.cargoVendorDir;
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
     doCheck = false;

@@ -39,14 +39,5 @@ path = "README.md"
 hash = "b0369449724332a464df64de8548360d"
 
 [[files]]
-path = "examples/main.rs"
-hash = "c98050d38a16804dc9c566027dddaa2b"
-
-[[files]]
 path = "flake.nix"
 hash = "a7934e2831cd1239a903c2c35f06cde3"
-
-[[files]]
-path = "src/lib.rs"
-hash = "ada19fcd55cd7d76469fdda723694416"
-

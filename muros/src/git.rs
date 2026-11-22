@@ -31,6 +31,35 @@ fn transient(error: &anyhow::Error) -> bool {
     .any(|needle| text.contains(needle))
 }
 
+const CHANGED_BYTES: usize = 512 * 1024;
+const CHANGED_FILES: usize = 20_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changes {
+    pub files: Vec<String>,
+    pub complete: bool,
+}
+
+impl Changes {
+    fn parse(bytes: &[u8], complete: bool) -> Self {
+        let text = String::from_utf8_lossy(bytes);
+        let mut segments: Vec<_> = text.split('\0').collect();
+        if !complete {
+            segments.pop();
+        }
+        let mut files: Vec<String> = segments
+            .into_iter()
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let complete = complete && files.len() <= CHANGED_FILES;
+        files.truncate(CHANGED_FILES);
+        files.sort();
+        files.dedup();
+        Self { files, complete }
+    }
+}
+
 /// Parses a Git remote for validation; fetches must retain its original spelling.
 pub fn remote_url(value: &str) -> Result<url::Url> {
     if value.contains("://") {
@@ -127,6 +156,44 @@ impl Git {
         parse_heads(&output)
     }
 
+    pub async fn fetch_reference(
+        &self,
+        url: &str,
+        name: &str,
+        directory: &Path,
+        local: &str,
+    ) -> Result<()> {
+        validate_reference(name)?;
+        validate_reference(local)?;
+        self.run(self.command().arg("-C").arg(directory).args([
+            "fetch",
+            "--quiet",
+            "--force",
+            "--no-tags",
+            "--",
+            url,
+            &format!("+{name}:{local}"),
+        ]))
+        .await?;
+        Ok(())
+    }
+
+    pub async fn reference(&self, url: &str, name: &str) -> Result<Option<String>> {
+        validate_reference(name)?;
+        let output = self
+            .run(self.command().args(["ls-remote", "--", url, name]))
+            .await?;
+        for line in output.lines() {
+            if let Some((object, reference)) = line.split_once('\t')
+                && reference == name
+            {
+                validate_object_id(object)?;
+                return Ok(Some(object.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn references(&self, url: &str) -> Result<References> {
         let output = self
             .run(
@@ -161,34 +228,37 @@ impl Git {
         Ok(())
     }
 
-    pub async fn ancestor(&self, directory: &Path, commit: &str, head: &str) -> Result<bool> {
-        validate_object_id(commit)?;
+    pub async fn merged_tags(
+        &self,
+        directory: &Path,
+        head: &str,
+    ) -> Result<BTreeMap<String, (String, i64)>> {
         validate_object_id(head)?;
         let output = self
             .run(self.command().arg("-C").arg(directory).args([
-                "rev-list",
-                "--max-count=1",
-                commit,
-                "--not",
-                head,
-                "--",
+                "for-each-ref",
+                &format!("--merged={head}"),
+                "--format=%(refname:strip=2)%00%(objectname)%00%(*objectname)%00%(committerdate:unix)%00%(*committerdate:unix)",
+                "refs/tags/",
             ]))
             .await?;
-        Ok(output.trim().is_empty())
-    }
-
-    pub async fn commit_time(&self, directory: &Path, commit: &str) -> Result<i64> {
-        validate_object_id(commit)?;
-        let output = self
-            .run(self.command().arg("-C").arg(directory).args([
-                "show",
-                "--no-patch",
-                "--format=%ct",
-                &format!("{commit}^{{commit}}"),
-                "--",
-            ]))
-            .await?;
-        Ok(output.trim().parse()?)
+        let mut tags = BTreeMap::new();
+        for line in output.lines() {
+            let fields: Vec<_> = line.split('\0').collect();
+            let [name, object, peeled, time, peeled_time] = fields[..] else {
+                continue;
+            };
+            let (commit, time) = if peeled.is_empty() {
+                (object, time)
+            } else {
+                (peeled, peeled_time)
+            };
+            let (Ok(()), Ok(time)) = (validate_object_id(commit), time.parse()) else {
+                continue;
+            };
+            tags.insert(name.to_owned(), (commit.to_owned(), time));
+        }
+        Ok(tags)
     }
 
     pub async fn changes(
@@ -196,8 +266,33 @@ impl Git {
         directory: &Path,
         before: Option<&str>,
         commit: &str,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Changes> {
         validate_object_id(commit)?;
+        let before = match before {
+            Some(before) => Some(before.to_owned()),
+            None => self.first_parent(directory, commit).await?,
+        };
+        self.paths(directory, before.as_deref(), commit).await
+    }
+
+    async fn first_parent(&self, directory: &Path, commit: &str) -> Result<Option<String>> {
+        let parents = self
+            .run(self.command().arg("-C").arg(directory).args([
+                "show",
+                "--format=%P",
+                "--no-patch",
+                &format!("{commit}^{{commit}}"),
+                "--",
+            ]))
+            .await?;
+        let parent = parents.split_whitespace().next().map(str::to_owned);
+        if let Some(parent) = &parent {
+            validate_object_id(parent)?;
+        }
+        Ok(parent)
+    }
+
+    async fn paths(&self, directory: &Path, before: Option<&str>, commit: &str) -> Result<Changes> {
         let mut command = self.command();
         command.arg("-C").arg(directory);
         if let Some(before) = before {
@@ -214,17 +309,14 @@ impl Git {
         } else {
             command.args(["ls-tree", "-r", "--name-only", "-z", commit]);
         }
-        let output = self.run(&mut command).await?;
-        let files = output
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let (output, complete) = process::prefix(&mut command, self.timeout, CHANGED_BYTES).await?;
         ensure!(
-            files.len() <= 20_000 && output.len() <= 512 * 1024,
-            "changed file list exceeds limits"
+            !complete || output.status.success(),
+            "git exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
-        Ok(files)
+        Ok(Changes::parse(&output.stdout, complete))
     }
 
     pub async fn checkout(&self, url: &str, commit: &str, directory: &Path) -> Result<String> {
@@ -296,44 +388,10 @@ impl Git {
         result
     }
 
-    pub async fn changed_files(&self, directory: &Path) -> Result<Vec<String>> {
-        let parents = self
-            .run(self.command().arg("-C").arg(directory).args([
-                "show",
-                "--format=%P",
-                "--no-patch",
-                "HEAD",
-            ]))
-            .await?;
-        let mut command = self.command();
-        command.arg("-C").arg(directory);
-        if let Some(parent) = parents.split_whitespace().next() {
-            validate_object_id(parent)?;
-            command.args([
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                parent,
-                "HEAD",
-                "--",
-            ]);
-        } else {
-            command.args(["ls-tree", "-r", "--name-only", "-z", "HEAD"]);
-        }
-        let output = self.run(&mut command).await?;
-        let mut paths = output
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        ensure!(
-            paths.len() <= 20_000 && paths.iter().map(String::len).sum::<usize>() <= 512 * 1024,
-            "changed file list exceeds Lua context limits"
-        );
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
+    pub async fn changed_files(&self, directory: &Path) -> Result<Changes> {
+        let head = self.head(directory).await?;
+        let parent = self.first_parent(directory, &head).await?;
+        self.paths(directory, parent.as_deref(), &head).await
     }
 
     pub async fn head(&self, directory: &Path) -> Result<String> {
@@ -354,6 +412,23 @@ pub fn validate_object_id(value: &str) -> Result<()> {
     ensure!(
         matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid git object ID"
+    );
+    Ok(())
+}
+
+pub fn validate_reference(name: &str) -> Result<()> {
+    ensure!(
+        name.starts_with("refs/")
+            && name.len() <= 512
+            && !name
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+            && !name.contains("@{")
+            && !name.ends_with(".lock")
+            && !name
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c)),
+        "invalid git reference {name:?}"
     );
     Ok(())
 }
@@ -433,7 +508,6 @@ mod tests {
             name: "repo".into(),
             default_branch: "main".into(),
             poll_interval: 60,
-            forge: Default::default(),
             credentials_ref: None,
         };
         input.validate()?;
@@ -500,7 +574,7 @@ mod tests {
             tokio::fs::read(origin.join("flake.nix")).await?,
             tokio::fs::read(checkout.join("flake.nix")).await?
         );
-        assert_eq!(git.changed_files(&checkout).await?, ["flake.nix"]);
+        assert_eq!(git.changed_files(&checkout).await?.files, ["flake.nix"]);
         tokio::fs::remove_file(origin.join("flake.nix")).await?;
         tokio::fs::write(origin.join("second.txt"), "next revision").await?;
         git.run(git.command().arg("-C").arg(&origin).args(["add", "-A"]))
@@ -521,7 +595,10 @@ mod tests {
         let revision = git.head(&origin).await?;
         let next = root.path().join("next");
         git.checkout(&url, &revision, &next).await?;
-        assert_eq!(git.changed_files(&next).await?, ["flake.nix", "second.txt"]);
+        assert_eq!(
+            git.changed_files(&next).await?.files,
+            ["flake.nix", "second.txt"]
+        );
         assert!(
             git.checkout(&url, &"f".repeat(40), &root.path().join("bad"))
                 .await

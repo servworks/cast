@@ -72,6 +72,27 @@ directories and a managed remote-only Nix configuration. Non-NixOS installations
 must arrange those facilities themselves; starting the executable alone is not
 equivalent to the tested module.
 
+The unit caps itself with `services.murosd.memoryMax` (default `16G`, which must
+exceed `eval.memory-limit`), optional `memoryHigh` and `tasksMax` (default
+8192). `eval.concurrency` (default 1) evaluates that many runs at once, at most
+one per repository, and each evaluation gets its own `eval.memory-limit` cgroup,
+so `memoryMax` must exceed `eval.concurrency × eval.memory-limit` plus the
+daemon's own use. It also sets `ProtectKernelModules`, `ProtectClock`,
+`LockPersonality`, `RestrictRealtime`, `RestrictSUIDSGID`,
+`SystemCallArchitectures=native`, `RestrictAddressFamilies` and a
+`SystemCallFilter` of `@system-service` and `@mount` plus `unshare`, `setns` and
+`sethostname`, which the bwrap sandbox needs; other calls fail with `EPERM`. It does not set
+`ProtectKernelTunables`, `ProtectKernelLogs` or `ProtectHostname`: each
+overmounts part of `/proc`, and Linux then refuses ("mount too revealing") the
+fresh procfs that the bwrap evaluation sandbox mounts. Nor does it set `ProtectControlGroups`, which conflicts with
+`Delegate=memory`, or `RestrictNamespaces`, since bwrap needs user namespaces.
+
+`murosd` is a Nix trusted user because it passes a per-build `--builders` file
+to the daemon, which Nix only accepts from trusted users. Running evaluation as
+a separate unprivileged user is possible future work. Controllers outside NixOS
+must set `NIX_SSHOPTS` on the nix-daemon service, not on murosd, because builds
+reach workers through the daemon.
+
 ## Repository configuration
 
 A root `flake.nix` automatically selects `packages` and `checks`; no repository configuration is
@@ -95,10 +116,12 @@ muros.cache = {
 muros.recipe { name = "checks", attribute = "checks" }
 ```
 
-The default branch is always eligible; extra branch patterns select additional
-heads. Cache rules and `no_pin` match the final attribute name, not its full
+Without `muros.trigger`, the default branch is always eligible and
+`muros.branches` patterns select additional heads. With `muros.trigger`, only
+`trigger.branches` decides which heads are eligible, the default branch
+included, and setting `muros.branches` as well is an error. Cache rules and `no_pin` match the final attribute name, not its full
 `checks.<system>.name` path. Rules use the first matching entry in array order;
 `pin_name` expands `{name}` and `{system}`. No repository setting can install server
-credentials or change configured forge API endpoints. Post-build commands are
+credentials or reach a forge API. Post-build commands are
 administrator settings, not untrusted repository scripts selected by Muros.
 

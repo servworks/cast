@@ -27,3 +27,4 @@ compile_commands.json
 !flake.lock
 !/muros/src/build/
 !/muros/src/build/*.rs
+/server.toml
