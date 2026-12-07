@@ -21,13 +21,11 @@ muros.job {
 
 -- Suites needing PostgreSQL, a browser or bubblewrap run in the full dev shell.
 for _, suite in ipairs({
-    { "lua-worker", "cargo test --locked -p muros-server --test recipes -- --include-ignored --nocapture" },
+    { "lua-worker", "cargo test --locked --test recipes -- --include-ignored --nocapture" },
     { "oidc-postgres", "bash tests/oidc-postgres.sh" },
     { "forge-postgres", "bash tests/forge-postgres.sh" },
     { "import-postgres", "bash tests/import-postgres.sh" },
-    { "ui-postgres", "bash tests/ui-postgres.sh" },
-    { "badges", "cargo test --locked -p muros-server --test badge browser_badges -- --ignored --nocapture" },
-    { "ui", "cargo test --locked -p muros-server --test ui browser_ui -- --ignored --nocapture" },
+    { "badges", "cargo test --locked --test badge browser_badges -- --ignored --nocapture" },
 }) do
     muros.job { name = suite[1], shell = ".#default", features = { "userns" }, cache = target, run = suite[2] }
 end
@@ -78,7 +76,7 @@ if muros.context.event == "tag" then
             for _, target in ipairs(targets) do
                 local name = "muros-linux-" .. target[2]
                 local bin = step.inputs["static-" .. target[2]].out .. "/bin"
-                step.sh("mkdir -p " .. name .. " && cp " .. bin .. "/muros " .. bin .. "/murosd " .. bin .. "/murosadm " .. name .. "/")
+                step.sh("mkdir -p " .. name .. " && cp " .. bin .. "/muros " .. name .. "/")
                 step.artifact(name, { name .. "/*" })
                 names[#names + 1] = name
             end
