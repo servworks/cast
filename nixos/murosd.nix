@@ -104,7 +104,7 @@ in {
       database.url = lib.mkDefault (if localPostgres then
         "postgresql:///murosd?host=/run/postgresql&user=murosd"
         else "sqlite://${state}/server.db?mode=rwc");
-      jobs.muros-step = lib.mapAttrs (_: package: "${package}/bin/muros-step") cfg.stepPackages;
+      jobs.muros-step = lib.mapAttrs (_: package: "${package}/bin/muros") cfg.stepPackages;
       secrets = lib.mkIf (cfg.secretsKeyFile != null) {
         key-file = "/run/credentials/murosd.service/secrets-key";
       };
@@ -149,7 +149,7 @@ in {
         RuntimeDirectory = "murosd";
         RuntimeDirectoryMode = "0700";
         WorkingDirectory = state;
-        ExecStart = "${cfg.package}/bin/murosd -f ${configFile} --mode ${cfg.mode}";
+        ExecStart = "${cfg.package}/bin/muros serve -f ${configFile} --mode ${cfg.mode}";
         ExecStartPost = health;
         LoadCredential = lib.mapAttrsToList (name: path: "${name}:${path}") cfg.credentials;
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;

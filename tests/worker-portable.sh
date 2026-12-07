@@ -109,13 +109,13 @@ ssh-key-runtime-dir = "$work/runtime"
 probe-expression = "$(readlink -f target/worker-probe)"
 EOF
 bin="$PWD/target/debug"
-"$bin/murosadm" -f "$work/server.toml" db migrate
-token=$("$bin/murosadm" -f "$work/server.toml" make-token --sub fixture --admin '*/*' --validity 1h)
+"$bin/muros" admin -f "$work/server.toml" db migrate
+token=$("$bin/muros" admin -f "$work/server.toml" make-token --sub fixture --admin '*/*' --validity 1h)
 [[ $(systemctl --user show murosd.service -p LoadState --value) == not-found ]] || { echo 'Refusing to replace an existing user murosd.service.' >&2; exit 1; }
 systemd-run --user --collect --unit=murosd --property=Type=exec --property=Delegate=memory \
   --property="StandardOutput=append:$work/server.log" --property="StandardError=append:$work/server.log" \
   --setenv="PATH=$PATH" --setenv="NIX_CONFIG=$NIX_CONFIG" --setenv=NIX_USER_CONF_FILES=/dev/null \
-  "$bin/murosd" -f "$work/server.toml"
+  "$bin/muros" serve -f "$work/server.toml"
 controller_invocation=$(systemctl --user show murosd.service -p InvocationID --value)
 address=
 for _ in $(seq 1 100); do

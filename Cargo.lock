@@ -1874,95 +1874,22 @@ name = "muros"
 version = "0.1.2"
 dependencies = [
  "anyhow",
- "axum",
- "base64 0.22.1",
- "glob",
- "indexmap 2.14.2",
- "luna",
- "nix 0.29.0",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tokio-util",
- "toml",
- "url",
- "zstd",
-]
-
-[[package]]
-name = "muros-client"
-version = "0.1.2"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "clap",
- "humantime",
- "muros",
- "muros-server",
- "muros-token",
- "nix 0.29.0",
- "reqwest",
- "sea-orm",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
- "url",
-]
-
-[[package]]
-name = "muros-forge"
-version = "0.1.2"
-dependencies = [
- "anyhow",
- "axum",
- "bytes",
- "clap",
- "futures-util",
- "hmac 0.12.1",
- "httpdate",
- "muros",
- "muros-server",
- "muros-token",
- "reqwest",
- "sea-orm",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tokio-util",
- "toml",
- "tower",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
-name = "muros-server"
-version = "0.1.2"
-dependencies = [
- "anyhow",
  "async-stream",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "clap",
  "cookie",
+ "futures-util",
  "getrandom 0.4.3",
  "glob",
  "hmac 0.12.1",
  "httpdate",
  "humantime",
  "humantime-serde",
+ "indexmap 2.14.2",
  "jsonwebtoken",
- "muros",
- "muros-token",
+ "luna",
  "nix 0.29.0",
  "openidconnect",
  "p256 0.13.2",
@@ -1976,23 +1903,14 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
  "tower",
  "tracing",
  "tracing-subscriber",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "muros-token"
-version = "0.1.2"
-dependencies = [
- "anyhow",
- "glob",
- "jsonwebtoken",
- "serde",
- "uuid",
+ "zstd",
 ]
 
 [[package]]

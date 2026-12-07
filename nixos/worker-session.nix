@@ -53,7 +53,7 @@ in pkgs.writeShellApplication {
           printf '%s\n' 'Invalid Muros job request.' >&2
           exit 126
         }
-        if [[ ! "$step" =~ ^/nix/store/[0-9a-z]{32}-[^/]+/bin/muros-step$ ]] || [[ ! -x "$step" ]] || [[ ! "$timeout" =~ ^[0-9]{1,6}$ ]] \
+        if [[ ! "$step" =~ ^/nix/store/[0-9a-z]{32}-[^/]+/bin/muros$ ]] || [[ ! -x "$step" ]] || [[ ! "$timeout" =~ ^[0-9]{1,6}$ ]] \
           || (( timeout > ${toString jobTimeoutMax} )) || [[ ! "$own" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$fallback" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$flags" =~ ^(-|[a-zA-Z0-9=,]{1,128})$ ]]; then
           reject
         fi
@@ -111,7 +111,7 @@ in pkgs.writeShellApplication {
           --property=ProtectHome=yes --property=NoNewPrivileges=yes --property=PrivateDevices=yes --property=RestrictNamespaces=yes \
           --property=RuntimeMaxSec="$timeout" --property=MemoryMax=${jobMemoryMax} \
           --property=TasksMax=${toString jobTasksMax} --property=WorkingDirectory=/var/tmp "''${cache[@]}" "''${limits[@]}" \
-          -- "$step" "''${mode[@]}"
+          -- "$step" step "''${mode[@]}"
         '' else ''
         printf '%s\n' 'This Muros worker does not run jobs; enable services.muros-worker.jobs.enable.' >&2
         exit 126

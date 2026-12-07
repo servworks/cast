@@ -8,7 +8,7 @@ case "$architecture" in
   aarch64) machine="AArch64" ;;
   *) echo "unsupported ELF target: $architecture" >&2; exit 1 ;;
 esac
-for name in muros murosd murosadm; do
+for name in muros; do
   binary="$directory/$name"
   test -x "$binary"
   header=$(readelf -h "$binary")
@@ -39,20 +39,20 @@ git -C "$fixture" init -q -b main
 git -C "$fixture" add .
 git -C "$fixture" -c user.name=fixture -c user.email=fixture@example.org \
   -c commit.gpgsign=false commit -q -m 'test:static Lua worker'
-"$directory/murosadm" -f /nonexistent-config check-recipes "$fixture" > "$fixture/report.json"
+"$directory/muros" admin -f /nonexistent-config check-recipes "$fixture" > "$fixture/report.json"
 jq -e '.error == null and .plan.recipes[0].name == "release" and .plan.recipes[0].attribute == "checks"' "$fixture/report.json"
 echo "$architecture: isolated upstream Luna worker and module smoke passed"
 mv "$fixture/.muros.lua" "$fixture/muros.lua"
 printf '%s\n' 'attribute = "checks"' > "$fixture/.muros.toml"
-if "$directory/murosadm" -f /nonexistent-config check-recipes "$fixture" > "$fixture/missing.out" 2> "$fixture/missing.err"; then
+if "$directory/muros" admin -f /nonexistent-config check-recipes "$fixture" > "$fixture/missing.out" 2> "$fixture/missing.err"; then
   echo 'repository without flake or recipe unexpectedly accepted' >&2
   exit 1
 fi
 grep -q 'repository needs a root flake.nix or .muros.lua' "$fixture/missing.err"
 printf '%s\n' '{ outputs = _: {}; }' > "$fixture/flake.nix"
-"$directory/murosadm" -f /nonexistent-config check-recipes "$fixture" > "$fixture/report.json"
+"$directory/muros" admin -f /nonexistent-config check-recipes "$fixture" > "$fixture/report.json"
 jq -e '.error == null and .plan.flake_dir == "." and .plan.discovery == ["packages", "checks"] and (.plan | has("attribute") or has("recipes") | not)' "$fixture/report.json"
-if "$directory/murosadm" import-nixbot --help >/dev/null 2>&1; then
+if "$directory/muros" admin import-nixbot --help >/dev/null 2>&1; then
   echo 'retired administrative command unexpectedly accepted' >&2
   exit 1
 fi

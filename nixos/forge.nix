@@ -30,7 +30,7 @@ in {
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/muros-forge --config ${configFile}";
+        ExecStart = "${cfg.package}/bin/muros forge --config ${configFile}";
         DynamicUser = true;
         StateDirectory = "muros-forge";
         LoadCredential = lib.mapAttrsToList (name: path: "${name}:${path}") cfg.credentials;

@@ -57,30 +57,30 @@
             module = self.nixosModules.murosd;
           };
           tests = {
-            service = ./integration-tests/service.nix;
-            eval = ./integration-tests/eval.nix;
-            auth = ./integration-tests/auth.nix;
-            oidc = ./integration-tests/oidc.nix;
-            forge = ./integration-tests/forge.nix;
-            import-state = ./integration-tests/import.nix;
-            fairness = ./integration-tests/fairness.nix;
-            container = ./integration-tests/container.nix;
-            builders = ./integration-tests/builders.nix;
-            pipeline = ./integration-tests/pipeline.nix;
-            recipes = ./integration-tests/recipes.nix;
-            retry = ./integration-tests/retry.nix;
-            reuse = ./integration-tests/reuse.nix;
-            publish-queue = ./integration-tests/publish-queue.nix;
-            publish = ./integration-tests/publish.nix;
-            jobs = ./integration-tests/jobs.nix;
+            service = ./tests/vm/service.nix;
+            eval = ./tests/vm/eval.nix;
+            auth = ./tests/vm/auth.nix;
+            oidc = ./tests/vm/oidc.nix;
+            forge = ./tests/vm/forge.nix;
+            import-state = ./tests/vm/import.nix;
+            fairness = ./tests/vm/fairness.nix;
+            container = ./tests/vm/container.nix;
+            builders = ./tests/vm/builders.nix;
+            pipeline = ./tests/vm/pipeline.nix;
+            recipes = ./tests/vm/recipes.nix;
+            retry = ./tests/vm/retry.nix;
+            reuse = ./tests/vm/reuse.nix;
+            publish-queue = ./tests/vm/publish-queue.nix;
+            publish = ./tests/vm/publish.nix;
+            jobs = ./tests/vm/jobs.nix;
           };
         in {
           inherit (build) tests clippy fmt;
           book = self.packages.${system}.book;
-          worker-policy = import ./integration-tests/worker-policy.nix { inherit pkgs; };
+          worker-policy = import ./tests/vm/worker-policy.nix { inherit pkgs; };
         } // builtins.mapAttrs (_: vm) tests // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          worker-emulation = vm ./integration-tests/worker-emulation.nix;
-          selfhost = import ./integration-tests/selfhost.nix {
+          worker-emulation = vm ./tests/vm/worker-emulation.nix;
+          selfhost = import ./tests/vm/selfhost.nix {
             inherit pkgs;
             package = self.packages.${system}.muros;
             module = self.nixosModules.murosd;
@@ -88,7 +88,7 @@
             craneSource = crane.outPath;
             checks = self.ci.${system};
           };
-          release = import ./integration-tests/release.nix {
+          release = import ./tests/vm/release.nix {
             inherit pkgs;
             package = self.packages.${system}.muros;
             module = self.nixosModules.murosd;
@@ -97,7 +97,7 @@
               aarch64-linux = self.packages.x86_64-linux.muros-static-aarch64;
             };
           };
-          selfhost-jobs = import ./integration-tests/selfhost-jobs.nix {
+          selfhost-jobs = import ./tests/vm/selfhost-jobs.nix {
             inherit pkgs;
             package = self.packages.${system}.muros;
             module = self.nixosModules.murosd;

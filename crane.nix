@@ -7,10 +7,6 @@ let
       || path == toString ./README.md
       || pkgs.lib.hasPrefix (toString ./book + "/") path
       || pkgs.lib.hasSuffix ".toml" path
-      || pkgs.lib.hasSuffix ".html" path
-      || pkgs.lib.hasSuffix ".css" path
-      || pkgs.lib.hasSuffix ".svg" path
-      || pkgs.lib.hasSuffix ".js" path
       || pkgs.lib.hasSuffix ".lua" path
       || pkgs.lib.hasSuffix ".sql" path;
   };
@@ -24,7 +20,6 @@ let
     pname = "muros";
     version = "0.1.2";
     strictDeps = true;
-    cargoExtraArgs = "--workspace";
     nativeBuildInputs = [ pkgs.buildPackages.pkg-config ];
     nativeCheckInputs = [ pkgs.buildPackages.git ];
   } // extra;
@@ -34,7 +29,7 @@ in {
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
     doCheck = false;
-    meta.mainProgram = "murosd";
+    meta.mainProgram = "muros";
   });
   tests = craneLib.cargoTest (common // { inherit cargoArtifacts; });
   clippy = craneLib.cargoClippy (common // {

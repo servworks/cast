@@ -6,51 +6,51 @@ local function script(path, ...)
     "script failed: " .. path)
 end
 
-make.recipe { name = "build", desc = "build all three programs",
-  run = function() sh.cargo("build", "--workspace", "--all-targets") end }
+make.recipe { name = "build", desc = "build muros",
+  run = function() sh.cargo("build", "--all-targets") end }
 make.alias("b", "build")
 
-make.recipe { name = "run", desc = "start murosd with server.toml (copy server.example.toml first)",
+make.recipe { name = "run", desc = "start muros serve with server.toml (copy server.example.toml first)",
   run = function()
     assert(oslo.run { "test", "-f", "server.toml" }.ok,
       "server.toml is missing; copy server.example.toml to server.toml and adjust it")
-    sh.cargo("run", "--bin", "murosd", "--", "-f", "server.toml")
+    sh.cargo("run", "--", "serve", "-f", "server.toml")
   end }
 make.alias("r", "run")
 
-make.recipe { name = "test", desc = "test every workspace target",
-  run = function() sh.cargo("test", "--workspace", "--all-targets", "--all-features") end }
+make.recipe { name = "test", desc = "test every target",
+  run = function() sh.cargo("test", "--all-targets", "--all-features") end }
 make.alias("t", "test")
 
 make.recipe { name = "test-discovery", desc = "real flake root selection, aliases, named outputs and IFD rejection",
-  run = function() sh.cargo("test", "--locked", "-p", "muros", "--test", "discovery", "--", "--include-ignored", "--nocapture") end }
+  run = function() sh.cargo("test", "--locked", "--test", "discovery", "--", "--include-ignored", "--nocapture") end }
 
 make.recipe { name = "test-rules", desc = "repository branch, tag, path and API policy tests",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "rules", "--test", "api", "--", "--nocapture") end }
+  run = function() sh.cargo("test", "--locked", "--test", "rules", "--test", "api", "--", "--nocapture") end }
 
 make.recipe { name = "test-workers", desc = "explicit worker enrollment, proof readiness, cancellation and restart",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "workers", "--", "--nocapture") end }
+  run = function() sh.cargo("test", "--locked", "--test", "workers", "--", "--nocapture") end }
 
 make.recipe { name = "test-lua", desc = "upstream Luna recipes, file conditions, snapshots and hostile inputs",
-  run = function() sh.cargo("test", "--locked", "-p", "muros", "recipes", "--", "--nocapture") end }
+  run = function() sh.cargo("test", "--locked", "recipes", "--", "--nocapture") end }
 
 make.recipe { name = "test-artifacts", desc = "production artifact selection and isolated self-host source identity",
   run = function() script("tests/repository-artifacts.sh") end }
 
 make.recipe { name = "test-lua-worker", desc = "actual isolated Luna worker, offline CLI and process limits",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "recipes", "--", "--include-ignored", "--nocapture") end }
+  run = function() sh.cargo("test", "--locked", "--test", "recipes", "--", "--include-ignored", "--nocapture") end }
 
 make.recipe { name = "test-logs", desc = "appends stay fast while readers decode a 64 MiB live log",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--lib", "logs::tests", "--", "--include-ignored") end }
+  run = function() sh.cargo("test", "--locked", "--lib", "logs::tests", "--", "--include-ignored") end }
 
 make.recipe { name = "test-cli", desc = "CLI parsing, raw log streams, exit codes and executable API workflows",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-client", "--all-targets", "--", "--nocapture") end }
+  run = function() sh.cargo("test", "--locked", "--test", "cli", "--", "--nocapture") end }
 
 make.recipe { name = "test-exec", desc = "muros exec: sandboxed Lua, discovered recipes, needed jobs and printed emits",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-client", "--test", "exec", "--", "--ignored", "--nocapture") end }
+  run = function() sh.cargo("test", "--locked", "--test", "exec", "--", "--ignored", "--nocapture") end }
 
 make.recipe { name = "test-import", desc = "state snapshot validation, atomic import and executable admin workflows",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "import_state", "--", "--nocapture") end }
+  run = function() sh.cargo("test", "--locked", "--test", "import_state", "--", "--nocapture") end }
 
 make.recipe { name = "test-import-postgres", desc = "atomic state imports, conflicts and the frozen schema on disposable PostgreSQL",
   run = function() script("tests/import-postgres.sh") end }
@@ -58,27 +58,27 @@ make.recipe { name = "test-import-postgres", desc = "atomic state imports, confl
 make.recipe { name = "test-import-vm", desc = "SQLite/PostgreSQL imports, SSH source preservation and actual remote builds",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.import-state", "--no-link") end }
 
-make.recipe { name = "test-forge", desc = "muros-forge: signed webhooks to triggers, feed to statuses, release emits, SVG badges",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-forge", "-p", "muros-server", "--test", "end_to_end", "--test", "badge", "--", "--nocapture") end }
+make.recipe { name = "test-forge", desc = "muros forge: signed webhooks to triggers, feed to statuses, release emits, SVG badges",
+  run = function() sh.cargo("test", "--locked", "--test", "forge", "--test", "badge", "--", "--nocapture") end }
 
 make.recipe { name = "test-forge-postgres", desc = "trigger admission, repository rules and the dispatch window on disposable PostgreSQL",
   run = function() script("tests/forge-postgres.sh") end }
 
 make.recipe { name = "test-forge-browser", desc = "render SVG badge states in Chromium on light and dark backgrounds",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "badge", "browser_badges", "--", "--ignored", "--nocapture") end }
+  run = function() sh.cargo("test", "--locked", "--test", "badge", "browser_badges", "--", "--ignored", "--nocapture") end }
 
 make.recipe { name = "test-forge-vm", desc = "real Gitea webhooks, remote builds, commit statuses and crash recovery",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.forge", "--no-link") end }
 
-make.recipe { name = "check", desc = "type-check the workspace",
-  run = function() sh.cargo("check", "--workspace", "--all-targets", "--all-features") end }
+make.recipe { name = "check", desc = "type-check the crate",
+  run = function() sh.cargo("check", "--all-targets", "--all-features") end }
 
 make.recipe { name = "clippy", desc = "lint with warnings denied",
-  run = function() sh.cargo("clippy", "--workspace", "--all-targets", "--all-features", "--", "-Dwarnings") end }
+  run = function() sh.cargo("clippy", "--all-targets", "--all-features", "--", "-Dwarnings") end }
 
 make.recipe { name = "rustdoc", desc = "build documentation with warnings denied",
   run = function()
-    assert(oslo.run { "env", "RUSTDOCFLAGS=-Dwarnings", "cargo", "doc", "--workspace", "--no-deps" }.ok)
+    assert(oslo.run { "env", "RUSTDOCFLAGS=-Dwarnings", "cargo", "doc", "--no-deps" }.ok)
   end }
 
 make.recipe { name = "fmt", desc = "format Rust sources",

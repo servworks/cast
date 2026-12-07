@@ -28,11 +28,11 @@ path = "$state"
 hs256-secret-file = "$state/secret"
 EOF
 
-"$bin/murosadm" -f "$state/server.toml" db migrate
-token=$("$bin/murosadm" -f "$state/server.toml" make-token --sub smoke --admin '*/*' --validity 1h)
+"$bin/muros" admin -f "$state/server.toml" db migrate
+token=$("$bin/muros" admin -f "$state/server.toml" make-token --sub smoke --admin '*/*' --validity 1h)
 
 start() {
-  "$bin/murosd" -f "$state/server.toml" > "$state/server.log" 2>&1 &
+  "$bin/muros" serve -f "$state/server.toml" > "$state/server.log" 2>&1 &
   pid=$!
   address=""
   for _ in $(seq 1 100); do
@@ -80,9 +80,9 @@ EOF
 cat > "$state/import/builders.json" <<'EOF'
 {"machines":{"unpinned":{"address":"unused.example","user":"nix-ssh","jobs":1,"speed":1,"features":"","enabled":true}},"systems":{}}
 EOF
-"$bin/murosadm" -f /nonexistent import-state "$state/import" --dry-run | grep 'staged disabled'
-"$bin/murosadm" -f "$state/server.toml" import-state "$state/import" | grep '"repositories": 1'
-"$bin/murosadm" -f "$state/server.toml" import-state "$state/import" | grep '"repositories": 0'
+"$bin/muros" admin -f /nonexistent import-state "$state/import" --dry-run | grep 'staged disabled'
+"$bin/muros" admin -f "$state/server.toml" import-state "$state/import" | grep '"repositories": 1'
+"$bin/muros" admin -f "$state/server.toml" import-state "$state/import" | grep '"repositories": 0'
 start
 "$bin/muros" login smoke "http://$address" "$token"
 "$bin/muros" repo list | grep '"name": "imported"'
