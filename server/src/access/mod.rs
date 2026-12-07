@@ -30,10 +30,6 @@ impl Identity {
         !state.config.ui.public_infrastructure && !self.signed_in()
     }
 
-    pub(crate) fn browser(&self) -> bool {
-        self.signed_in() && self.claims.is_none()
-    }
-
     pub fn signed_in(&self) -> bool {
         !self.sub.is_empty()
     }

@@ -120,6 +120,12 @@ pub enum RepoCommand {
         repo: String,
         caches: Vec<String>,
     },
+    #[command(about = "Show repository build/publish rules as JSON, or replace them with --set (admin)")]
+    Settings {
+        repo: String,
+        #[arg(long, help = "JSON settings object, or - to read JSON from stdin")]
+        set: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]

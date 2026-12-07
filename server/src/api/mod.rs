@@ -97,7 +97,6 @@ impl IntoResponse for ApiError {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .merge(crate::ui::routes())
         .merge(crate::badge::routes())
         .merge(access::routes())
         .merge(builders::routes())

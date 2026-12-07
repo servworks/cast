@@ -339,6 +339,42 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
         f.json(&["repo", "enable", "team/test"]).await?["enabled"],
         true
     );
+    assert_eq!(
+        f.json(&["repo", "settings", "team/test"]).await?["default_branch"],
+        "topic/test"
+    );
+    let updated = f
+        .json(&[
+            "repo",
+            "settings",
+            "team/test",
+            "--set",
+            r#"{"flake_dir":"nix","trigger":{"mode":"manual"}}"#,
+        ])
+        .await?;
+    assert_eq!(updated["config"]["flake_dir"], "nix");
+    assert_eq!(updated["config"]["trigger"]["mode"], "manual");
+    let mut stdin_child = f
+        .command(&["repo", "settings", "team/test", "--set", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stdin = stdin_child.stdin.take().unwrap();
+        stdin
+            .write_all(br#"{"flake_dir":"."}"#)
+            .await?;
+    }
+    let stdin_out = stdin_child.wait_with_output().await?;
+    assert!(
+        stdin_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let from_stdin: Value = serde_json::from_slice(&stdin_out.stdout)?;
+    assert_eq!(from_stdin["config"]["flake_dir"], ".");
     f.ok(&[
         "builder",
         "add",

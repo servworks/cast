@@ -140,12 +140,6 @@ make.recipe { name = "test-oidc-postgres", desc = "OIDC protocol, signed claims 
 make.recipe { name = "test-oidc", desc = "real Kanidm TLS and Chromium sign-in, roles, rotation, restart and logout VM",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.oidc", "--no-link") end }
 
-make.recipe { name = "test-ui", desc = "Chromium UI, forms, live logs and desktop/mobile captures",
-  run = function() sh.cargo("test", "--locked", "-p", "muros-server", "--test", "ui", "browser_ui", "--", "--ignored", "--nocapture") end }
-
-make.recipe { name = "test-ui-postgres", desc = "UI queries, forms and Chromium workflows on disposable PostgreSQL",
-  run = function() script("tests/ui-postgres.sh") end }
-
 make.recipe { name = "test-builders", desc = "pinned SSH builder management and machines-file VM test",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.builders", "--no-link") end }
 

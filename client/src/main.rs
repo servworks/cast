@@ -246,6 +246,24 @@ async fn repo(api: &Api, command: RepoCommand) -> Result<Value> {
                     .await
             }
         }
+        RepoCommand::Settings { repo, set } => {
+            let path = format!("{}/settings", repo_path(&repo)?);
+            match set {
+                None => api.request(Method::GET, &path, None).await,
+                Some(raw) => {
+                    let payload = if raw == "-" {
+                        let mut buf = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut buf)?;
+                        buf
+                    } else {
+                        raw
+                    };
+                    let body: Value = serde_json::from_str(&payload)
+                        .context("settings must be valid JSON")?;
+                    api.request(Method::PUT, &path, Some(body)).await
+                }
+            }
+        }
         RepoCommand::Add {
             url,
             owner,

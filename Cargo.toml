@@ -10,7 +10,6 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
-askama = "0.16"
 axum = "0.8"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }

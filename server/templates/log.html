@@ -1,5 +1,0 @@
-<p class="crumbs"><a href="/">Repositories</a> / <a href="/runs/{{ parent }}">Run</a> / log</p>
-<div class="pagehead"><h1>{{ title }}</h1>{% if available %}<a href="{{ endpoint }}">Download stored log</a>{% endif %}</div>
-{% if available %}<div id="live-log" hidden><div class="row"><label><span><input id="follow" type="checkbox" checked> Follow output</span></label><span id="log-status" class="summary" role="status">Connecting…</span></div>
-<pre id="log" tabindex="0" aria-label="Build output" data-stream="{{ endpoint }}/stream"></pre></div><noscript><p>Live output requires JavaScript. <a href="{{ endpoint }}">Read the stored log</a>.</p></noscript><script src="/assets/log.js" defer></script>
-{% else %}<p class="empty">No log is available yet. Reload after this task starts.</p>{% endif %}
