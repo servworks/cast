@@ -1,7 +1,7 @@
 { pkgs }:
 let
   keys = import (pkgs.path + "/nixos/tests/ssh-keys.nix") pkgs;
-  session = import ../nixos/worker-session.nix { inherit pkgs; cores = 3; maxJobs = 2; };
+  session = import ../../nixos/worker-session.nix { inherit pkgs; cores = 3; maxJobs = 2; };
   hostKey = builtins.concatStringsSep " " (pkgs.lib.take 2 (pkgs.lib.splitString " " keys.snakeOilEd25519PublicKey));
   cross = import pkgs.path { system = pkgs.stdenv.hostPlatform.system; crossSystem.config = "aarch64-unknown-linux-gnu"; };
   crossExpression = pkgs.writeText "worker-cross.nix" ''

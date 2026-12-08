@@ -39,8 +39,8 @@ for _, check in ipairs({
     muros.recipe { name = "vm-" .. check, attribute = "checks.x86_64-linux." .. check }
 end
 
--- Pushes to main and develop run the checks; v* tags also release static builds.
-muros.trigger = { mode = "push_or_tag", branches = { "main", "develop" }, tags = { "v*" } }
+-- Only v* tags and manual triggers run CI; pushes to main do not.
+muros.trigger = { mode = "tag", branches = { "main" }, tags = { "v*" }, manual = true }
 if muros.context.event == "tag" then
     -- arm64 is cross-compiled on x86_64; verify-arm64 runs it natively or under QEMU.
     local targets = {

@@ -4,7 +4,7 @@ pkgs.stdenvNoCC.mkDerivation {
   version = "0.1.2";
   src = pkgs.lib.fileset.toSource {
     root = ./.;
-    fileset = pkgs.lib.fileset.unions [ ./book ./server/src/config-template.toml ./tests/docs.cjs ];
+    fileset = pkgs.lib.fileset.unions [ ./book ./src/server/config-template.toml ./tests/docs.cjs ];
   };
   nativeBuildInputs = [ pkgs.mdbook pkgs.nodejs ];
   buildPhase = ''

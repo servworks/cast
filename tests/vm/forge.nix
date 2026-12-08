@@ -73,7 +73,7 @@ in pkgs.testers.runNixOSTest {
       virtualisation.diskSize = 4096;
     };
     server = { ... }: {
-      imports = [ module (import ../nixos/forge.nix { packages.${pkgs.stdenv.hostPlatform.system}.muros = package; }) ];
+      imports = [ module (import ../../nixos/forge.nix { packages.${pkgs.stdenv.hostPlatform.system}.muros = package; }) ];
       virtualisation.memorySize = 3072;
       virtualisation.cores = 4;
       services.gitea = {

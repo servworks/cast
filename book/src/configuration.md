@@ -1,12 +1,12 @@
 # Server configuration
 
 `murosd -f PATH` reads strict TOML; unknown fields are errors. Defaults are defined
-in `server/src/config.rs`. The template below contains deployment-oriented
+in `src/server/config.rs`. The template below contains deployment-oriented
 examples, not a ready-to-run configuration: replace hosts, select authentication,
 and provision runtime secrets before enabling those integrations.
 
 ```toml
-{{#include ../../server/src/config-template.toml}}
+{{#include ../../src/server/config-template.toml}}
 ```
 
 `api-endpoint` is the externally visible origin used for sessions, token
