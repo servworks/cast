@@ -18,7 +18,7 @@ let
         "sha256-gCdX/Ni2RbK69KMJFVzK72QSuDFVVQM2deiKXH3AvoI=";
     };
     pname = "muros";
-    version = "0.1.2";
+    version = "0.1.3";
     strictDeps = true;
     nativeBuildInputs = [ pkgs.buildPackages.pkg-config ];
     nativeCheckInputs = [ pkgs.buildPackages.git ];

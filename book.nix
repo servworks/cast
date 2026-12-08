@@ -1,7 +1,7 @@
 { pkgs }:
 pkgs.stdenvNoCC.mkDerivation {
   pname = "muros-book";
-  version = "0.1.2";
+  version = "0.1.3";
   src = pkgs.lib.fileset.toSource {
     root = ./.;
     fileset = pkgs.lib.fileset.unions [ ./book ./src/server/config-template.toml ./tests/docs.cjs ];
