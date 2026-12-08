@@ -22,12 +22,6 @@
           muros = native.package;
           muros-static = static.package;
           muros-static-aarch64 = (buildFor pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic).package;
-          # Rust's riscv64 musl target links dynamically unless crt-static is asked for.
-          muros-static-riscv64 = (import ./crane.nix {
-            pkgs = pkgs.pkgsCross.riscv64-musl.pkgsStatic;
-            craneLib = crane.mkLib pkgs.pkgsCross.riscv64-musl.pkgsStatic;
-            extra.CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS = "-C target-feature=+crt-static";
-          }).package;
           muros-probe = pkgs.writeText "muros-worker-probe.nix" (import ./nixos/worker-probe.nix { inherit nixpkgs; });
           muros-worker-session = import ./nixos/worker-session.nix { inherit pkgs; };
           muros-worker-setup = import ./nixos/worker-setup.nix { inherit pkgs; };
