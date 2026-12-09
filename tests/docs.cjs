@@ -31,4 +31,4 @@ for (const page of pages) {
   }
 }
 assert(checked > 100);
-console.log('MUROS_DOCS_OK ' + pages.length + ' pages, ' + checked + ' local links/assets');
+console.log('CAST_DOCS_OK ' + pages.length + ' pages, ' + checked + ' local links/assets');

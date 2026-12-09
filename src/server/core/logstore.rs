@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 pub const FRAME_BYTES: usize = 64 * 1024;
-pub const TRUNCATION: &[u8] = b"\n[muros: log truncated; middle bytes omitted]\n";
+pub const TRUNCATION: &[u8] = b"\n[cast: log truncated; middle bytes omitted]\n";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Metadata {

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use muros::server::config::Config;
+use cast::server::config::Config;
 
 #[test]
 fn documented_toml_examples_match_typed_configuration() -> Result<()> {
@@ -15,7 +15,7 @@ fn documented_toml_examples_match_typed_configuration() -> Result<()> {
     }
     let config: Config = toml::from_str(include_str!("../src/server/config-template.toml"))?;
     config.validate()?;
-    let config: Config = toml::from_str(include_str!("../server.example.toml"))?;
+    let config: Config = toml::from_str(include_str!("../config/server.example.toml"))?;
     config.validate()?;
     Ok(())
 }
@@ -27,7 +27,7 @@ fn documented_lua_examples_and_selfhost_plan_execute() -> Result<()> {
         root.path().join("Cargo.toml"),
         "[package]\nname = 'example'",
     )?;
-    let context = muros::server::core::recipes::RunContext {
+    let context = cast::server::core::recipes::RunContext {
         branch: "main".into(),
         default_branch: "main".into(),
         commit: "a".repeat(40),
@@ -43,10 +43,10 @@ fn documented_lua_examples_and_selfhost_plan_execute() -> Result<()> {
     ] {
         for block in page.split("```lua\n").skip(1) {
             let example = block.split("```").next().unwrap();
-            std::fs::write(root.path().join(".muros.lua"), example)?;
-            let report = muros::server::core::recipes::evaluate(
+            std::fs::write(root.path().join(".cast.lua"), example)?;
+            let report = cast::server::core::recipes::evaluate(
                 root.path(),
-                ".muros.lua",
+                ".cast.lua",
                 &context,
                 &Default::default(),
             );
@@ -58,12 +58,12 @@ fn documented_lua_examples_and_selfhost_plan_execute() -> Result<()> {
         }
     }
     std::fs::write(
-        root.path().join(".muros.lua"),
-        include_str!("../tests/vm/selfhost.muros.lua"),
+        root.path().join(".cast.lua"),
+        include_str!("../tests/vm/selfhost.cast.lua"),
     )?;
-    let config = muros::server::core::recipes::evaluate(
+    let config = cast::server::core::recipes::evaluate(
         root.path(),
-        ".muros.lua",
+        ".cast.lua",
         &context,
         &Default::default(),
     )
@@ -73,7 +73,7 @@ fn documented_lua_examples_and_selfhost_plan_execute() -> Result<()> {
     assert_eq!(recipes[0].name, "ci");
     assert_eq!(recipes[0].attribute.as_deref(), Some("ci.x86_64-linux"));
     assert_eq!(recipes[0].flake_dir, std::path::Path::new("source"));
-    assert_eq!(recipes[0].cache.default.as_deref(), Some("muros-ci"));
+    assert_eq!(recipes[0].cache.default.as_deref(), Some("cast-ci"));
     assert!(!recipes[0].cache.pin);
     Ok(())
 }
@@ -88,10 +88,10 @@ fn documented_repository_cache_rules_execute() -> Result<()> {
         .split("```")
         .next()
         .unwrap();
-    std::fs::write(root.path().join(".muros.lua"), example)?;
-    let config = muros::server::core::recipes::evaluate(
+    std::fs::write(root.path().join(".cast.lua"), example)?;
+    let config = cast::server::core::recipes::evaluate(
         root.path(),
-        ".muros.lua",
+        ".cast.lua",
         &Default::default(),
         &Default::default(),
     )

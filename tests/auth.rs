@@ -8,8 +8,8 @@ use axum::{
     http::{Request, StatusCode},
     response::Response,
 };
-use muros::server::token::{Access, Permissions};
-use muros::server::{
+use cast::server::token::{Access, Permissions};
+use cast::server::{
     AppState,
     api::router,
     config::{Config, Proxy},
@@ -212,7 +212,7 @@ async fn cookies_are_host_only_random_hashed_and_reused_until_expiry() -> Result
         );
         assert!(header.contains("Max-Age=43200") && !header.contains("Domain="));
         assert_eq!(header.contains("Secure"), https);
-        assert_eq!(header.starts_with("__Host-muros="), https);
+        assert_eq!(header.starts_with("__Host-cast="), https);
         let cookie = header.split(';').next().unwrap();
         let raw = cookie.split_once('=').unwrap().1;
         assert_eq!(raw.len(), 43);
@@ -268,7 +268,7 @@ async fn browser_mutations_require_csrf_and_same_origin_and_current_roles() -> R
         ("origin", "https://evil.example"),
         ("origin", "http://localhost:8091"),
         ("origin", "http://localhost:8090.evil.example"),
-        ("cookie", "muros_session=invalid"),
+        ("cookie", "cast_session=invalid"),
         ("x-forwarded-groups", "users"),
         ("x-forwarded-preferred-username", "bob"),
     ] {

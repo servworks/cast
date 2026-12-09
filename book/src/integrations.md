@@ -1,21 +1,21 @@
 # Integrations
 
-Muros knows nothing about Gitea, GitHub or pull requests. An integration is a
+Cast knows nothing about Gitea, GitHub or pull requests. An integration is a
 separate program that holds a scoped token and translates between a forge, or
 any other service, and three generic pieces:
 
-- **triggers** tell Muros that a ref may have moved;
-- **the event feed** reports what Muros did;
+- **triggers** tell Cast that a ref may have moved;
+- **the event feed** reports what Cast did;
 - **`step.emit`** lets a job ask the integration to act, for example to publish
   a release.
 
-[`muros-forge`](forges.md) is the reference integration for Gitea and GitHub.
+[`cast-forge`](forges.md) is the reference integration for Gitea and GitHub.
 A service of your own can replace it or grow out of it.
 
 ## Tokens
 
 ```sh
-murosadm integration add my-service --repos 'team/*' 'tools/cli' --scope trigger,feed
+castadm integration add my-service --repos 'team/*' 'tools/cli' --scope trigger,feed
 ```
 
 This prints a bearer token for the subject `integration:my-service`, valid for
@@ -34,10 +34,10 @@ POST /api/v1/repos/{owner}/{name}/triggers
 { "kind": "tag",  "ref": "refs/tags/v1.2.0", "commit": "<sha>" }
 ```
 
-A trigger is only a hint. Muros queues it (HTTP 202) and then reads the
+A trigger is only a hint. Cast queues it (HTTP 202) and then reads the
 repository's own remote. If `ref` doesn't point at `commit` there, the trigger
 is ignored. Otherwise the repository is polled at once, with its usual rules.
-A forged trigger can at most make Muros look at a commit that is really in the
+A forged trigger can at most make Cast look at a commit that is really in the
 repository.
 
 - Refs the repository doesn't build (not the default branch, a branch pattern
@@ -65,23 +65,23 @@ POST /api/v1/repos/{owner}/{name}/triggers
 { "kind": "change.closed", "change": { "id": "7" } }
 ```
 
-Muros reads `ref` from the repository itself and answers `{"run_id", "action"}`
+Cast reads `ref` from the repository itself and answers `{"run_id", "action"}`
 with `queued` or `existing`. If the ref no longer points at `commit`, the answer
 is 202 with `ignored`. `change.closed` cancels the change's active runs.
 
-Muros decides trust itself, and an integration can't raise it:
+Cast decides trust itself, and an integration can't raise it:
 
 - **Trusted:** the commit is the head of a branch of the repository or the
   commit a tag points to, which only someone with push access can arrange. The
   run is named after that branch (preferring `head_ref`) or tag, so secret ref
   patterns match it.
 - **Untrusted:** anything else, such as a pull request from a fork. The plan
-  comes from the base branch's `.muros.lua` and Lua modules, evaluated against
+  comes from the base branch's `.cast.lua` and Lua modules, evaluated against
   the change's files, and Lua `run` functions use the same base configuration
   on the worker. Untrusted runs get no secrets, publish nothing, and run CI jobs
   only on workers not marked trusted.
 
-`muros.context.change` is `{ id, base_ref, head_ref, trusted, meta }` for change
+`cast.context.change` is `{ id, base_ref, head_ref, trusted, meta }` for change
 runs, and every feed event carries `trusted` and, for changes, `change`. `meta`
 holds at most 16 short strings, passed through for Lua and integrations.
 

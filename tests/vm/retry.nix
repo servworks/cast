@@ -3,13 +3,13 @@ let
   keys = import (pkgs.path + "/nixos/tests/ssh-keys.nix") pkgs;
   system = pkgs.stdenv.hostPlatform.system;
   check = name: builtins.derivation {
-    name = "muros-${name}"; inherit system;
+    name = "cast-${name}"; inherit system;
     builder = "${pkgs.bash}/bin/bash";
     args = [ "-c" "echo ${name} > $out" ];
     outputHashMode = "flat"; outputHashAlgo = "sha256";
     outputHash = builtins.hashString "sha256" "${name}\n";
   };
-  cache = pkgs.runCommand "muros-retry-cache" { nativeBuildInputs = [ pkgs.nix ]; } (''
+  cache = pkgs.runCommand "cast-retry-cache" { nativeBuildInputs = [ pkgs.nix ]; } (''
     mkdir -p $out/nar
     printf 'StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n' > $out/nix-cache-info
   '' + pkgs.lib.concatMapStrings (name: let output = check name; in ''
@@ -31,14 +31,14 @@ let
   '') [ "retry" "never" ]);
   fixture = pkgs.writeText "retry-flake.nix" ''
     { outputs = _: let check = name: builtins.derivation {
-      name = "muros-''${name}"; system = "${system}";
+      name = "cast-''${name}"; system = "${system}";
       builder = "/bin/sh"; args = [ "-c" "echo ''${name} > $out" ];
       outputHashMode = "flat"; outputHashAlgo = "sha256";
       outputHash = builtins.hashString "sha256" "''${name}\n";
     }; in { checks.${system} = { retry = check "retry"; never = check "never"; }; }; }
   '';
 in pkgs.testers.runNixOSTest {
-  name = "muros-retry";
+  name = "cast-retry";
   nodes = {
     origin = { ... }: {
       systemd.services.cache-fixture = {
@@ -65,19 +65,19 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.murosd = {
+      services.castd = {
         enable = true; inherit package;
-        credentials = { token-secret = "/var/lib/muros-token"; builder-key = "/var/lib/muros-ssh"; };
+        credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
-          build = { max-concurrent = 1; timeout = "120s"; max-silent-time = "60s"; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
-          token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+          build = { max-concurrent = 1; timeout = "120s"; max-silent-time = "60s"; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
+          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
         };
       };
       systemd.tmpfiles.rules = [
-        "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901"
-        "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
       ];
       nix.settings = { substituters = pkgs.lib.mkForce [ "http://origin:8082" ]; download-attempts = 1; };
       environment.systemPackages = [ package pkgs.jq ];
@@ -91,11 +91,11 @@ in pkgs.testers.runNixOSTest {
     origin.wait_for_unit("git-fixture.service")
     origin.wait_for_unit("cache-fixture.service")
     builder.wait_for_unit("sshd.service")
-    server.wait_for_unit("murosd.service")
-    server.succeed("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n' > /var/lib/murosd/adm.toml""")
-    token = server.succeed("muros admin -f /var/lib/murosd/adm.toml make-token --sub test --admin '*/*'").strip()
-    server.succeed(f"muros login test http://127.0.0.1:8090 '{token}'")
+    server.wait_for_unit("castd.service")
+    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
+    server.succeed(f"cast login test http://127.0.0.1:8090 '{token}'")
 
     def api(method, path, body=None):
         command = f"curl -fsS -X {method} -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json'"
@@ -108,7 +108,7 @@ in pkgs.testers.runNixOSTest {
     api("POST", "builders", {"name": "remote", "address": "builder", "systems": ["${system}"], "enabled": True,
         "host_key": "${builtins.concatStringsSep " " (pkgs.lib.take 2 (pkgs.lib.splitString " " keys.snakeOilEd25519PublicKey))}"})
     verify_worker()
-    server.succeed("muros repo add git://origin/project --owner test --name project --interval 1s")
+    server.succeed("cast repo add git://origin/project --owner test --name project --interval 1s")
     server.wait_until_succeeds("""curl -fsS http://127.0.0.1:8090/api/v1/runs | jq -e 'length == 1 and (.[0].status | IN("succeeded", "failed"))'""", timeout=180)
     runs = json.loads(server.succeed("curl -fsS http://127.0.0.1:8090/api/v1/runs"))
     jobs = json.loads(server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{runs[0]['id']}/jobs"))
@@ -122,17 +122,17 @@ in pkgs.testers.runNixOSTest {
         captured = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{job['id']}/log")
         assert captured.count("the cached output could not be downloaded; building it on a builder") == 1, captured
         assert "infrastructure error; retrying once" not in captured, captured
-        attempts = json.loads(server.succeed(f"muros job attempts {job['id']}"))
+        attempts = json.loads(server.succeed(f"cast job attempts {job['id']}"))
         assert [row["ordinal"] for row in attempts] == [1, 2], attempts
         assert attempts[0]["status"] == "failed" and attempts[0]["mode"] == "substitute_only" and attempts[0]["dispatch"]["candidates"] == [], attempts
         assert attempts[1]["status"] == "succeeded" and attempts[1]["mode"] == "build", attempts
     counts = json.loads(server.succeed("curl -fsS http://origin:8082/counts"))
     assert counts == {"/nar/retry.nar": 2, "/nar/never.nar": 2}, counts
     server.succeed("grep 'max-jobs = 0' /etc/nix/nix.conf")
-    server.succeed("test $(find /nix/var/nix/gcroots/per-user/muros/latest -type l | wc -l) -eq 2")
-    server.succeed("test -z \"$(find /var/lib/murosd/gcroots /nix/var/nix/gcroots/per-user/muros/runs -type l -print)\"")
+    server.succeed("test $(find /nix/var/nix/gcroots/per-user/cast/latest -type l | wc -l) -eq 2")
+    server.succeed("test -z \"$(find /var/lib/castd/gcroots /nix/var/nix/gcroots/per-user/cast/runs -type l -print)\"")
     server.succeed("cat " + retried["outputs"][0] + " | grep retry")
     server.succeed("cat " + rebuilt["outputs"][0] + " | grep never")
-    print("MUROS_RETRY_FALLBACK_OK")
+    print("CAST_RETRY_FALLBACK_OK")
   '';
 }

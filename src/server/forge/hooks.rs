@@ -15,23 +15,23 @@ use sha2::Sha256;
 use tokio::sync::Semaphore;
 
 use crate::server::forge::{
+    castd::Castd,
     config::{Config, Instance, Kind, secret},
-    murosd::Murosd,
 };
 
 #[derive(Clone)]
 pub struct Hooks {
     pub config: Arc<Config>,
-    pub murosd: Murosd,
+    pub castd: Castd,
     bodies: Arc<Semaphore>,
     receivers: Arc<Semaphore>,
 }
 
 impl Hooks {
-    pub fn new(config: Arc<Config>, murosd: Murosd) -> Self {
+    pub fn new(config: Arc<Config>, castd: Castd) -> Self {
         Self {
             config,
-            murosd,
+            castd,
             bodies: Arc::new(Semaphore::new(64)),
             receivers: Arc::new(Semaphore::new(8)),
         }
@@ -337,11 +337,11 @@ async fn forward(
     name: &str,
     body: Value,
 ) -> Response {
-    let repositories = match hooks.murosd.repos().await {
+    let repositories = match hooks.castd.repos().await {
         Ok(repositories) => repositories,
         Err(failure) => {
-            tracing::warn!(error = %failure, "listing murosd repositories");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "murosd is unavailable");
+            tracing::warn!(error = %failure, "listing castd repositories");
+            return error(StatusCode::SERVICE_UNAVAILABLE, "castd is unavailable");
         }
     };
     let mut matches = repositories.into_iter().filter(|repository| {
@@ -356,7 +356,7 @@ async fn forward(
         return error(StatusCode::CONFLICT, "several repositories use this remote");
     }
     match hooks
-        .murosd
+        .castd
         .trigger(&repository.owner, &repository.name, &body)
         .await
     {
@@ -365,8 +365,8 @@ async fn forward(
             body,
         ),
         Err(failure) => {
-            tracing::warn!(error = %failure, "forwarding a trigger to murosd");
-            error(StatusCode::SERVICE_UNAVAILABLE, "murosd is unavailable")
+            tracing::warn!(error = %failure, "forwarding a trigger to castd");
+            error(StatusCode::SERVICE_UNAVAILABLE, "castd is unavailable")
         }
     }
 }

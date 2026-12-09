@@ -25,7 +25,7 @@ use crate::server::core::{
 
 const CERTIFICATES: &str = "/etc/ssl/certs/ca-certificates.crt";
 const CAPTURE_BYTES: usize = 1024 * 1024;
-const DEFAULT_CACHE: &str = "/var/cache/muros-default";
+const DEFAULT_CACHE: &str = "/var/cache/cast-default";
 const CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const CACHE_KEYS: usize = 8;
 
@@ -39,7 +39,7 @@ pub fn validate_environment(path: &str, store: &Path) -> Result<PathBuf> {
     ensure!(
         hash.bytes()
             .all(|byte| byte.is_ascii_digit() || byte.is_ascii_lowercase())
-            && rest.starts_with("-muros-env-")
+            && rest.starts_with("-cast-env-")
             && !rest.contains('/'),
         "invalid job environment {path}"
     );
@@ -56,8 +56,8 @@ fn variables(workspace: &Path) -> Vec<(&'static str, OsString)> {
     let mut variables = vec![
         ("HOME", workspace.join("home").into_os_string()),
         ("TMPDIR", workspace.join("tmp").into_os_string()),
-        ("MUROS_WORKSPACE", workspace.join("source").into_os_string()),
-        ("MUROS_SECRETS", workspace.join("secrets").into_os_string()),
+        ("CAST_WORKSPACE", workspace.join("source").into_os_string()),
+        ("CAST_SECRETS", workspace.join("secrets").into_os_string()),
     ];
     if Path::new(CERTIFICATES).exists() {
         variables.push(("SSL_CERT_FILE", CERTIFICATES.into()));
@@ -71,7 +71,7 @@ fn command(environment: &Path, workspace: &Path, script: &str, args: &[&Path]) -
     command
         .arg("-c")
         .arg(format!("source \"$1/rc.sh\"; {script}"))
-        .arg("muros-step")
+        .arg("cast-step")
         .arg(environment)
         .args(args)
         .env_clear()
@@ -265,7 +265,7 @@ async fn run(
     job_protocol::write(
         output,
         &Frame::Log,
-        format!("[muros: running job {job}]\n").as_bytes(),
+        format!("[cast: running job {job}]\n").as_bytes(),
     )
     .await?;
     let timeout = Duration::from_secs(timeout_seconds);
@@ -400,7 +400,7 @@ async fn copy(environment: &Path, workspace: &Path, from: &Path, to: &Path) -> R
 }
 
 async fn note(output: &mut (impl AsyncWrite + Unpin), text: String) -> Result<()> {
-    job_protocol::write(output, &Frame::Log, format!("[muros: {text}]\n").as_bytes()).await
+    job_protocol::write(output, &Frame::Log, format!("[cast: {text}]\n").as_bytes()).await
 }
 
 async fn restore(
@@ -613,12 +613,12 @@ impl Worker {
         let restore = if names.is_empty() {
             String::new()
         } else {
-            format!("__muros_saved=$(declare -px {}); ", names.join(" "))
+            format!("__cast_saved=$(declare -px {}); ", names.join(" "))
         };
         let reapply = if names.is_empty() {
             ""
         } else {
-            "eval \"$__muros_saved\"; unset __muros_saved; "
+            "eval \"$__cast_saved\"; unset __cast_saved; "
         };
         let mut command = std::process::Command::new(self.environment.join("shell"));
         command
@@ -626,7 +626,7 @@ impl Worker {
             .arg(format!(
                 "{restore}source \"$1/rc.sh\"; {reapply}cd \"$2\"; {script}"
             ))
-            .arg("muros-step")
+            .arg("cast-step")
             .arg(&self.environment)
             .arg(cwd)
             .args(args)
@@ -792,7 +792,7 @@ async fn lua_job(
         );
         let mut needs = serde_json::Map::new();
         for (name, need) in &context.needs {
-            let artifacts = source.join(".muros/needs").join(name);
+            let artifacts = source.join(".cast/needs").join(name);
             needs.insert(
                 name.clone(),
                 serde_json::json!({
@@ -1091,7 +1091,7 @@ mod tests {
         let store = tempfile::tempdir()?;
         let environment = store
             .path()
-            .join(format!("{}-muros-env-test", "a".repeat(32)));
+            .join(format!("{}-cast-env-test", "a".repeat(32)));
         std::fs::create_dir_all(&environment)?;
         std::fs::write(
             environment.join("rc.sh"),
@@ -1204,7 +1204,7 @@ mod tests {
 
     #[tokio::test]
     async fn jobs_run_in_their_environment_and_report_exit_codes() -> Result<()> {
-        let ran = session("printf '%s %s\\n' \"$(cat input.txt)\" \"$GREETING\"; echo oops >&2; test \"$TOKEN\" = value-of-token; test \"$(cat \"$MUROS_SECRETS/TOKEN\")\" = value-of-token; test \"$(stat -c %a \"$MUROS_SECRETS/TOKEN\")\" = 600", 30, &[], None).await?;
+        let ran = session("printf '%s %s\\n' \"$(cat input.txt)\" \"$GREETING\"; echo oops >&2; test \"$TOKEN\" = value-of-token; test \"$(cat \"$CAST_SECRETS/TOKEN\")\" = value-of-token; test \"$(stat -c %a \"$CAST_SECRETS/TOKEN\")\" = 600", 30, &[], None).await?;
         let text = String::from_utf8(ran.logs)?;
         assert!(
             text.contains("from-source from-env") && text.contains("oops"),
@@ -1237,8 +1237,8 @@ mod tests {
         Ok(())
     }
 
-    const LUA: &str = r#"local muros = require("muros")
-muros.job {
+    const LUA: &str = r#"local cast = require("cast")
+cast.job {
     name = "test",
     secrets = { "TOKEN" },
     artifacts = { "input.txt" },
@@ -1257,10 +1257,10 @@ muros.job {
         step.set("version", "1.2.3")
         step.artifact("dist", { "input.txt" })
         step.emit("release", { tag = "v1" })
-        if muros.files.exists("fail") then
+        if cast.files.exists("fail") then
             step.sh("false")
         end
-        if muros.files.exists("spin") then
+        if cast.files.exists("spin") then
             while true do end
         end
     end,
@@ -1273,7 +1273,7 @@ muros.job {
 
     fn planned_from(lua: &str, files: &[(&str, &str)]) -> Result<LuaJob> {
         let source = tempfile::tempdir()?;
-        std::fs::write(source.path().join(".muros.lua"), lua)?;
+        std::fs::write(source.path().join(".cast.lua"), lua)?;
         for (name, content) in files {
             std::fs::write(source.path().join(name), content)?;
         }
@@ -1286,7 +1286,7 @@ muros.job {
         };
         let report = crate::server::core::recipes::evaluate(
             source.path(),
-            ".muros.lua",
+            ".cast.lua",
             &context,
             &crate::server::core::recipes::Limits::default(),
         );
@@ -1297,7 +1297,7 @@ muros.job {
             .remove(0);
         assert!(spec.function);
         Ok(LuaJob {
-            source: ".muros.lua".into(),
+            source: ".cast.lua".into(),
             context,
             digest: spec.digest()?,
             system: crate::server::core::recipes::native_system(),
@@ -1312,7 +1312,7 @@ muros.job {
 
     #[tokio::test]
     async fn lua_jobs_run_their_function_with_the_step_api() -> Result<()> {
-        let files = [(".muros.lua", LUA)];
+        let files = [(".cast.lua", LUA)];
         let ran = session("", 30, &files, Some(planned(&files)?)).await?;
         let text = String::from_utf8(ran.logs)?;
         assert_eq!(
@@ -1323,10 +1323,10 @@ muros.job {
             },
             "{text}"
         );
-        assert!(text.contains("[muros: begin compile]"), "{text}");
+        assert!(text.contains("[cast: begin compile]"), "{text}");
         assert!(text.contains("from-env from-step-env"), "{text}");
         assert!(text.contains("argv-ok"), "{text}");
-        assert!(text.contains("[muros: end compile after"), "{text}");
+        assert!(text.contains("[cast: end compile after"), "{text}");
         assert_eq!(ran.outputs, [("version".to_owned(), "1.2.3".to_owned())]);
         assert_eq!(
             ran.emits,
@@ -1336,7 +1336,7 @@ muros.job {
         assert_eq!(listing(&ran.artifacts["test"])?, ["input.txt"]);
         assert_eq!(listing(&ran.artifacts["dist"])?, ["input.txt"]);
 
-        let files = [(".muros.lua", LUA), ("fail", "")];
+        let files = [(".cast.lua", LUA), ("fail", "")];
         let ran = session("", 30, &files, Some(planned(&files)?)).await?;
         let Frame::Result {
             error: Some(error), ..
@@ -1345,7 +1345,7 @@ muros.job {
             panic!("{:?}", ran.result);
         };
         assert!(
-            error.contains(".muros.lua:") && error.contains("step.sh exited with code 1"),
+            error.contains(".cast.lua:") && error.contains("step.sh exited with code 1"),
             "{error}"
         );
         assert_eq!(
@@ -1363,7 +1363,7 @@ muros.job {
             ran.result
         );
 
-        let files = [(".muros.lua", LUA), ("spin", "")];
+        let files = [(".cast.lua", LUA), ("spin", "")];
         let ran = session("", 1, &files, Some(planned(&files)?)).await?;
         assert!(
             matches!(&ran.result, Frame::Result { error: Some(error), .. } if error.contains("timed out")),
@@ -1375,15 +1375,15 @@ muros.job {
 
     #[tokio::test]
     async fn a_job_without_declared_artifacts_may_name_one_after_itself() -> Result<()> {
-        const RELEASE: &str = r#"local muros = require("muros")
-muros.job {
+        const RELEASE: &str = r#"local cast = require("cast")
+cast.job {
     name = "release",
     run = function(step)
         step.artifact("release", { "input.txt" })
     end,
 }
 "#;
-        let files = [(".muros.lua", RELEASE)];
+        let files = [(".cast.lua", RELEASE)];
         let lua = Some(planned_from(RELEASE, &files)?);
         let job = ("release", Vec::new());
         let ran = cached_as(job, "", 30, &files, lua, None, Caches::default()).await?;
@@ -1401,7 +1401,7 @@ muros.job {
             "step.artifact(\"dist\", { \"input.txt\" })",
             "step.artifact(\"test\", { \"input.txt\" })",
         );
-        let files = [(".muros.lua", own.as_str())];
+        let files = [(".cast.lua", own.as_str())];
         let ran = session("", 30, &files, Some(planned_from(&own, &files)?)).await?;
         assert!(
             matches!(&ran.result, Frame::Result { error: Some(error), .. } if error.contains("reserved for its declared artifacts")),
@@ -1413,18 +1413,18 @@ muros.job {
 
     #[tokio::test]
     async fn files_read_the_commit_even_after_commands_change_the_checkout() -> Result<()> {
-        const EDIT: &str = r#"local muros = require("muros")
-muros.job {
+        const EDIT: &str = r#"local cast = require("cast")
+cast.job {
     name = "edit",
     run = function(step)
         step.sh("echo changed-by-a-step > input.txt")
         assert(step.capture("cat input.txt") == "changed-by-a-step")
-        local seen = muros.files.read("input.txt")
+        local seen = cast.files.read("input.txt")
         assert(seen == "from-source", seen)
     end,
 }
 "#;
-        let files = [(".muros.lua", EDIT)];
+        let files = [(".cast.lua", EDIT)];
         let lua = Some(planned_from(EDIT, &files)?);
         let ran = cached_as(
             ("edit", Vec::new()),
@@ -1450,10 +1450,10 @@ muros.job {
 
     #[tokio::test]
     async fn emit_data_must_be_a_table() -> Result<()> {
-        const SCALAR: &str = r#"local muros = require("muros")
-muros.job { name = "notify", run = function(step) step.emit("note", "plain text") end }
+        const SCALAR: &str = r#"local cast = require("cast")
+cast.job { name = "notify", run = function(step) step.emit("note", "plain text") end }
 "#;
-        let files = [(".muros.lua", SCALAR)];
+        let files = [(".cast.lua", SCALAR)];
         let lua = Some(planned_from(SCALAR, &files)?);
         let ran = cached_as(
             ("notify", Vec::new()),
@@ -1579,7 +1579,7 @@ muros.job { name = "notify", run = function(step) step.emit("note", "plain text"
             std::process::Command::new(which("bash"))
                 .arg("-c")
                 .arg(script)
-                .arg("muros-step")
+                .arg("cast-step")
                 .arg("/nonexistent")
                 .arg(source.path())
                 .args(args)
@@ -1606,7 +1606,7 @@ muros.job { name = "notify", run = function(step) step.emit("note", "plain text"
         let store = Path::new("/nix/store");
         for path in [
             "/tmp/x",
-            "/nix/store/short-muros-env-x",
+            "/nix/store/short-cast-env-x",
             &format!("/nix/store/{}-other", "a".repeat(32)),
         ] {
             assert!(validate_environment(path, store).is_err(), "{path}");

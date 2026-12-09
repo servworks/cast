@@ -1,11 +1,11 @@
-{ pkgs, craneLib, extra ? { } }:
+{ pkgs, craneLib, root ? ./.., extra ? { } }:
 let
   src = pkgs.lib.cleanSourceWith {
-    src = ./.;
+    src = root;
     filter = path: type:
       (craneLib.filterCargoSources path type)
-      || path == toString ./README.md
-      || pkgs.lib.hasPrefix (toString ./book + "/") path
+      || path == toString (root + "/README.md")
+      || pkgs.lib.hasPrefix (toString (root + "/book") + "/") path
       || pkgs.lib.hasSuffix ".toml" path
       || pkgs.lib.hasSuffix ".lua" path
       || pkgs.lib.hasSuffix ".sql" path;
@@ -17,7 +17,7 @@ let
       outputHashes."git+https://github.com/onix-os/luna?rev=8b370fc7975cc9a3fbf18c07d9250d63aa2bbca6#8b370fc7975cc9a3fbf18c07d9250d63aa2bbca6" =
         "sha256-gCdX/Ni2RbK69KMJFVzK72QSuDFVVQM2deiKXH3AvoI=";
     };
-    pname = "muros";
+    pname = "cast";
     version = "0.1.3";
     strictDeps = true;
     nativeBuildInputs = [ pkgs.buildPackages.pkg-config ];
@@ -29,7 +29,7 @@ in {
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
     doCheck = false;
-    meta.mainProgram = "muros";
+    meta.mainProgram = "cast";
   });
   tests = craneLib.cargoTest (common // { inherit cargoArtifacts; });
   clippy = craneLib.cargoClippy (common // {

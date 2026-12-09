@@ -129,7 +129,7 @@ pub async fn open(
         &repository.url,
         reference,
         &policy.mirror,
-        &format!("refs/muros/changes/{}", request.id),
+        &format!("refs/cast/changes/{}", request.id),
     )
     .await
     .context("fetching the change into the source mirror")?;

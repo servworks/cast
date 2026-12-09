@@ -312,6 +312,50 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "cast"
+version = "0.1.3"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "cookie",
+ "futures-util",
+ "getrandom 0.4.3",
+ "glob",
+ "hmac 0.12.1",
+ "httpdate",
+ "humantime",
+ "humantime-serde",
+ "indexmap 2.14.2",
+ "jsonwebtoken",
+ "luna",
+ "nix 0.29.0",
+ "openidconnect",
+ "p256 0.13.2",
+ "reqwest",
+ "ring",
+ "sea-orm",
+ "sea-orm-migration",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1867,50 +1911,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "muros"
-version = "0.1.3"
-dependencies = [
- "anyhow",
- "async-stream",
- "axum",
- "base64 0.22.1",
- "bytes",
- "clap",
- "cookie",
- "futures-util",
- "getrandom 0.4.3",
- "glob",
- "hmac 0.12.1",
- "httpdate",
- "humantime",
- "humantime-serde",
- "indexmap 2.14.2",
- "jsonwebtoken",
- "luna",
- "nix 0.29.0",
- "openidconnect",
- "p256 0.13.2",
- "reqwest",
- "ring",
- "sea-orm",
- "sea-orm-migration",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-util",
- "toml",
- "tower",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "zstd",
 ]
 
 [[package]]

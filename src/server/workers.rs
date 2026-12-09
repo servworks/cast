@@ -44,7 +44,7 @@ pub async fn inspect(state: &AppState, machine: &Builder) -> Result<WorkerInspec
             .context("builder SSH key is not configured")?
     };
     let mut command =
-        builders::ssh_command(machine, &key, temporary.path(), "muros-worker-inspect-v1").await?;
+        builders::ssh_command(machine, &key, temporary.path(), "cast-worker-inspect-v1").await?;
     let output =
         crate::server::core::process::output(&mut command, Duration::from_secs(30), 64 * 1024)
             .await
@@ -55,7 +55,7 @@ pub async fn inspect(state: &AppState, machine: &Builder) -> Result<WorkerInspec
         String::from_utf8_lossy(&output.stderr)
     );
     let inspection: WorkerInspection = serde_json::from_slice(&output.stdout)
-        .context("worker must provide muros-worker-inspect-v1; update its preparation package")?;
+        .context("worker must provide cast-worker-inspect-v1; update its preparation package")?;
     inspection.validate()?;
     let current = builders::get(state, &machine.name)
         .await?
@@ -552,8 +552,7 @@ async fn profile(
     started: Instant,
     timeout: Duration,
 ) -> Result<WorkerProfile> {
-    let mut command =
-        builders::ssh_command(machine, key, directory, "muros-worker-info-v1").await?;
+    let mut command = builders::ssh_command(machine, key, directory, "cast-worker-info-v1").await?;
     let report = step(
         &mut command,
         started,
@@ -563,7 +562,7 @@ async fn profile(
     .await
     .context(ProfileTransport)?;
     let profile: WorkerProfile = serde_json::from_slice(&report)
-        .context("worker must provide muros-worker-info-v1; review and apply worker preparation before probing")?;
+        .context("worker must provide cast-worker-info-v1; review and apply worker preparation before probing")?;
     profile.validate()?;
     Ok(profile)
 }

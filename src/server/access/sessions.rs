@@ -27,9 +27,9 @@ pub(super) fn digest(raw: &str) -> String {
 
 fn name(state: &AppState) -> &'static str {
     if state.config.api_endpoint.scheme() == "https" {
-        "__Host-muros"
+        "__Host-cast"
     } else {
-        "muros_session"
+        "cast_session"
     }
 }
 
@@ -205,16 +205,16 @@ mod tests {
         headers.append(
             "cookie",
             axum::http::HeaderValue::from_bytes(
-                format!("theme=caf\u{e9}; broken; muros={session}").as_bytes(),
+                format!("theme=caf\u{e9}; broken; cast={session}").as_bytes(),
             )
             .unwrap(),
         );
         headers.append("cookie", axum::http::HeaderValue::from_static("=; other=1"));
-        assert!(matches!(read_cookie(&headers, "muros"), Ok(Some(found)) if found == session));
+        assert!(matches!(read_cookie(&headers, "cast"), Ok(Some(found)) if found == session));
         headers.append(
             "cookie",
-            axum::http::HeaderValue::from_str(&format!("muros={session}")).unwrap(),
+            axum::http::HeaderValue::from_str(&format!("cast={session}")).unwrap(),
         );
-        assert!(read_cookie(&headers, "muros").is_err());
+        assert!(read_cookie(&headers, "cast").is_err());
     }
 }

@@ -1,10 +1,14 @@
-{ pkgs }:
+{ pkgs, root ? ./.. }:
 pkgs.stdenvNoCC.mkDerivation {
-  pname = "muros-book";
+  pname = "cast-book";
   version = "0.1.3";
   src = pkgs.lib.fileset.toSource {
-    root = ./.;
-    fileset = pkgs.lib.fileset.unions [ ./book ./src/server/config-template.toml ./tests/docs.cjs ];
+    inherit root;
+    fileset = pkgs.lib.fileset.unions [
+      (root + "/book")
+      (root + "/src/server/config-template.toml")
+      (root + "/tests/docs.cjs")
+    ];
   };
   nativeBuildInputs = [ pkgs.mdbook pkgs.nodejs ];
   buildPhase = ''

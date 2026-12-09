@@ -477,12 +477,12 @@ async fn execute(
             // A cached output that cannot be downloaded is built on a builder instead.
             let downloaded = matches!(&result, Ok(result) if result.status.success());
             if attempt == 1 && cached && !downloaded && !*cancelled.borrow() {
-                capture.append(b"\n[muros: the cached output could not be downloaded; building it on a builder]\n".to_vec()).await?;
+                capture.append(b"\n[cast: the cached output could not be downloaded; building it on a builder]\n".to_vec()).await?;
                 cached = false;
                 continue;
             }
             if attempt == 1 && retryable {
-                capture.append(b"\n[muros: infrastructure error; retrying once]\n".to_vec()).await?;
+                capture.append(b"\n[cast: infrastructure error; retrying once]\n".to_vec()).await?;
                 tokio::select! { _ = cancelled.changed() => anyhow::bail!("build cancelled before retry"), _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
             } else {
                 let result = result?;
@@ -495,7 +495,7 @@ async fn execute(
     if let Err(error) = &result {
         let error = format!("{error:#}");
         let _ = capture
-            .append(format!("\n[muros: {error}]\n").into_bytes())
+            .append(format!("\n[cast: {error}]\n").into_bytes())
             .await;
     }
     if let Err(error) = crate::server::logs::finish(state, &id, &capture).await {
@@ -772,7 +772,7 @@ mod tests {
         config.state.path = directory.path().join("state");
         config.build.gc_roots = directory.path().join("roots");
         config.database.url = "sqlite::memory:".into();
-        if let Ok(base) = std::env::var("MUROS_TEST_FORGE_POSTGRES") {
+        if let Ok(base) = std::env::var("CAST_TEST_FORGE_POSTGRES") {
             use sea_orm::{ConnectionTrait, Database, Statement};
             let admin = Database::connect(&base).await?;
             let schema = format!("window_test_{}", uuid::Uuid::new_v4().simple());

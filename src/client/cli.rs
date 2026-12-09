@@ -3,9 +3,9 @@ use std::{path::PathBuf, time::Duration};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(version, about = "Build Nix flakes with muros")]
+#[command(version, about = "Build Nix flakes with cast")]
 pub struct Args {
-    #[arg(long, env = "MUROS_CONFIG", global = true)]
+    #[arg(long, env = "CAST_CONFIG", global = true)]
     pub config: Option<PathBuf>,
     #[arg(long, global = true)]
     pub server: Option<String>,
@@ -19,7 +19,7 @@ pub enum Command {
         name: String,
         url: url::Url,
         #[arg(
-            help = "Token, or - to read it from stdin; MUROS_TOKEN is used when omitted. A literal token is visible in shell history and process listings"
+            help = "Token, or - to read it from stdin; CAST_TOKEN is used when omitted. A literal token is visible in shell history and process listings"
         )]
         token: Option<String>,
         #[arg(long, help = "Allow plain HTTP to a host other than loopback")]
@@ -63,7 +63,7 @@ pub enum Command {
         event: String,
         #[arg(long)]
         tag: Option<String>,
-        #[arg(long = "input", value_parser = input_pair, help = "NAME=VALUE for muros.input; repeatable")]
+        #[arg(long = "input", value_parser = input_pair, help = "NAME=VALUE for cast.input; repeatable")]
         inputs: Vec<(String, String)>,
         #[arg(long = "secret", value_parser = input_pair, help = "NAME=VALUE or NAME=@FILE; repeatable")]
         secrets: Vec<(String, String)>,
@@ -109,7 +109,7 @@ pub enum RepoCommand {
     Disable {
         repo: String,
     },
-    #[command(about = "Start a run of the default branch, giving values for muros.input")]
+    #[command(about = "Start a run of the default branch, giving values for cast.input")]
     Run {
         repo: String,
         #[arg(long = "input", value_parser = input_pair, help = "NAME=VALUE; repeatable")]

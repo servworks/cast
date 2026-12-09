@@ -70,11 +70,11 @@ async fn execute(args: Args) -> Result<u8> {
                 Some("-") => Some(config::read_token(std::io::stdin().lock())?),
                 Some(_) => {
                     eprintln!(
-                        "warning: a token passed as an argument is visible in shell history and process listings; use - or MUROS_TOKEN"
+                        "warning: a token passed as an argument is visible in shell history and process listings; use - or CAST_TOKEN"
                     );
                     token
                 }
-                None => match std::env::var("MUROS_TOKEN") {
+                None => match std::env::var("CAST_TOKEN") {
                     Ok(token) if !token.is_empty() => Some(token),
                     _ => config::prompt_token()?,
                 },

@@ -7,7 +7,7 @@
     shell = if native == system then pkgs.bash
       else (import ${nixpkgs} { localSystem = native; crossSystem = system; }).pkgsStatic.bash;
   in builtins.derivation {
-    name = "muros-execution-probe-" + nonce;
+    name = "cast-execution-probe-" + nonce;
     inherit system nonce;
     builder = "''${shell}/bin/bash";
     preferLocalBuild = true;

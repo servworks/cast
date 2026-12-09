@@ -1,6 +1,6 @@
 { config, lib, pkgs, ... }:
 let
-  cfg = config.services.muros-worker;
+  cfg = config.services.cast-worker;
   session = import ./worker-session.nix {
     inherit pkgs;
     inherit (cfg) cores maxJobs;
@@ -20,10 +20,10 @@ let
     maxAgeSeconds = scaled { s = 1; min = 60; h = 3600; d = 86400; w = 604800; } cfg.jobs.cacheAge;
   };
 in {
-  options.services.muros-worker = {
-    enable = lib.mkEnableOption "the restricted Muros SSH worker session";
+  options.services.cast-worker = {
+    enable = lib.mkEnableOption "the restricted Cast SSH worker session";
     acknowledgeTrustedAccess = lib.mkEnableOption "root-equivalent Nix trusted-user access for the dedicated account";
-    user = lib.mkOption { type = lib.types.str; default = "muros-worker"; description = "Dedicated SSH worker account."; };
+    user = lib.mkOption { type = lib.types.str; default = "cast-worker"; description = "Dedicated SSH worker account."; };
     authorizedKeys = lib.mkOption { type = lib.types.listOf lib.types.str; default = []; description = "Explicitly authorized controller public keys."; };
     cores = lib.mkOption { type = lib.types.ints.between 1 1024; default = 1; description = "Compiler core hint per worker build session, not a CPU quota."; };
     maxJobs = lib.mkOption { type = lib.types.ints.between 1 1024; default = 1; description = "Nix build concurrency per worker session."; };
@@ -41,10 +41,10 @@ in {
   };
   config = lib.mkIf cfg.enable {
     assertions = [
-      { assertion = cfg.acknowledgeTrustedAccess; message = "Muros worker access is root-equivalent Nix trust; explicitly acknowledge it or use a dedicated builder VM."; }
-      { assertion = cfg.authorizedKeys != []; message = "Muros workers require explicit controller public keys."; }
-      { assertion = cfg.user != "root" && builtins.match "[a-z_][a-z0-9_-]*" cfg.user != null; message = "Muros requires a dedicated non-root Unix account name."; }
-      { assertion = cfg.user != "nix-ssh" || !config.nix.sshServe.enable; message = "Disable nix.sshServe before reusing nix-ssh for the fixed Muros worker session, or choose a dedicated user."; }
+      { assertion = cfg.acknowledgeTrustedAccess; message = "Cast worker access is root-equivalent Nix trust; explicitly acknowledge it or use a dedicated builder VM."; }
+      { assertion = cfg.authorizedKeys != []; message = "Cast workers require explicit controller public keys."; }
+      { assertion = cfg.user != "root" && builtins.match "[a-z_][a-z0-9_-]*" cfg.user != null; message = "Cast requires a dedicated non-root Unix account name."; }
+      { assertion = cfg.user != "nix-ssh" || !config.nix.sshServe.enable; message = "Disable nix.sshServe before reusing nix-ssh for the fixed Cast worker session, or choose a dedicated user."; }
     ];
     users.groups.${cfg.user} = {};
     users.users.${cfg.user} = {
@@ -63,17 +63,17 @@ in {
         PermitTTY no
         PermitTunnel no
         X11Forwarding no
-        ForceCommand ${session}/bin/muros-worker-session
+        ForceCommand ${session}/bin/cast-worker-session
       Match All
     '';
     boot.binfmt.emulatedSystems = cfg.emulatedSystems;
     security.polkit.enable = lib.mkIf cfg.jobs.enable true;
-    systemd.tmpfiles.rules = lib.mkIf cfg.jobs.enable [ "d /var/cache/private 0700 root root -" "d /var/cache/private/muros 0755 root root -" ];
-    systemd.services.muros-worker-caches = lib.mkIf cfg.jobs.enable {
-      description = "Evict old and least recently used Muros job caches";
-      serviceConfig = { Type = "oneshot"; ExecStart = "${caches}/bin/muros-worker-caches"; StateDirectory = "muros-worker-caches"; StateDirectoryMode = "0755"; };
+    systemd.tmpfiles.rules = lib.mkIf cfg.jobs.enable [ "d /var/cache/private 0700 root root -" "d /var/cache/private/cast 0755 root root -" ];
+    systemd.services.cast-worker-caches = lib.mkIf cfg.jobs.enable {
+      description = "Evict old and least recently used Cast job caches";
+      serviceConfig = { Type = "oneshot"; ExecStart = "${caches}/bin/cast-worker-caches"; StateDirectory = "cast-worker-caches"; StateDirectoryMode = "0755"; };
     };
-    systemd.timers.muros-worker-caches = lib.mkIf cfg.jobs.enable {
+    systemd.timers.cast-worker-caches = lib.mkIf cfg.jobs.enable {
       wantedBy = [ "timers.target" ];
       timerConfig = { OnBootSec = "5min"; OnUnitActiveSec = "10min"; };
     };
@@ -81,7 +81,7 @@ in {
       polkit.addRule(function(action, subject) {
         if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "${cfg.user}") {
           var unit = action.lookup("unit");
-          if (unit && unit.indexOf("muros-job-") == 0) {
+          if (unit && unit.indexOf("cast-job-") == 0) {
             return polkit.Result.YES;
           }
         }

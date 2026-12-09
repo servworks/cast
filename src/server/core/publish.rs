@@ -36,6 +36,25 @@ pub fn permanent(error: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Permanent(error))
 }
 
+#[derive(Debug)]
+pub struct MissingStorePath(anyhow::Error);
+
+impl std::fmt::Display for MissingStorePath {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for MissingStorePath {}
+
+pub fn missing_store_path(error: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(MissingStorePath(error))
+}
+
+pub fn is_missing_store_path(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<MissingStorePath>())
+}
+
 pub fn is_permanent(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<Permanent>())
         || error.chain().any(|cause| {
@@ -60,7 +79,7 @@ pub fn validate_cache_name(name: &str) -> Result<()> {
             && name
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"-_+".contains(&c)),
-        "invalid attic cache name"
+        "invalid bank cache name"
     );
     Ok(())
 }
@@ -211,11 +230,15 @@ pub async fn closure(outputs: &[String]) -> Result<Vec<PathInfo>> {
         64 * 1024 * 1024,
     )
     .await?;
-    ensure!(
-        result.status.success(),
-        "querying publish closure: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let error = anyhow::anyhow!("querying publish closure: {stderr}");
+        if stderr.contains("is not valid") || stderr.contains("don't know how to build these paths")
+        {
+            return Err(missing_store_path(error));
+        }
+        return Err(error);
+    }
     let infos = parse_path_info(&result.stdout)?;
     ensure!(
         outputs
@@ -228,7 +251,7 @@ pub async fn closure(outputs: &[String]) -> Result<Vec<PathInfo>> {
 
 #[derive(Clone)]
 pub struct Endpoints {
-    pub attic: Url,
+    pub bank: Url,
     pub direct: Option<Url>,
     pub upstream: Url,
     pub pins: Option<Url>,
@@ -259,9 +282,9 @@ pub struct Publisher {
 impl Publisher {
     pub fn new(endpoints: Endpoints, token: String) -> Result<Self> {
         let configured = (|| {
-            ensure!(!token.trim().is_empty(), "attic token is empty");
+            ensure!(!token.trim().is_empty(), "bank token is empty");
             Ok(Endpoints {
-                attic: base_url(endpoints.attic)?,
+                bank: base_url(endpoints.bank)?,
                 direct: endpoints.direct.map(base_url).transpose()?,
                 upstream: base_url(endpoints.upstream)?,
                 pins: endpoints.pins.map(base_url).transpose()?,
@@ -323,7 +346,7 @@ impl Publisher {
                 .collect::<Result<Vec<_>>>()?;
             let response = self
                 .client
-                .post(self.endpoints.attic.join("_api/v1/get-missing-paths")?)
+                .post(self.endpoints.bank.join("_api/v1/get-missing-paths")?)
                 .bearer_auth(&self.token)
                 .timeout(REQUEST_TIMEOUT)
                 .json(&serde_json::json!({"cache": cache, "store_path_hashes": hashes}))
@@ -339,7 +362,7 @@ impl Publisher {
             for hash in response.missing_paths {
                 ensure!(
                     hashes.contains(&hash.as_str()),
-                    "attic returned an unrequested path hash"
+                    "bank returned an unrequested path hash"
                 );
                 missing.insert(hash);
             }
@@ -356,7 +379,7 @@ impl Publisher {
                 .context("uploads over 95 MB require publish.direct-endpoint")
                 .map_err(permanent)?
         } else {
-            &self.endpoints.attic
+            &self.endpoints.bank
         };
         Ok(endpoint.join("_api/v1/upload-path")?)
     }
@@ -375,7 +398,7 @@ impl Publisher {
             .client
             .put(self.upload_endpoint(length)?)
             .bearer_auth(&self.token)
-            .header("X-Attic-Nar-Info-Preamble-Size", preamble.len())
+            .header("X-Bank-Nar-Info-Preamble-Size", preamble.len())
             .header(reqwest::header::CONTENT_LENGTH, length)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .timeout(UPLOAD_TIMEOUT)
@@ -436,11 +459,7 @@ impl Publisher {
             Ok(())
         })()
         .map_err(permanent)?;
-        let endpoint = self
-            .endpoints
-            .pins
-            .as_ref()
-            .unwrap_or(&self.endpoints.attic);
+        let endpoint = self.endpoints.pins.as_ref().unwrap_or(&self.endpoints.bank);
         let response = self
             .client
             .put(endpoint.join(&format!("-/pins/{name}"))?)
@@ -538,7 +557,7 @@ mod tests {
 
     async fn upload(State(state): State<Arc<Mock>>, headers: HeaderMap, body: Body) -> StatusCode {
         assert_eq!(headers["authorization"], "Bearer push-secret");
-        let prefix: usize = headers["x-attic-nar-info-preamble-size"]
+        let prefix: usize = headers["x-bank-nar-info-preamble-size"]
             .to_str()
             .unwrap()
             .parse()
@@ -581,7 +600,7 @@ mod tests {
         });
         let publisher = Publisher::new(
             Endpoints {
-                attic: base.join("base")?,
+                bank: base.join("base")?,
                 direct: Some(base.join("direct/")?),
                 upstream: base.join("upstream")?,
                 pins: Some(base.join("pins/")?),
@@ -604,7 +623,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filters_both_caches_streams_attic_wire_format_and_uses_separate_pin_auth() -> Result<()>
+    async fn filters_both_caches_streams_bank_wire_format_and_uses_separate_pin_auth() -> Result<()>
     {
         let (state, publisher, task) = fixture().await?;
         let mut own = info('2');
@@ -699,8 +718,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
         let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
-        let endpoints = |attic: Url| Endpoints {
-            attic,
+        let endpoints = |bank: Url| Endpoints {
+            bank,
             direct: None,
             upstream: Url::parse("https://cache.nixos.org/").unwrap(),
             pins: None,
@@ -767,7 +786,7 @@ mod tests {
         assert!(base_url(Url::parse("https://secret@example.org/")?).is_err());
         let mut publisher = Publisher::new(
             Endpoints {
-                attic: Url::parse("https://public.example/base")?,
+                bank: Url::parse("https://public.example/base")?,
                 direct: Some(Url::parse("http://direct.example/")?),
                 upstream: Url::parse("https://upstream.example/")?,
                 pins: None,

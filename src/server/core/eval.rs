@@ -279,7 +279,7 @@ fn wrap(args: Vec<OsString>, worktree: &Path, cgroup: Option<&Cgroup>) -> Result
             .args([
                 "-ec",
                 "printf '%s' \"$$\" > \"$1/cgroup.procs\"; shift; exec \"$@\"",
-                "muros-eval",
+                "cast-eval",
             ])
             .arg(group.path())
             .args(args);

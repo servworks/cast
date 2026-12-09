@@ -1,5 +1,5 @@
 use anyhow::Result;
-use muros::server::forge::config::Config;
+use cast::server::forge::config::Config;
 
 #[test]
 fn documented_configuration_parses_and_validates() -> Result<()> {

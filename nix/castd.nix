@@ -1,8 +1,8 @@
 self: { config, lib, pkgs, ... }:
 let
-  cfg = config.services.murosd;
+  cfg = config.services.castd;
   format = pkgs.formats.toml { };
-  configFile = format.generate "murosd.toml" cfg.settings;
+  configFile = format.generate "castd.toml" cfg.settings;
   state = cfg.settings.state.path;
   roots = cfg.settings.build.gc-roots;
   localPostgres = cfg.database.createLocally;
@@ -10,24 +10,24 @@ let
   graceParts = builtins.match "([0-9]+)(s|m|min|h)" grace;
   graceSeconds = if graceParts == null then 0 else
     lib.toInt (builtins.elemAt graceParts 0) * { s = 1; m = 60; min = 60; h = 3600; }.${builtins.elemAt graceParts 1};
-  health = pkgs.writeShellScript "murosd-health" ''
+  health = pkgs.writeShellScript "castd-health" ''
     exec ${pkgs.curl}/bin/curl --fail --silent --show-error \
       --retry 30 --retry-delay 1 --retry-connrefused \
       --header ${lib.escapeShellArg "Host: ${builtins.head cfg.settings.allowed-hosts}"} \
       ${lib.escapeShellArg cfg.healthCheckUrl}
   '';
 in {
-  options.services.murosd = {
-    enable = lib.mkEnableOption "muros remote Nix builder";
+  options.services.castd = {
+    enable = lib.mkEnableOption "cast remote Nix builder";
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.muros;
-      description = "Package containing murosd, murosadm, and muros.";
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.cast;
+      description = "Package containing castd, castadm, and cast.";
     };
     settings = lib.mkOption {
       type = format.type;
       default = { };
-      description = "murosd TOML settings. Secret values must be file references.";
+      description = "castd TOML settings. Secret values must be file references.";
     };
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -53,7 +53,7 @@ in {
     memoryMax = lib.mkOption {
       type = lib.types.str;
       default = "16G";
-      description = "MemoryMax for murosd, including its evaluation cgroup; at least eval.memory-limit plus headroom.";
+      description = "MemoryMax for castd, including its evaluation cgroup; at least eval.memory-limit plus headroom.";
     };
     memoryHigh = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -63,19 +63,19 @@ in {
     tasksMax = lib.mkOption {
       type = lib.types.int;
       default = 8192;
-      description = "TasksMax for murosd and its evaluator and Git subprocesses.";
+      description = "TasksMax for castd and its evaluator and Git subprocesses.";
     };
     secretsKeyFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      example = "/var/lib/murosd-secrets/key";
-      description = "Runtime file with the 32-byte job secrets key, passed to murosd as the systemd credential secrets-key.";
+      example = "/var/lib/castd-secrets/key";
+      description = "Runtime file with the 32-byte job secrets key, passed to castd as the systemd credential secrets-key.";
     };
     stepPackages = lib.mkOption {
       type = lib.types.attrsOf lib.types.package;
       default = { };
-      example = lib.literalExpression ''{ aarch64-linux = muros.packages.aarch64-linux.muros-static; }'';
-      description = "Packages providing bin/muros-step for CI workers of other native systems, built from the same muros.";
+      example = lib.literalExpression ''{ aarch64-linux = cast.packages.aarch64-linux.cast-static; }'';
+      description = "Packages providing bin/cast-step for CI workers of other native systems, built from the same cast.";
     };
   };
 
@@ -83,39 +83,39 @@ in {
     assertions = [
       {
         assertion = cfg.environmentFile == null || !lib.hasPrefix "/nix/store/" cfg.environmentFile;
-        message = "murosd environmentFile must not be in the Nix store.";
+        message = "castd environmentFile must not be in the Nix store.";
       }
       {
         assertion = graceParts != null;
-        message = "services.murosd.settings.build.shutdown-grace must be a whole number of s, m, min or h, so the module can give systemd a longer stop timeout.";
+        message = "services.castd.settings.build.shutdown-grace must be a whole number of s, m, min or h, so the module can give systemd a longer stop timeout.";
       }
       {
         assertion = lib.all (path: lib.hasPrefix "/" path && !lib.hasPrefix "/nix/store/" path) (builtins.attrValues cfg.credentials);
-        message = "murosd credential source files must be absolute runtime paths outside the Nix store.";
+        message = "castd credential source files must be absolute runtime paths outside the Nix store.";
       }
     ];
-    services.murosd.settings = {
+    services.castd.settings = {
       listen = lib.mkDefault "[::]:8090";
       api-endpoint = lib.mkDefault "http://localhost:8090/";
       allowed-hosts = lib.mkDefault [ "localhost" "127.0.0.1" "[::1]" ];
-      state.path = lib.mkDefault "/var/lib/murosd";
-      build.gc-roots = lib.mkDefault "/nix/var/nix/gcroots/per-user/muros";
-      build.probe-expression = lib.mkDefault (toString self.packages.${pkgs.stdenv.hostPlatform.system}.muros-probe);
+      state.path = lib.mkDefault "/var/lib/castd";
+      build.gc-roots = lib.mkDefault "/nix/var/nix/gcroots/per-user/cast";
+      build.probe-expression = lib.mkDefault (toString self.packages.${pkgs.stdenv.hostPlatform.system}.cast-probe);
       database.url = lib.mkDefault (if localPostgres then
-        "postgresql:///murosd?host=/run/postgresql&user=murosd"
+        "postgresql:///castd?host=/run/postgresql&user=castd"
         else "sqlite://${state}/server.db?mode=rwc");
-      jobs.muros-step = lib.mapAttrs (_: package: "${package}/bin/muros") cfg.stepPackages;
+      jobs.cast-step = lib.mapAttrs (_: package: "${package}/bin/cast") cfg.stepPackages;
       secrets = lib.mkIf (cfg.secretsKeyFile != null) {
-        key-file = "/run/credentials/murosd.service/secrets-key";
+        key-file = "/run/credentials/castd.service/secrets-key";
       };
     };
-    services.murosd.credentials = lib.mkIf (cfg.secretsKeyFile != null) {
+    services.castd.credentials = lib.mkIf (cfg.secretsKeyFile != null) {
       secrets-key = cfg.secretsKeyFile;
     };
-    users.groups.murosd = { };
-    users.users.murosd = { isSystemUser = true; group = "murosd"; home = state; };
+    users.groups.castd = { };
+    users.users.castd = { isSystemUser = true; group = "castd"; home = state; };
     nix.settings = {
-      trusted-users = [ "murosd" ];
+      trusted-users = [ "castd" ];
       max-jobs = lib.mkForce 0;
       builders = lib.mkForce "@${state}/machines";
       builders-use-substitutes = true;
@@ -123,17 +123,17 @@ in {
       experimental-features = [ "nix-command" "flakes" ];
     };
     systemd.tmpfiles.rules = [
-      "d ${state} 0750 murosd murosd -"
-      "f ${state}/machines 0640 murosd murosd -"
-      "d ${roots} 0750 murosd murosd -"
+      "d ${state} 0750 castd castd -"
+      "f ${state}/machines 0640 castd castd -"
+      "d ${roots} 0750 castd castd -"
     ];
     services.postgresql = lib.mkIf localPostgres {
       enable = true;
-      ensureDatabases = [ "murosd" ];
-      ensureUsers = [ { name = "murosd"; ensureDBOwnership = true; } ];
+      ensureDatabases = [ "castd" ];
+      ensureUsers = [ { name = "castd"; ensureDBOwnership = true; } ];
     };
     systemd.services.nix-daemon.environment.NIX_SSHOPTS = lib.mkDefault "-F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oIdentitiesOnly=yes";
-    systemd.services.murosd = {
+    systemd.services.castd = {
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" "nix-daemon.socket" ] ++ lib.optional localPostgres "postgresql.target";
@@ -141,15 +141,15 @@ in {
       path = with pkgs; [ nix nix-eval-jobs bubblewrap git openssh zstd bash ];
       environment.HOME = state;
       serviceConfig = {
-        User = "murosd";
-        Group = "murosd";
+        User = "castd";
+        Group = "castd";
         DynamicUser = false;
-        StateDirectory = "murosd";
+        StateDirectory = "castd";
         StateDirectoryMode = "0750";
-        RuntimeDirectory = "murosd";
+        RuntimeDirectory = "castd";
         RuntimeDirectoryMode = "0700";
         WorkingDirectory = state;
-        ExecStart = "${cfg.package}/bin/muros serve -f ${configFile} --mode ${cfg.mode}";
+        ExecStart = "${cfg.package}/bin/cast serve -f ${configFile} --mode ${cfg.mode}";
         ExecStartPost = health;
         LoadCredential = lib.mapAttrsToList (name: path: "${name}:${path}") cfg.credentials;
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;

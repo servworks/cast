@@ -3,7 +3,7 @@ set -e
 set -Eeuo pipefail
 
 state=$(mktemp -d)
-bin=${1:-${MUROS_BIN_DIR:-target/debug}}
+bin=${1:-${CAST_BIN_DIR:-target/debug}}
 pid=""
 cleanup() {
   if [[ -n "$pid" ]]; then
@@ -28,11 +28,11 @@ path = "$state"
 hs256-secret-file = "$state/secret"
 EOF
 
-"$bin/muros" admin -f "$state/server.toml" db migrate
-token=$("$bin/muros" admin -f "$state/server.toml" make-token --sub smoke --admin '*/*' --validity 1h)
+"$bin/cast" admin -f "$state/server.toml" db migrate
+token=$("$bin/cast" admin -f "$state/server.toml" make-token --sub smoke --admin '*/*' --validity 1h)
 
 start() {
-  "$bin/muros" serve -f "$state/server.toml" > "$state/server.log" 2>&1 &
+  "$bin/cast" serve -f "$state/server.toml" > "$state/server.log" 2>&1 &
   pid=$!
   address=""
   for _ in $(seq 1 100); do
@@ -51,14 +51,14 @@ start() {
 }
 
 start
-export MUROS_CONFIG="$state/client/config.toml"
-"$bin/muros" login smoke "http://$address" "$token"
-test "$(stat -c '%a' "$MUROS_CONFIG")" = 600
-"$bin/muros" health | grep '"ok"'
-"$bin/muros" repo add https://example.org/team/project.git --interval 30s
-"$bin/muros" repo list | grep '"project"'
-"$bin/muros" repo disable team/project | grep '"enabled": false'
-"$bin/muros" repo enable team/project | grep '"enabled": true'
+export CAST_CONFIG="$state/client/config.toml"
+"$bin/cast" login smoke "http://$address" "$token"
+test "$(stat -c '%a' "$CAST_CONFIG")" = 600
+"$bin/cast" health | grep '"ok"'
+"$bin/cast" repo add https://example.org/team/project.git --interval 30s
+"$bin/cast" repo list | grep '"project"'
+"$bin/cast" repo disable team/project | grep '"enabled": false'
+"$bin/cast" repo enable team/project | grep '"enabled": true'
 test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: bad.example' "http://$address/health")" = 400
 test "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "http://$address/api/v1/repos/team/project")" = 401
 
@@ -66,10 +66,10 @@ kill "$pid"
 wait "$pid"
 pid=""
 start
-"$bin/muros" login smoke "http://$address" "$token"
-"$bin/muros" repo list | grep '"project"'
-"$bin/muros" repo remove team/project
-test "$("$bin/muros" repo list)" = '[]'
+"$bin/cast" login smoke "http://$address" "$token"
+"$bin/cast" repo list | grep '"project"'
+"$bin/cast" repo remove team/project
+test "$("$bin/cast" repo list)" = '[]'
 kill "$pid"
 wait "$pid"
 pid=""
@@ -80,13 +80,13 @@ EOF
 cat > "$state/import/builders.json" <<'EOF'
 {"machines":{"unpinned":{"address":"unused.example","user":"nix-ssh","jobs":1,"speed":1,"features":"","enabled":true}},"systems":{}}
 EOF
-"$bin/muros" admin -f /nonexistent import-state "$state/import" --dry-run | grep 'staged disabled'
-"$bin/muros" admin -f "$state/server.toml" import-state "$state/import" | grep '"repositories": 1'
-"$bin/muros" admin -f "$state/server.toml" import-state "$state/import" | grep '"repositories": 0'
+"$bin/cast" admin -f /nonexistent import-state "$state/import" --dry-run | grep 'staged disabled'
+"$bin/cast" admin -f "$state/server.toml" import-state "$state/import" | grep '"repositories": 1'
+"$bin/cast" admin -f "$state/server.toml" import-state "$state/import" | grep '"repositories": 0'
 start
-"$bin/muros" login smoke "http://$address" "$token"
-"$bin/muros" repo list | grep '"name": "imported"'
-"$bin/muros" repo list | grep '"enabled": false'
-"$bin/muros" builder list | grep '"enabled": false'
-test "$("$bin/muros" run list --all)" = '[]'
-echo 'MUROS_SMOKE_OK'
+"$bin/cast" login smoke "http://$address" "$token"
+"$bin/cast" repo list | grep '"name": "imported"'
+"$bin/cast" repo list | grep '"enabled": false'
+"$bin/cast" builder list | grep '"enabled": false'
+test "$("$bin/cast" run list --all)" = '[]'
+echo 'CAST_SMOKE_OK'

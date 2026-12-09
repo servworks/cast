@@ -4,11 +4,11 @@ export PATH='@tools@:/usr/sbin:/usr/bin:/sbin:/bin'
 unset NIX_CONFIG NIX_REMOTE NIX_CONF_DIR
 export NIX_USER_CONF_FILES=/dev/null
 umask 077
-state=/var/lib/muros-worker
-config=/etc/muros-worker
-unit=/etc/systemd/system/muros-worker.service
-root=/nix/var/nix/gcroots/muros-worker
-user=muros-worker
+state=/var/lib/cast-worker
+config=/etc/cast-worker
+unit=/etc/systemd/system/cast-worker.service
+root=/nix/var/nix/gcroots/cast-worker
+user=cast-worker
 session='@session@'
 package='@package@'
 
@@ -38,7 +38,7 @@ vacant() {
   done
   ! getent passwd "$user" >/dev/null || die "Account already exists: $user"
   ! getent group "$user" >/dev/null || die "Group already exists: $user"
-  ! /usr/bin/systemctl cat muros-worker.service >/dev/null 2>&1 || die 'A worker unit already exists.'
+  ! /usr/bin/systemctl cat cast-worker.service >/dev/null 2>&1 || die 'A worker unit already exists.'
 }
 
 validate_inputs() {
@@ -56,7 +56,7 @@ AddressFamily inet
 ListenAddress $listen
 Port $port
 HostKey $config/host_key
-PidFile /run/muros-worker/sshd.pid
+PidFile /run/cast-worker/sshd.pid
 AllowUsers $user
 AuthorizedKeysFile $config/authorized_keys
 AuthenticationMethods publickey
@@ -75,7 +75,7 @@ PermitTunnel no
 X11Forwarding no
 PermitUserEnvironment no
 PermitUserRC no
-ForceCommand $session/bin/muros-worker-session
+ForceCommand $session/bin/cast-worker-session
 LogLevel VERBOSE
 EOF
 }
@@ -83,13 +83,13 @@ EOF
 unit_config() {
   cat <<EOF
 [Unit]
-Description=Muros restricted Nix SSH worker
+Description=Cast restricted Nix SSH worker
 Wants=network-online.target
 After=network-online.target nix-daemon.service
 
 [Service]
 Type=simple
-RuntimeDirectory=muros-worker
+RuntimeDirectory=cast-worker
 ExecStartPre=/usr/sbin/sshd -t -f $config/sshd_config
 ExecStart=/usr/sbin/sshd -D -e -f $config/sshd_config
 Restart=on-failure
@@ -108,12 +108,12 @@ plan() {
   jq -n --arg machine "$(cat /etc/machine-id)" --arg before "$(hash /etc/nix/nix.conf)" \
     --arg package "$package" --arg key "$public_key" --arg listen "$listen" --argjson port "$port" \
     --arg sshd "$(sshd_config)" --arg unit "$(unit_config)" \
-    --argjson profile "$(SSH_ORIGINAL_COMMAND=muros-worker-info-v1 "$session/bin/muros-worker-session")" \
+    --argjson profile "$(SSH_ORIGINAL_COMMAND=cast-worker-info-v1 "$session/bin/cast-worker-session")" \
     '{schema:1, machine_id:$machine, nix_conf_sha256:$before, package:$package,
       public_key:$key, listen:$listen, port:$port, profile:$profile,
-      files:{"/etc/muros-worker/sshd_config":$sshd,"/etc/systemd/system/muros-worker.service":$unit,
-        "/etc/muros-worker/nix.conf":"extra-trusted-users = muros-worker"},
-      actions:["create dedicated muros-worker account with root-equivalent Nix trust",
+      files:{"/etc/cast-worker/sshd_config":$sshd,"/etc/systemd/system/cast-worker.service":$unit,
+        "/etc/cast-worker/nix.conf":"extra-trusted-users = cast-worker"},
+      actions:["create dedicated cast-worker account with root-equivalent Nix trust",
         "back up /etc/nix/nix.conf and append the managed include",
         "generate a private SSH host key and print its public fingerprint",
         "retain this package with a Nix GC root",
@@ -128,7 +128,7 @@ acknowledge() {
   [[ ${1:-} == --acknowledge-root-equivalent-nix-access && ${2:-} == --restart-nix-daemon && $# == 2 ]] || \
     die 'Explicit acknowledgement required: --acknowledge-root-equivalent-nix-access --restart-nix-daemon'
   [[ $EUID == 0 ]] || die 'Apply and rollback require root on the selected worker.'
-  exec 9>/run/muros-worker-setup.lock
+  exec 9>/run/cast-worker-setup.lock
   flock -n 9 || die 'Another worker setup operation is running.'
 }
 
@@ -138,7 +138,7 @@ remember() {
 
 replace_nix_config() {
   local temporary
-  temporary=$(mktemp /etc/nix/.muros.XXXXXX)
+  temporary=$(mktemp /etc/nix/.cast.XXXXXX)
   cp -p "$1" "$temporary"
   mv -T "$temporary" /etc/nix/nix.conf
 }
@@ -189,8 +189,8 @@ apply() {
   replace_nix_config "$state/nix.conf.after"
   /usr/bin/systemctl daemon-reload
   /usr/bin/systemctl restart nix-daemon.service
-  /usr/bin/systemctl enable --now muros-worker.service
-  /usr/bin/systemctl is-active --quiet muros-worker.service
+  /usr/bin/systemctl enable --now cast-worker.service
+  /usr/bin/systemctl is-active --quiet cast-worker.service
   printf '%s\n' installed > "$state/phase"
   trap - ERR
   status
@@ -229,9 +229,9 @@ unchanged() {
 
 rollback() {
   acknowledge "$@"
-  ! exists /var/lib/muros-worker-emulation || die 'Roll back the owned emulation layer before removing the native worker.'
+  ! exists /var/lib/cast-worker-emulation || die 'Roll back the owned emulation layer before removing the native worker.'
   unchanged
-  /usr/bin/systemctl disable --now muros-worker.service
+  /usr/bin/systemctl disable --now cast-worker.service
   replace_nix_config "$state/nix.conf.before"
   /usr/bin/systemctl restart nix-daemon.service
   while read -r _ _ path; do
@@ -251,20 +251,20 @@ rollback() {
 
 status() {
   [[ $EUID == 0 ]] || die 'Status requires root to inspect the installation record.'
-  local overlay='' emulation=/var/lib/muros-worker-emulation emulator
+  local overlay='' emulation=/var/lib/cast-worker-emulation emulator
   if exists "$emulation"; then
     plain "$emulation/plan.json"
     plain "$emulation/nix.conf.before"
     [[ $(hash "$emulation/nix.conf.before") == "$(hash "$state/nix.conf.after")" ]] || die 'Emulation was not installed over the unchanged native worker configuration.'
     emulator=$(jq -er .package "$emulation/plan.json")
-    [[ $emulator == /nix/store/* && -x $emulator/bin/muros-worker-emulation ]] || die 'Installed emulation package is unavailable.'
-    "$emulator/bin/muros-worker-emulation" status >/dev/null
+    [[ $emulator == /nix/store/* && -x $emulator/bin/cast-worker-emulation ]] || die 'Installed emulation package is unavailable.'
+    "$emulator/bin/cast-worker-emulation" status >/dev/null
     overlay=$(hash "$emulation/nix.conf.after")
   fi
   unchanged "$overlay"
   printf 'phase: %s\n' "$(cat "$state/phase")"
   printf 'package: %s\n' "$package"
-  /usr/bin/systemctl is-active muros-worker.service || true
+  /usr/bin/systemctl is-active cast-worker.service || true
   printf 'Verify this host key through your trusted admin channel before enrollment:\n'
   cat "$config/host_key.pub"
   ssh-keygen -lf "$config/host_key.pub"
@@ -272,7 +272,7 @@ status() {
 
 case ${1:-} in
   plan)
-    [[ $# == 4 ]] || die 'Usage: muros-worker-setup plan PUBLIC_KEY_FILE LOCAL_IPV4 PORT > plan.json'
+    [[ $# == 4 ]] || die 'Usage: cast-worker-setup plan PUBLIC_KEY_FILE LOCAL_IPV4 PORT > plan.json'
     plain "$2"
     ssh-keygen -lf "$2" >/dev/null
     [[ $(awk 'NF && $1 !~ /^#/ {n++} END {print n+0}' "$2") == 1 ]] || die 'Provide exactly one controller public key.'
@@ -284,5 +284,5 @@ case ${1:-} in
   apply) [[ $# -ge 2 ]] || die 'Apply requires a reviewed plan.'; shift; apply "$@" ;;
   rollback) shift; rollback "$@" ;;
   status) [[ $# == 1 ]] || die 'Status takes no arguments.'; status ;;
-  *) die 'Usage: muros-worker-setup {plan|apply|status|rollback}' ;;
+  *) die 'Usage: cast-worker-setup {plan|apply|status|rollback}' ;;
 esac

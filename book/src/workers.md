@@ -1,12 +1,12 @@
 # Worker enrollment and execution evidence
 
-Workers serve Nix's daemon protocol over SSH. They do not run a Muros agent.
+Workers serve Nix's daemon protocol over SSH. They do not run a Cast agent.
 Register only machines the operator has authorized to execute builds. Scanning a
 host key or checking store connectivity does not authorize or verify execution.
 
 ## Fixed SSH session policy
 
-The `muros-worker-session` package is an SSH forced-command entrypoint, not a
+The `cast-worker-session` package is an SSH forced-command entrypoint, not a
 background service. It permits the ordinary Nix daemon protocol, a profile query
 and a one-core probe session. It rejects arbitrary commands and starts the
 standard Nix stdio daemon with explicit local-only execution settings before
@@ -16,7 +16,7 @@ settings are not rewritten. Compiler cores are hints, not CPU quotas.
 On NixOS, explicitly import `nixosModules.worker` and review:
 
 ```nix
-services.muros-worker = {
+services.cast-worker = {
   enable = true;
   acknowledgeTrustedAccess = true;
   authorizedKeys = [ "ssh-ed25519 CONTROLLER_PUBLIC_KEY" ];
@@ -28,8 +28,8 @@ services.muros-worker = {
 
 `jobs.enable = true` also lets the worker run [Lua jobs](recipes.md#jobs). The
 session then accepts one more operation, which starts a transient
-`muros-job-*.service` through `systemd-run`. A polkit rule allows the worker
-account to start only units with that prefix. The unit runs the `muros-step`
+`cast-job-*.service` through `systemd-run`. A polkit rule allows the worker
+account to start only units with that prefix. The unit runs the `cast-step`
 store path the server copied, as a `DynamicUser` with `PrivateTmp`,
 `ProtectSystem=strict`, `ProtectHome`, `NoNewPrivileges`, `PrivateDevices` and
 `jobs.memoryMax` (default `8G`) and `jobs.tasksMax` (default 4096). The SSH
@@ -41,13 +41,13 @@ reports these ceilings and its `jobs.features`, so the server sends a job only
 to workers whose ceilings fit it and says which ceiling refused it otherwise.
 
 Before a worker gets its first job, the server probes it: it starts a job unit
-that only reports the UID it runs as, its `muros-step` version and the native
+that only reports the UID it runs as, its `cast-step` version and the native
 system it runs on, and the worker is used for jobs only if
 that UID is a `DynamicUser`, the version is the server's and the system is the
 worker's own. A failed probe is retried after ten minutes.
-`muros builder probe-jobs NAME` probes at once, and
+`cast builder probe-jobs NAME` probes at once, and
 `GET /api/v1/builders/{name}/policy` shows the result. A worker runs as many
-jobs at once as its Nix `jobs` count, or `muros builder policy NAME --slots N`.
+jobs at once as its Nix `jobs` count, or `cast builder policy NAME --slots N`.
 Jobs wait while every suitable worker is busy, and queued jobs of different runs
 take turns. A job whose worker failed it for an infrastructure reason, such as
 a dropped SSH session, runs once more, on another worker when one fits.
@@ -58,47 +58,47 @@ never run untrusted changes, `--label` values must cover a job's `labels` and
 the operator allows. Every ten minutes the worker deletes [job
 caches](recipes.md#jobs) unused for `jobs.cacheAge` (default `14d`), then the
 least recently used ones until all fit in `jobs.cacheSize` (default `50G`).
-`muros builder inspect NAME` shows the result of the last pass under `caches`:
+`cast builder inspect NAME` shows the result of the last pass under `caches`:
 its size, entries, limits and what it evicted. A job runs only on a worker
 whose native system is the job's `system`, even if the worker can also build
 that system under emulation; emulated job systems are not supported.
 
-The server runs its own `muros-step` on workers of its own system. Workers of
-another system need a `muros-step` built from the same muros for that system,
+The server runs its own `cast-step` on workers of its own system. Workers of
+another system need a `cast-step` built from the same cast for that system,
 such as the static package:
 
 ```nix
-services.murosd.stepPackages.aarch64-linux = muros.packages.aarch64-linux.muros-static;
+services.castd.stepPackages.aarch64-linux = cast.packages.aarch64-linux.cast-static;
 ```
 
-This sets `jobs.muros-step.aarch64-linux` in the server's TOML. The job probe
-checks that the worker's `muros-step` has the server's version and runs as the
+This sets `jobs.cast-step.aarch64-linux` in the server's TOML. The job probe
+checks that the worker's `cast-step` has the server's version and runs as the
 worker's native system.
 
 Activation is a separate administrator operation. The dedicated account defaults
-to `muros-worker`; register that username in Muros. No emulator is installed by
+to `cast-worker`; register that username in Cast. No emulator is installed by
 default. The explicit emulation option affects the host kernel's binfmt setup.
 Other distributions can use the preparation package below. An unrestricted
 `nix-daemon --stdio` SSH account alone does not satisfy this execution policy.
 
 ## Ordinary Linux preparation
 
-`muros-worker-setup` prepares an existing multi-user Nix installation on systemd
+`cast-worker-setup` prepares an existing multi-user Nix installation on systemd
 Linux. It requires an active `nix-daemon.service`, a regular root-owned
 `/etc/nix/nix.conf`, and the distribution's OpenSSH server and account tools.
 It does not install Nix, replace the OS, support single-user Nix, or configure
 macOS. Use the NixOS module instead when the host is NixOS.
 
-The package creates a dedicated `muros-worker` account and a separate standard
-OpenSSH listener. There is no resident Muros worker agent. Select an IPv4 address
+The package creates a dedicated `cast-worker` account and a separate standard
+OpenSSH listener. There is no resident Cast worker agent. Select an IPv4 address
 already assigned to the worker and an unused port between 1024 and 65535; wildcard
 listening is refused. The administrator's SSH configuration remains unchanged.
 
 Run these commands on the explicitly selected worker, substituting its address:
 
 ```sh
-nix build .#muros-worker-setup
-setup="$(readlink -f result)/bin/muros-worker-setup"
+nix build .#cast-worker-setup
+setup="$(readlink -f result)/bin/cast-worker-setup"
 sudo "$setup" plan controller.pub 10.0.0.12 2222 > worker-plan.json
 cat worker-plan.json
 sudo "$setup" apply worker-plan.json \
@@ -115,13 +115,13 @@ interruption is inappropriate. Merely building the package changes no services.
 
 Apply retains the package with a GC root, generates a private SSH host key outside
 the Nix store, and prints the public key and fingerprint. Verify these through your
-trusted administrative channel before registering `ADDRESS:PORT` with Muros.
+trusted administrative channel before registering `ADDRESS:PORT` with Cast.
 No firewall rule, global builder/core setting, QEMU registration or application
 activation is changed. Networking/firewall access is a separate operator action.
 Registration, probing and enabling still follow the steps below.
 
 Defaults are one compiler-core hint and one per-session Nix job. A deployment flake
-can build `muros.lib.mkWorkerSetup { inherit pkgs; cores = 4; maxJobs = 2; }` for a
+can build `cast.lib.mkWorkerSetup { inherit pkgs; cores = 4; maxJobs = 2; }` for a
 reviewed alternative. These settings are in the immutable session profile; they
 are not a host-wide CPU quota or a total across every SSH connection.
 
@@ -134,7 +134,7 @@ sudo "$setup" rollback \
 
 It stops worker SSH sessions, restores the saved Nix configuration, restarts Nix,
 and removes only the managed listener, dedicated account and package GC root.
-The audit backup remains under `/var/lib/muros-worker.rolled-back-*`; store paths
+The audit backup remains under `/var/lib/cast-worker.rolled-back-*`; store paths
 are not garbage-collected. Changed managed files, ownership/permissions, account
 records or Nix configuration cause refusal rather than overwriting operator work.
 An interrupted setup preserves its journal and backups for inspection and rollback;
@@ -148,22 +148,22 @@ availability is not a claim of acceptance on all systemd distributions or versio
 ## Register, probe, enable
 
 Configure `build.ssh-key-file` and `build.probe-expression` on the coordinator.
-The NixOS service module supplies the pinned `muros-probe` expression package.
+The NixOS service module supplies the pinned `cast-probe` expression package.
 Other installations must supply the same expression explicitly; an arbitrary
 user-provided expression is not an equivalent execution test. Builds reach
 workers through the coordinator's nix-daemon, so on a coordinator outside NixOS
 set `NIX_SSHOPTS` (batch mode, strict host keys, only the given identity) on the
-nix-daemon service rather than on murosd; the NixOS module does this for you.
+nix-daemon service rather than on castd; the NixOS module does this for you.
 
 ```sh
-muros builder add remote --address builder.example.org \
-  --user muros-worker --systems x86_64-linux --host-key 'ssh-ed25519 VERIFIED_KEY'
-muros builder check remote
-muros builder inspect remote
-muros builder probe remote --system x86_64-linux
-muros builder capabilities remote
-muros builder add remote --address builder.example.org --jobs 4 \
-  --user muros-worker --systems x86_64-linux --host-key 'ssh-ed25519 VERIFIED_KEY' --enabled
+cast builder add remote --address builder.example.org \
+  --user cast-worker --systems x86_64-linux --host-key 'ssh-ed25519 VERIFIED_KEY'
+cast builder check remote
+cast builder inspect remote
+cast builder probe remote --system x86_64-linux
+cast builder capabilities remote
+cast builder add remote --address builder.example.org --jobs 4 \
+  --user cast-worker --systems x86_64-linux --host-key 'ssh-ed25519 VERIFIED_KEY' --enabled
 ```
 
 `add` replaces the entire definition, including system assignments. Preserve all
@@ -179,7 +179,7 @@ Substitution/reuse can still succeed without a worker when no execution is neede
 
 ## What the evidence proves
 
-`muros builder inspect NAME` reads the pinned worker's profile and host inventory
+`cast builder inspect NAME` reads the pinned worker's profile and host inventory
 without building, probing, enabling or changing anything on that worker. It uses
 the administrator-only `POST /api/v1/builders/NAME/inspect` endpoint. Inspection
 does not create or refresh a capability proof. Older worker packages that lack
@@ -196,7 +196,7 @@ Memory fields are null where `/proc/meminfo` does not expose those measurements.
 Resource values are a **host-visible snapshot, not a build allocation**. Processor
 availability is what the inspection process observes, while memory and disk values
 may be host-wide and do not measure all cgroup limits, quotas or reserved capacity.
-They change with other work and do not authorize Muros to consume those resources.
+They change with other work and do not authorize Cast to consume those resources.
 No automatic resource tuning or scheduling admission is based on this snapshot.
 
 The server first checks the pinned worker session's profile and protocol trust.
@@ -229,14 +229,14 @@ that the next build will succeed. Re-probe after changing the worker environment
 
 ### Portable Linux preparation
 
-On a supported systemd Linux worker already prepared by `muros-worker-setup`,
-the separate `muros-worker-emulation` package provides opt-in preparation.
+On a supported systemd Linux worker already prepared by `cast-worker-setup`,
+the separate `cast-worker-emulation` package provides opt-in preparation.
 Native setup does not depend on or install this package. On NixOS use the module's
 `emulatedSystems` option instead.
 
 ```sh
-nix build .#muros-worker-emulation
-emulation="$(readlink -f result)/bin/muros-worker-emulation"
+nix build .#cast-worker-emulation
+emulation="$(readlink -f result)/bin/cast-worker-emulation"
 sudo "$emulation" plan aarch64-linux > emulation-plan.json
 cat emulation-plan.json
 sudo "$emulation" apply emulation-plan.json \
@@ -255,7 +255,7 @@ conflicts. Resolve conflicts yourself rather than removing other tools' handlers
 
 The package pins static QEMU interpreters with `PF` registrations: `P` preserves
 the original argument zero and `F` keeps the interpreter available in build
-namespaces. A dedicated boot unit adds only Muros-owned handlers after the
+namespaces. A dedicated boot unit adds only Cast-owned handlers after the
 distribution's binfmt service. It never resets the shared registry or restarts
 `systemd-binfmt`. The package receives a GC root, and a managed additive Nix
 include enables the selected execution platforms without replacing existing ones.
@@ -278,7 +278,7 @@ Rollback refuses changed owned files or kernel handlers, restores the exact
 previous Nix configuration and removes only the emulation unit, owned handlers,
 configuration and GC root. Unrelated binfmt registrations and administrator SSH
 remain untouched. Shared binfmt mounts/kernel modules are left available; audit
-backups remain in `/var/lib/muros-worker-emulation.rolled-back-*`. Interrupted
+backups remain in `/var/lib/cast-worker-emulation.rolled-back-*`. Interrupted
 setup retains its journal for inspection and rollback, not broad cleanup.
 After correcting a service failure, retry rollback with the same package; its
 journal retains pending listener restoration and already-removed owned files.
@@ -297,7 +297,7 @@ an architecture does not install QEMU or alter kernel registration. Register the
 additional system, retaining existing assignments, then explicitly test it:
 
 ```sh
-muros builder probe remote --system aarch64-linux --emulated-on x86_64-linux
+cast builder probe remote --system aarch64-linux --emulated-on x86_64-linux
 ```
 
 This executes target Bash in the worker's Nix environment. It is not a universal
@@ -312,7 +312,7 @@ for the result by default; `--no-wait` returns the queued generation immediately
 Interrupting the waiting CLI does not cancel durable work. Use:
 
 ```sh
-muros builder cancel-probe remote --system x86_64-linux
+cast builder cancel-probe remote --system x86_64-linux
 ```
 
 A new probe withdraws the old capability until the new generation succeeds.
@@ -341,9 +341,9 @@ authentication failure and build timeouts do not gain an automatic retry.
 ## Per-attempt execution observations
 
 ```sh
-muros job attempts JOB_ID
-muros job observations ATTEMPT_ID --limit 1000
-muros job observations ATTEMPT_ID --after LAST_SEQUENCE --limit 1000
+cast job attempts JOB_ID
+cast job observations ATTEMPT_ID --limit 1000
+cast job observations ATTEMPT_ID --after LAST_SEQUENCE --limit 1000
 ```
 
 Attempt history includes the log generation, preparation/running/terminal state,

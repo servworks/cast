@@ -209,7 +209,7 @@ async fn resolve_inner(state: &AppState, repository: &repo::Model) -> Result<Res
             Ok((config, file)) => {
                 record.resolved = Some(config.snapshot()?);
                 record.source = if file {
-                    ".muros.lua"
+                    ".cast.lua"
                 } else if record.config != RepoConfig::default().snapshot()? {
                     "UI"
                 } else {
@@ -244,7 +244,7 @@ pub fn configuration_file(worktree: &std::path::Path) -> Result<bool> {
         Ok(meta) => {
             ensure!(
                 meta.is_file(),
-                ".muros.lua must be a regular file, not a symlink"
+                ".cast.lua must be a regular file, not a symlink"
             );
             Ok(true)
         }
@@ -337,7 +337,7 @@ pub fn inputs(
     for name in provided.keys() {
         ensure!(
             declared.iter().any(|input| &input.name == name),
-            "input {name} is not declared with muros.input"
+            "input {name} is not declared with cast.input"
         );
     }
     let mut resolved = BTreeMap::new();

@@ -28,9 +28,9 @@ pub enum Phase {
 pub fn marker(name: &str, phase: Phase, millis: u64) -> String {
     let seconds = millis as f64 / 1000.0;
     match phase {
-        Phase::Begin => format!("[muros: begin {name}]\n"),
-        Phase::End => format!("[muros: end {name} after {seconds:.1}s]\n"),
-        Phase::Failed => format!("[muros: failed {name} after {seconds:.1}s]\n"),
+        Phase::Begin => format!("[cast: begin {name}]\n"),
+        Phase::End => format!("[cast: end {name} after {seconds:.1}s]\n"),
+        Phase::Failed => format!("[cast: failed {name} after {seconds:.1}s]\n"),
     }
 }
 
@@ -104,7 +104,7 @@ pub struct Input {
 impl Input {
     pub fn directory(&self) -> Result<std::path::PathBuf> {
         crate::server::core::repo_config::validate_recipe_name(&self.job)?;
-        let mut path = std::path::Path::new(".muros/needs").join(&self.job);
+        let mut path = std::path::Path::new(".cast/needs").join(&self.job);
         if let Some(name) = &self.artifact {
             crate::server::core::artifacts::validate_name(name)?;
             path.push(name);
@@ -285,7 +285,7 @@ mod tests {
         let spec = Frame::Spec {
             version: VERSION,
             job: "test".into(),
-            environment: "/nix/store/00000000000000000000000000000000-muros-env-test".into(),
+            environment: "/nix/store/00000000000000000000000000000000-cast-env-test".into(),
             timeout_seconds: 60,
             inputs: Vec::new(),
             artifacts: Vec::new(),

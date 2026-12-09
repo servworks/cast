@@ -19,8 +19,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use muros::server::{
+use cast::server::{
     AppState,
     api::router,
     config::{Config, Oidc},
@@ -29,6 +28,7 @@ use muros::server::{
         entities::{oidc_login, web_session},
     },
 };
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use p256::{elliptic_curve::sec1::ToEncodedPoint, pkcs8::EncodePrivateKey};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set, sea_query::Expr,
@@ -114,7 +114,7 @@ async fn authorize(
     State(provider): State<Provider>,
     Query(input): Query<HashMap<String, String>>,
 ) -> Redirect {
-    assert_eq!(input["client_id"], "muros");
+    assert_eq!(input["client_id"], "cast");
     assert_eq!(input["response_type"], "code");
     assert_eq!(input["redirect_uri"], "http://localhost:8090/auth/callback");
     assert_eq!(input["code_challenge_method"], "S256");
@@ -148,12 +148,12 @@ async fn token(
         return Redirect::to("/redirected").into_response();
     }
     if behavior.post_auth {
-        assert_eq!(input["client_id"], "muros");
+        assert_eq!(input["client_id"], "cast");
         assert_eq!(input["client_secret"], "test-client-secret");
     } else {
         assert_eq!(
             headers["authorization"],
-            format!("Basic {}", STANDARD.encode("muros:test-client-secret"))
+            format!("Basic {}", STANDARD.encode("cast:test-client-secret"))
         );
     }
     assert_eq!(input["grant_type"], "authorization_code");
@@ -165,7 +165,7 @@ async fn token(
         challenge
     );
     let now = database::now() / 1000;
-    let mut claims = json!({"iss":provider.issuer, "aud":"muros", "sub":"stable-user-id", "iat":now, "exp":now+600,
+    let mut claims = json!({"iss":provider.issuer, "aud":"cast", "sub":"stable-user-id", "iat":now, "exp":now+600,
         "nonce":nonce, "preferred_username":"Alice", "build_role":["users","admin"],
         "at_hash":half_hash("test-access-token"), "c_hash":half_hash(code)});
     for (name, value) in &behavior.claims {
@@ -241,7 +241,7 @@ async fn fixture() -> Result<Fixture> {
         "sqlite://{}?mode=rwc",
         root.path().join("oidc.db").display()
     );
-    if let Ok(base) = std::env::var("MUROS_TEST_OIDC_POSTGRES") {
+    if let Ok(base) = std::env::var("CAST_TEST_OIDC_POSTGRES") {
         use sea_orm::{ConnectionTrait, Database, Statement};
         let db = Database::connect(&base).await?;
         let schema = format!("oidc_test_{}", uuid::Uuid::new_v4().simple());
@@ -258,7 +258,7 @@ async fn fixture() -> Result<Fixture> {
     }
     config.auth.oidc = Some(Oidc {
         issuer: provider.issuer.clone(),
-        client_id: "muros".into(),
+        client_id: "cast".into(),
         client_secret_file: path,
         admin_claim: "build_role".into(),
         admin_value: "admin".into(),
@@ -315,7 +315,7 @@ async fn login(state: &AppState, cookies: &str) -> Result<Login> {
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.headers()["referrer-policy"], "no-referrer");
-    let cookie = cookie(&response, "muros_login");
+    let cookie = cookie(&response, "cast_login");
     let location = response.headers()["location"].to_str()?.to_owned();
     let url = url::Url::parse(&location)?;
     let state = url
@@ -394,9 +394,9 @@ async fn oidc_pkce_es256_roles_sessions_restart_and_logout() -> Result<()> {
                 .headers()
                 .get_all("set-cookie")
                 .iter()
-                .any(|value| value.to_str().unwrap().contains("muros_login=;"))
+                .any(|value| value.to_str().unwrap().contains("cast_login=;"))
         );
-        let session = cookie(&response, "muros_session");
+        let session = cookie(&response, "cast_session");
         let identity = me(&fixture.state, &session).await?;
         assert_eq!(identity["subject"], "stable-user-id");
         assert_eq!(identity["name"], "Alice");
@@ -515,8 +515,8 @@ async fn oidc_rejects_wrong_claims_signatures_unsigned_tokens_and_provider_error
         ("iss", json!("https://wrong.example")),
         ("aud", json!("other")),
         ("azp", json!("other")),
-        ("aud", json!(["muros", "other"])),
-        ("aud", json!(["muros", "muros"])),
+        ("aud", json!(["cast", "other"])),
+        ("aud", json!(["cast", "cast"])),
         ("nonce", json!("wrong")),
         ("nonce", Value::Null),
         ("exp", json!(0)),
@@ -662,7 +662,7 @@ async fn a_real_login_succeeds_during_a_flood_from_another_address() -> Result<(
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let flow = Login {
-        cookie: cookie(&response, "muros_login"),
+        cookie: cookie(&response, "cast_login"),
         location: response.headers()["location"].to_str()?.to_owned(),
         state: String::new(),
     };
@@ -672,7 +672,7 @@ async fn a_real_login_succeeds_during_a_flood_from_another_address() -> Result<(
         .oneshot(behind_proxy(&path, &flow.cookie, "203.0.113.5"))
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    let identity = me(&fixture.state, &cookie(&response, "muros_session")).await?;
+    let identity = me(&fixture.state, &cookie(&response, "cast_session")).await?;
     assert_eq!(identity["subject"], "stable-user-id", "{identity}");
     Ok(())
 }
@@ -715,7 +715,7 @@ async fn oidc_bounds_inflight_logins_and_uses_secure_browser_state_cookies() -> 
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let cookie = response.headers()["set-cookie"].to_str()?;
     assert!(
-        cookie.starts_with("__Host-muros_login=")
+        cookie.starts_with("__Host-cast_login=")
             && cookie.contains("Secure")
             && cookie.contains("HttpOnly")
             && cookie.contains("SameSite=Lax")
@@ -759,7 +759,7 @@ async fn oidc_roles_are_exact_and_reauthentication_rotates_the_session() -> Resu
         let path = authorize_login(&flow).await?;
         let response = callback(&fixture.state, &flow, &path).await?;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        let session = cookie(&response, "muros_session");
+        let session = cookie(&response, "cast_session");
         assert_ne!(session, previous);
         let identity = me(&fixture.state, &session).await?;
         assert_eq!(identity["admin"], admin);

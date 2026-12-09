@@ -1,9 +1,9 @@
 # Project status
 
-Muros evaluates Nix flakes and `.muros.lua` recipes, builds them on enrolled
-Nix workers over SSH, runs CI jobs on those workers, publishes results to attic
+Cast evaluates Nix flakes and `.cast.lua` recipes, builds them on enrolled
+Nix workers over SSH, runs CI jobs on those workers, publishes results to bank
 with deployment pins, and serves a web UI, an HTTP API and a CLI. Forges are
-reached only through the generic integration API, with `muros-forge` as the
+reached only through the generic integration API, with `cast-forge` as the
 reference integration for Gitea and GitHub.
 
 Implemented and covered by unit, integration and NixOS VM tests:
@@ -16,18 +16,18 @@ Implemented and covered by unit, integration and NixOS VM tests:
   and caches isolated per repository;
 - retention of old runs, orphaned logs and old feed events;
 - OIDC and trusted-proxy sign-in, scoped tokens and integration tokens;
-- CI jobs (`muros.job`) in Nix-built environments, run as throwaway
+- CI jobs (`cast.job`) in Nix-built environments, run as throwaway
   `DynamicUser` units: shell scripts or Lua `run` functions with the `step`
   API, `needs` between jobs and recipes, `when`, `optional`, artifacts,
   outputs, encrypted secrets for trusted workers, and `step.emit`;
-- schedules (`muros.schedule`), manual inputs (`muros.input`) and dispatch;
-- the event feed and `muros-forge`: webhooks to triggers, the feed to
+- schedules (`cast.schedule`), manual inputs (`cast.input`) and dispatch;
+- the event feed and `cast-forge`: webhooks to triggers, the feed to
   aggregate and per-job commit statuses, and release emits;
-- change runs (pull requests) with trust decided by Muros from the ref, base
+- change runs (pull requests) with trust decided by Cast from the ref, base
   branch configuration for untrusted changes, and pull request triggers and
-  comments in `muros-forge`.
+  comments in `cast-forge`.
 
-`muros exec` runs a job locally with the same runtime.
+`cast exec` runs a job locally with the same runtime.
 
 Job caches follow the poisoning rule: a ref writes only its own caches.
 

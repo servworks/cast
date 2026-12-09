@@ -24,7 +24,7 @@ pub fn default_path() -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .context("set XDG_CONFIG_HOME, HOME, or --config")?;
-    Ok(root.join("muros/config.toml"))
+    Ok(root.join("cast/config.toml"))
 }
 
 impl Config {
@@ -62,7 +62,7 @@ impl Config {
     pub fn selected(&self, name: Option<&str>) -> Result<&Server> {
         let name = name
             .or(self.default_server.as_deref())
-            .context("no default server; run muros login")?;
+            .context("no default server; run cast login")?;
         self.servers
             .get(name)
             .with_context(|| format!("unknown server {name}"))
@@ -157,14 +157,14 @@ mod tests {
         let mut config = Config::default();
         config.servers.insert(
             "test".into(),
-            Server::new("https://example.org/muros".parse()?, Some("secret".into()))?,
+            Server::new("https://example.org/cast".parse()?, Some("secret".into()))?,
         );
         config.default_server = Some("test".into());
         config.save(&path)?;
         let loaded = Config::load(&path)?;
         assert_eq!(
             loaded.selected(None)?.url.as_str(),
-            "https://example.org/muros/"
+            "https://example.org/cast/"
         );
         assert_eq!(loaded.selected(None)?.token.as_deref(), Some("secret"));
         assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
@@ -199,10 +199,10 @@ mod transport_tests {
     fn saving_through_a_symlink_keeps_the_link_and_private_directories() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir()?;
-        let target = root.path().join("dotfiles/muros.toml");
+        let target = root.path().join("dotfiles/cast.toml");
         std::fs::create_dir_all(target.parent().unwrap())?;
         std::fs::write(&target, "")?;
-        let link = root.path().join("config/muros/config.toml");
+        let link = root.path().join("config/cast/config.toml");
         std::fs::create_dir_all(link.parent().unwrap())?;
         std::os::unix::fs::symlink(&target, &link)?;
         let config = Config {

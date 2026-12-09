@@ -115,7 +115,7 @@ pub async fn resolve(
                 capture
                     .append(
                         format!(
-                            "[muros: {}inputs not locked by the repository were locked to their newest revisions for this run]\n",
+                            "[cast: {}inputs not locked by the repository were locked to their newest revisions for this run]\n",
                             name.as_ref().map(|name| format!("recipe {name}: ")).unwrap_or_default()
                         )
                         .into_bytes(),

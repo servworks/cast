@@ -5,28 +5,28 @@ let
   fixture = pkgs.writeText "reuse-flake.nix" ''
     { outputs = { self }: { checks.${system} = {
       good = builtins.derivation {
-        name = "muros-reuse-good"; system = "${system}";
+        name = "cast-reuse-good"; system = "${system}";
         builder = "/bin/sh"; args = [ "-c" "echo good > $out" ];
       };
       zfail = builtins.derivation {
-        name = "muros-reuse-fail"; system = "${system}"; revision = self.rev;
+        name = "cast-reuse-fail"; system = "${system}"; revision = self.rev;
         builder = "/bin/sh"; args = [ "-c" "echo deterministic-failure-body >&2; exit 9" ];
         outputHashMode = "flat"; outputHashAlgo = "sha256";
         outputHash = "${builtins.hashString "sha256" "recovered\n"}";
       };
     }; }; }
   '';
-  record = pkgs.writeShellScript "muros-reuse-post" ''
+  record = pkgs.writeShellScript "cast-reuse-post" ''
     printf '%s:%s\n' "$CI_ATTR" "$CI_BRANCH" >> post-builds
   '';
   quietFixture = pkgs.writeText "quiet-flake.nix" ''
     { outputs = { self }: { checks.${system}.quiet = builtins.derivation {
-      name = "muros-quiet-timeout"; system = "${system}";
+      name = "cast-quiet-timeout"; system = "${system}";
       builder = "/bin/sh"; args = [ "-c" "echo quiet-body >&2; while :; do :; done" ];
     }; }; }
   '';
 in pkgs.testers.runNixOSTest {
-  name = "muros-reuse";
+  name = "cast-reuse";
   nodes = {
     builder = { ... }: {
       imports = [ (import ./worker-node.nix { inherit keys; maxJobs = 1; }) ];
@@ -39,7 +39,7 @@ in pkgs.testers.runNixOSTest {
         preStart = ''
           mkdir -p /srv/git/project; cd /srv/git/project
           git init -b main; git config user.name fixture; git config user.email fixture@example.org
-          cp ${fixture} flake.nix; echo 'muros.branches = { "feature/*" }; muros.recipe { name = "checks" }' > .muros.lua
+          cp ${fixture} flake.nix; echo 'cast.branches = { "feature/*" }; cast.recipe { name = "checks" }' > .cast.lua
           git add .; git commit -m 'test:failure reuse fixture'
           cp ${quietFixture} /srv/git/quiet-flake.nix
           chmod -R a+rX /srv/git
@@ -51,17 +51,17 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.murosd = {
+      services.castd = {
         enable = true; inherit package; database.createLocally = true;
-        credentials = { token-secret = "/var/lib/muros-token"; builder-key = "/var/lib/muros-ssh"; };
+        credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
-          build = { max-concurrent = 1; max-silent-time = "5s"; log-cap = "4KiB"; ssh-key-file = "/run/credentials/murosd.service/builder-key"; post-build = [ [ "${record}" ] ]; };
-          token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+          build = { max-concurrent = 1; max-silent-time = "5s"; log-cap = "4KiB"; ssh-key-file = "/run/credentials/castd.service/builder-key"; post-build = [ [ "${record}" ] ]; };
+          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
         };
       };
-      systemd.tmpfiles.rules = [ "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901" "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}" ];
+      systemd.tmpfiles.rules = [ "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901" "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}" ];
       nix.settings.substituters = pkgs.lib.mkForce [ ];
       environment.systemPackages = [ package pkgs.jq ];
       virtualisation.memorySize = 1536;
@@ -73,10 +73,10 @@ in pkgs.testers.runNixOSTest {
     start_all()
     builder.wait_for_unit("git-fixture.service")
     builder.wait_for_unit("sshd.service")
-    server.wait_for_unit("murosd.service")
-    server.succeed("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n[database]\\nurl = "postgresql:///murosd?host=/run/postgresql&user=murosd"\\n' > /var/lib/murosd/adm.toml""")
-    token = server.succeed("sudo -u murosd muros admin -f /var/lib/murosd/adm.toml make-token --sub test --admin '*/*'").strip()
+    server.wait_for_unit("castd.service")
+    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n[database]\\nurl = "postgresql:///castd?host=/run/postgresql&user=castd"\\n' > /var/lib/castd/adm.toml""")
+    token = server.succeed("sudo -u castd cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
 
     def api(method, path, body=None):
         server.succeed("printf %s " + shlex.quote(json.dumps(body)) + " > /tmp/request.json")
@@ -101,7 +101,7 @@ in pkgs.testers.runNixOSTest {
     assert good["status"] == "succeeded" and failed["status"] == "failed", (good, failed)
     assert failed["attempts"] == 1 and failed["reused_from"] is None and failed["publications"] == [], failed
     assert "deterministic-failure-body" in captured(failed)
-    original_roots = server.succeed("find /nix/var/nix/gcroots/per-user/muros/latest -type l -printf '%l\\n'")
+    original_roots = server.succeed("find /nix/var/nix/gcroots/per-user/cast/latest -type l -printf '%l\\n'")
     assert len(original_roots.splitlines()) == 1, original_roots
 
     reused = []
@@ -120,10 +120,10 @@ in pkgs.testers.runNixOSTest {
         assert len(text.encode()) < 4300, text
         server.succeed(f"curl -fsSN --max-time 10 http://127.0.0.1:8090/api/v1/jobs/{replay['id']}/log/stream | grep 'event: done'")
         reused.append((parent, cached, replay))
-    assert server.succeed("find /nix/var/nix/gcroots/per-user/muros/latest -type l -printf '%l\\n'") == original_roots
-    server.succeed("! grep zfail /var/lib/murosd/post-builds")
-    server.succeed("systemctl kill --kill-whom=all --signal=KILL murosd.service")
-    server.wait_until_succeeds("systemctl is-active murosd.service", timeout=30)
+    assert server.succeed("find /nix/var/nix/gcroots/per-user/cast/latest -type l -printf '%l\\n'") == original_roots
+    server.succeed("! grep zfail /var/lib/castd/post-builds")
+    server.succeed("systemctl kill --kill-whom=all --signal=KILL castd.service")
+    server.wait_until_succeeds("systemctl is-active castd.service", timeout=30)
     server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/health", timeout=15)
     parent, sibling, replay = reused[0]
     assert next(j for j in api("GET", f"runs/{parent['id']}/jobs") if j["id"] == replay["id"]) == replay
@@ -134,7 +134,7 @@ in pkgs.testers.runNixOSTest {
     assert retried["attempts"] == 1 and retried["reused_from"] is None, retried
     assert "reusing failed result" not in captured(retried)
     assert "deterministic-failure-body" in captured(retried)
-    server.succeed(f"sudo -u postgres psql -tA murosd -c \"SELECT reuse_failures FROM run_policy WHERE id='{parent['id']}'\" | grep '^f$'")
+    server.succeed(f"sudo -u postgres psql -tA castd -c \"SELECT reuse_failures FROM run_policy WHERE id='{parent['id']}'\" | grep '^f$'")
     api("POST", f"runs/{main['id']}/restart")
     _, _, restarted = completed("main")
     assert restarted["id"] != failed["id"] and restarted["attempts"] == 1 and restarted["reused_from"] is None, restarted
@@ -147,9 +147,9 @@ in pkgs.testers.runNixOSTest {
     revision, _, changed = completed("feature/revision")
     assert revision["tree_hash"] == main["tree_hash"] and changed["drv_path"] != failed["drv_path"], (revision, changed)
     assert changed["attempts"] == 1 and changed["reused_from"] is None, changed
-    server.succeed("! grep zfail /var/lib/murosd/post-builds")
-    server.succeed("printf 'recovered\\n' > /tmp/muros-reuse-fail")
-    imported = server.succeed("nix-store --add-fixed sha256 /tmp/muros-reuse-fail").strip()
+    server.succeed("! grep zfail /var/lib/castd/post-builds")
+    server.succeed("printf 'recovered\\n' > /tmp/cast-reuse-fail")
+    imported = server.succeed("nix-store --add-fixed sha256 /tmp/cast-reuse-fail").strip()
     assert imported == failed["outputs"]["out"], (imported, failed)
     machine["enabled"] = False
     api("POST", "builders", machine)
@@ -157,12 +157,12 @@ in pkgs.testers.runNixOSTest {
     _, _, available = completed("feature/available", "succeeded")
     assert available["status"] == "cached" and available["reused_from"] is None and available["builder"] is None, available
     assert available["outputs"] == [imported] and len(available["publications"]) == 1, available
-    server.succeed("grep zfail /var/lib/murosd/post-builds; test ! -s /var/lib/murosd/machines")
-    server.succeed("test -z \"$(find /var/lib/murosd/gcroots /nix/var/nix/gcroots/per-user/muros/runs /nix/var/nix/gcroots/per-user/muros/publish -type l)\"")
+    server.succeed("grep zfail /var/lib/castd/post-builds; test ! -s /var/lib/castd/machines")
+    server.succeed("test -z \"$(find /var/lib/castd/gcroots /nix/var/nix/gcroots/per-user/cast/runs /nix/var/nix/gcroots/per-user/cast/publish -type l)\"")
 
     machine["enabled"] = True
     api("POST", "builders", machine)
-    builder.succeed("mkdir /srv/git/quiet; cd /srv/git/quiet; git init -b main; git config user.name fixture; git config user.email fixture@example.org; cp ../quiet-flake.nix flake.nix; echo 'muros.branches = {\"feature/*\"}; muros.recipe { name = \"checks\" }' > .muros.lua; git add .; git commit -m 'test:quiet build'")
+    builder.succeed("mkdir /srv/git/quiet; cd /srv/git/quiet; git init -b main; git config user.name fixture; git config user.email fixture@example.org; cp ../quiet-flake.nix flake.nix; echo 'cast.branches = {\"feature/*\"}; cast.recipe { name = \"checks\" }' > .cast.lua; git add .; git commit -m 'test:quiet build'")
     quiet_repo = api("POST", "repos", {"owner":"test", "name":"quiet", "url":"git://builder/quiet", "poll_interval":1})
     for branch in ["main", "feature/retry"]:
         if branch != "main":
@@ -172,6 +172,6 @@ in pkgs.testers.runNixOSTest {
         jobs = api("GET", f"runs/{parent['id']}/jobs")
         assert len(jobs) == 1 and jobs[0]["attempts"] == 1 and jobs[0]["reused_from"] is None, jobs
         assert "quiet-body" in captured(jobs[0]) and "reusing failed result" not in captured(jobs[0])
-    print("MUROS_TIMEOUT_NOT_REUSED_OK")
+    print("CAST_TIMEOUT_NOT_REUSED_OK")
   '';
 }

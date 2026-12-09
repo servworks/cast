@@ -1,13 +1,13 @@
 [package]
-name = "muros"
+name = "cast"
 version = "0.1.3"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Remote Nix builder and attic publisher"
+description = "Remote Nix builder and bank publisher"
 
 [[bin]]
-name = "muros"
+name = "cast"
 path = "src/main.rs"
 doc = false
 

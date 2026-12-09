@@ -8,7 +8,7 @@ case "$architecture" in
   aarch64) machine="AArch64" ;;
   *) echo "unsupported ELF target: $architecture" >&2; exit 1 ;;
 esac
-for name in muros; do
+for name in cast; do
   binary="$directory/$name"
   test -x "$binary"
   header=$(readelf -h "$binary")
@@ -28,31 +28,31 @@ done
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-mkdir -p "$fixture/.muros/lua"
-printf '%s\n' "return { attribute = 'checks' }" > "$fixture/.muros/lua/target.lua"
+mkdir -p "$fixture/.cast/lua"
+printf '%s\n' "return { attribute = 'checks' }" > "$fixture/.cast/lua/target.lua"
 printf '%s\n' \
-  'assert(muros.files.changed(".muros.lua"))' \
-  'assert(muros.files.is_file(".muros.lua"))' \
+  'assert(cast.files.changed(".cast.lua"))' \
+  'assert(cast.files.is_file(".cast.lua"))' \
   'assert(os == nil and io == nil)' \
-  'muros.recipe { name = "release", attribute = require("target").attribute }' > "$fixture/.muros.lua"
+  'cast.recipe { name = "release", attribute = require("target").attribute }' > "$fixture/.cast.lua"
 git -C "$fixture" init -q -b main
 git -C "$fixture" add .
 git -C "$fixture" -c user.name=fixture -c user.email=fixture@example.org \
   -c commit.gpgsign=false commit -q -m 'test:static Lua worker'
-"$directory/muros" admin -f /nonexistent-config check-recipes "$fixture" > "$fixture/report.json"
+"$directory/cast" admin -f /nonexistent-config check-recipes "$fixture" > "$fixture/report.json"
 jq -e '.error == null and .plan.recipes[0].name == "release" and .plan.recipes[0].attribute == "checks"' "$fixture/report.json"
 echo "$architecture: isolated upstream Luna worker and module smoke passed"
-mv "$fixture/.muros.lua" "$fixture/muros.lua"
-printf '%s\n' 'attribute = "checks"' > "$fixture/.muros.toml"
-if "$directory/muros" admin -f /nonexistent-config check-recipes "$fixture" > "$fixture/missing.out" 2> "$fixture/missing.err"; then
+mv "$fixture/.cast.lua" "$fixture/cast.lua"
+printf '%s\n' 'attribute = "checks"' > "$fixture/.cast.toml"
+if "$directory/cast" admin -f /nonexistent-config check-recipes "$fixture" > "$fixture/missing.out" 2> "$fixture/missing.err"; then
   echo 'repository without flake or recipe unexpectedly accepted' >&2
   exit 1
 fi
-grep -q 'repository needs a root flake.nix or .muros.lua' "$fixture/missing.err"
+grep -q 'repository needs a root flake.nix or .cast.lua' "$fixture/missing.err"
 printf '%s\n' '{ outputs = _: {}; }' > "$fixture/flake.nix"
-"$directory/muros" admin -f /nonexistent-config check-recipes "$fixture" > "$fixture/report.json"
+"$directory/cast" admin -f /nonexistent-config check-recipes "$fixture" > "$fixture/report.json"
 jq -e '.error == null and .plan.flake_dir == "." and .plan.discovery == ["packages", "checks"] and (.plan | has("attribute") or has("recipes") | not)' "$fixture/report.json"
-if "$directory/muros" admin import-nixbot --help >/dev/null 2>&1; then
+if "$directory/cast" admin import-nixbot --help >/dev/null 2>&1; then
   echo 'retired administrative command unexpectedly accepted' >&2
   exit 1
 fi

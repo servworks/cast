@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     time::Duration,
 };
@@ -119,7 +119,7 @@ pub async fn enqueue(
     outputs: BTreeMap<String, String>,
     cached: bool,
 ) -> Result<bool> {
-    let publishing = state.config.publish.attic_endpoint.is_some();
+    let publishing = state.config.publish.bank_endpoint.is_some();
     if (!publishing && state.config.build.post_build.is_empty())
         || target
             .attr
@@ -240,7 +240,7 @@ async fn seed_pin_owners(state: &AppState) -> Result<()> {
     let Some(endpoint) = config
         .pin_endpoint
         .as_ref()
-        .or(config.attic_endpoint.as_ref())
+        .or(config.bank_endpoint.as_ref())
     else {
         return Ok(());
     };
@@ -499,6 +499,71 @@ fn backoff(attempt: i32) -> i64 {
     (5000_i64 << attempt.saturating_sub(1).clamp(0, 10)).min(3_600_000)
 }
 
+const MAX_MISSING_OUTPUT_REQUEUES: usize = 3;
+const MISSING_OUTPUT_REQUEUE_NOTE: &str = "output missing from local store; re-queued job";
+
+async fn requeue_missing_outputs(state: &AppState, queued: &publish_queue::Model) -> Result<bool> {
+    let Some(payload) = publish_payload::Entity::find_by_id(&queued.id)
+        .one(&state.db)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let snapshot: Snapshot = serde_json::from_value(payload.snapshot)?;
+    if cancelled(state, queued, &snapshot).await? {
+        finish(state, queued, &snapshot, true).await?;
+        return Ok(true);
+    }
+    let _control = state.run_control.lock().await;
+    let tx = state.db.begin().await?;
+    let Some(current_job) = job::Entity::find_by_id(&queued.job_id).one(&tx).await? else {
+        return Ok(false);
+    };
+    if current_job.status != "building"
+        || current_job.log_id.as_deref() != Some(&snapshot.generation)
+    {
+        return Ok(false);
+    }
+    let prior_requeues = publish_queue::Entity::find()
+        .filter(publish_queue::Column::JobId.eq(&queued.job_id))
+        .filter(publish_queue::Column::LastError.eq(MISSING_OUTPUT_REQUEUE_NOTE))
+        .all(&tx)
+        .await?
+        .len();
+    if prior_requeues >= MAX_MISSING_OUTPUT_REQUEUES {
+        return Ok(false);
+    }
+    publish_queue::Entity::update_many()
+        .col_expr(publish_queue::Column::Status, Expr::value("cancelled"))
+        .col_expr(
+            publish_queue::Column::LastError,
+            Expr::value(MISSING_OUTPUT_REQUEUE_NOTE),
+        )
+        .filter(publish_queue::Column::Id.eq(&queued.id))
+        .filter(publish_queue::Column::Status.is_in(PENDING))
+        .exec(&tx)
+        .await?;
+    let updated = job::Entity::update_many()
+        .col_expr(job::Column::Status, Expr::value("queued"))
+        .col_expr(job::Column::StartedAt, Expr::value(Option::<i64>::None))
+        .col_expr(job::Column::FinishedAt, Expr::value(Option::<i64>::None))
+        .col_expr(job::Column::Builder, Expr::value(Option::<String>::None))
+        .col_expr(job::Column::Error, Expr::value(Option::<String>::None))
+        .filter(job::Column::Id.eq(&queued.job_id))
+        .filter(job::Column::LogId.eq(&snapshot.generation))
+        .filter(job::Column::Status.eq("building"))
+        .exec(&tx)
+        .await?;
+    if updated.rows_affected != 1 {
+        return Ok(false);
+    }
+    tx.commit().await?;
+    drop(_control);
+    release(state, &queued.id).await?;
+    state.dispatch.notify_one();
+    Ok(true)
+}
+
 async fn retry(
     state: &AppState,
     queued: &publish_queue::Model,
@@ -512,6 +577,12 @@ async fn retry(
         return Ok(());
     }
     let message: String = format!("{error:#}").chars().take(4096).collect();
+    if crate::server::core::publish::is_missing_store_path(error) {
+        if requeue_missing_outputs(state, &current).await? {
+            return Ok(());
+        }
+        return fail(state, &current, &message).await;
+    }
     if crate::server::core::publish::is_permanent(error)
         || current.attempts >= state.config.publish.max_attempts
     {
@@ -702,19 +773,19 @@ async fn publish(
         return Ok(());
     }
     let config = &state.config.publish;
-    let attic = config
-        .attic_endpoint
+    let bank = config
+        .bank_endpoint
         .clone()
         .context("publishing endpoint is not configured")
         .map_err(crate::server::core::publish::permanent)?;
     let publisher = Publisher::new(
         Endpoints {
-            attic: attic.clone(),
+            bank: bank.clone(),
             direct: config.direct_endpoint.clone(),
             upstream: config.upstream.clone(),
             pins: config.pin_endpoint.clone(),
         },
-        token(config.attic_token_file.as_ref(), "attic")
+        token(config.bank_token_file.as_ref(), "bank")
             .await
             .map_err(crate::server::core::publish::permanent)?,
     )?;
@@ -731,7 +802,7 @@ async fn publish(
         if !cancelled(state, queued, snapshot).await?
             && reserve_pin(
                 state,
-                config.pin_endpoint.as_ref().unwrap_or(&attic),
+                config.pin_endpoint.as_ref().unwrap_or(&bank),
                 name,
                 queued,
                 payload,
@@ -826,13 +897,15 @@ async fn execute(
 
 struct Active {
     queued: publish_queue::Model,
+    outputs: BTreeSet<String>,
     task: tokio::task::AbortHandle,
 }
 
-/// Whether a queued publication must wait: same job, or the same pin key (endpoint and name).
+/// Whether a queued publication must wait: same job, same pin key, or concurrent upload of the same cache output path.
 fn conflicts(
     active: &HashMap<String, Active>,
     queued: &publish_queue::Model,
+    outputs: &[String],
     endpoint: Option<&url::Url>,
 ) -> bool {
     let key = |row: &publish_queue::Model| {
@@ -843,9 +916,14 @@ fn conflicts(
         }
     };
     let wanted = key(queued);
+    let uploading = queued.status != "post-build";
     active.values().any(|running| {
         running.queued.job_id == queued.job_id
             || (wanted.is_some() && key(&running.queued) == wanted)
+            || (uploading
+                && running.queued.status != "post-build"
+                && running.queued.target_cache == queued.target_cache
+                && outputs.iter().any(|path| running.outputs.contains(path)))
     })
 }
 
@@ -882,7 +960,7 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
                         } else if !active.contains_key(&queued.id)
                             && active.len() < state.config.publish.concurrency
                             && queued.next_attempt_at <= database::now()
-                            && !conflicts(&active, &queued, state.config.publish.pin_endpoint.as_ref().or(state.config.publish.attic_endpoint.as_ref()))
+                            && !conflicts(&active, &queued, &snapshot.paths(), state.config.publish.pin_endpoint.as_ref().or(state.config.publish.bank_endpoint.as_ref()))
                         {
                             publish_queue::Entity::update_many()
                                 .col_expr(publish_queue::Column::Status, Expr::value(if queued.status == "post-build" { "post-build" } else { "uploading" }))
@@ -890,12 +968,13 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
                                 .filter(publish_queue::Column::Id.eq(&queued.id)).exec(&state.db).await?;
                             let mut running = queued.clone();
                             running.attempts = queued.attempts.saturating_add(1);
+                            let outputs: BTreeSet<String> = snapshot.outputs.values().cloned().collect();
                             let worker = state.clone();
                             let task = tasks.spawn(async move {
                                 let result = execute(&worker, &queued, &payload, &snapshot).await;
                                 (queued.id, result)
                             });
-                            active.insert(running.id.clone(), Active { queued: running, task });
+                            active.insert(running.id.clone(), Active { queued: running, outputs, task });
                         }
                     }
                     Ok::<_, anyhow::Error>(())

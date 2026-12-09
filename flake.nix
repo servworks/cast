@@ -1,5 +1,5 @@
 {
-  description = "muros: a remote Nix builder and attic publisher";
+  description = "cast: a remote Nix builder and bank publisher";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs?rev=4c1018dae018162ec878d42fec712642d214fdfa";
@@ -10,7 +10,7 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      buildFor = pkgs: import ./crane.nix { inherit pkgs; craneLib = crane.mkLib pkgs; };
+      buildFor = pkgs: import ./nix/crane.nix { inherit pkgs; craneLib = crane.mkLib pkgs; root = ./.; };
     in {
       packages = forAllSystems (system:
         let
@@ -19,20 +19,20 @@
           static = buildFor pkgs.pkgsStatic;
         in {
           default = native.package;
-          muros = native.package;
-          muros-static = static.package;
-          muros-static-aarch64 = (buildFor pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic).package;
-          muros-probe = pkgs.writeText "muros-worker-probe.nix" (import ./nixos/worker-probe.nix { inherit nixpkgs; });
-          muros-worker-session = import ./nixos/worker-session.nix { inherit pkgs; };
-          muros-worker-setup = import ./nixos/worker-setup.nix { inherit pkgs; };
-          muros-worker-emulation = import ./nixos/worker-emulation.nix { inherit pkgs; };
-          book = import ./book.nix { inherit pkgs; };
+          cast = native.package;
+          cast-static = static.package;
+          cast-static-aarch64 = (buildFor pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic).package;
+          cast-probe = pkgs.writeText "cast-worker-probe.nix" (import ./nix/worker-probe.nix { inherit nixpkgs; });
+          cast-worker-session = import ./nix/worker-session.nix { inherit pkgs; };
+          cast-worker-setup = import ./nix/worker-setup.nix { inherit pkgs; };
+          cast-worker-emulation = import ./nix/worker-emulation.nix { inherit pkgs; };
+          book = import ./nix/book.nix { inherit pkgs; root = ./.; };
         });
 
       cargoVendor = forAllSystems (system: (buildFor (import nixpkgs { inherit system; })).vendor);
 
       artifacts = forAllSystems (system: {
-        muros = self.packages.${system}.muros;
+        cast = self.packages.${system}.cast;
       });
 
       ci = forAllSystems (system:
@@ -47,8 +47,8 @@
           build = buildFor pkgs;
           vm = file: import file {
             inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
+            package = self.packages.${system}.cast;
+            module = self.nixosModules.castd;
           };
           tests = {
             service = ./tests/vm/service.nix;
@@ -76,59 +76,59 @@
           worker-emulation = vm ./tests/vm/worker-emulation.nix;
           selfhost = import ./tests/vm/selfhost.nix {
             inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
+            package = self.packages.${system}.cast;
+            module = self.nixosModules.castd;
             source = self.outPath;
             craneSource = crane.outPath;
             checks = self.ci.${system};
           };
           release = import ./tests/vm/release.nix {
             inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
+            package = self.packages.${system}.cast;
+            module = self.nixosModules.castd;
             static = {
-              x86_64-linux = self.packages.x86_64-linux.muros-static;
-              aarch64-linux = self.packages.x86_64-linux.muros-static-aarch64;
+              x86_64-linux = self.packages.x86_64-linux.cast-static;
+              aarch64-linux = self.packages.x86_64-linux.cast-static-aarch64;
             };
           };
           selfhost-jobs = import ./tests/vm/selfhost-jobs.nix {
             inherit pkgs;
-            package = self.packages.${system}.muros;
-            module = self.nixosModules.murosd;
+            package = self.packages.${system}.cast;
+            module = self.nixosModules.castd;
             source = self.outPath;
             craneSource = crane.outPath;
             vendor = self.cargoVendor.${system};
           };
         });
 
-      nixosModules.murosd = import ./nixos/murosd.nix self;
-      nixosModules.worker = import ./nixos/worker.nix;
-      nixosModules.muros-forge = import ./nixos/forge.nix self;
-      lib.mkWorkerSetup = import ./nixos/worker-setup.nix;
-      lib.mkWorkerEmulation = import ./nixos/worker-emulation.nix;
-      nixosModules.default = self.nixosModules.murosd;
+      nixosModules.castd = import ./nix/castd.nix self;
+      nixosModules.worker = import ./nix/worker.nix;
+      nixosModules.cast-forge = import ./nix/forge.nix self;
+      lib.mkWorkerSetup = import ./nix/worker-setup.nix;
+      lib.mkWorkerEmulation = import ./nix/worker-emulation.nix;
+      nixosModules.default = self.nixosModules.castd;
 
       devShells = forAllSystems (system:
         let pkgs = import nixpkgs { inherit system; };
         in {
           default = pkgs.mkShell {
-            MUROS_TEST_SHELL = "${pkgs.bash}/bin/bash";
-            MUROS_TEST_POSTGRES_BIN = "${pkgs.postgresql_17}/bin";
-            MUROS_TEST_NODE = "${pkgs.nodejs}/bin/node";
-            MUROS_TEST_MKISOFS = "${pkgs.cdrkit}/bin/genisoimage";
-            MUROS_TEST_QEMU = "${pkgs.qemu}/bin";
-            MUROS_TEST_NIXPKGS = "${pkgs.path}";
-            MUROS_TEST_PYTHON = "${pkgs.python3}/bin/python3";
-            MUROS_TEST_PLAYWRIGHT = "${pkgs.playwright-driver}";
+            CAST_TEST_SHELL = "${pkgs.bash}/bin/bash";
+            CAST_TEST_POSTGRES_BIN = "${pkgs.postgresql_17}/bin";
+            CAST_TEST_NODE = "${pkgs.nodejs}/bin/node";
+            CAST_TEST_MKISOFS = "${pkgs.cdrkit}/bin/genisoimage";
+            CAST_TEST_QEMU = "${pkgs.qemu}/bin";
+            CAST_TEST_NIXPKGS = "${pkgs.path}";
+            CAST_TEST_PYTHON = "${pkgs.python3}/bin/python3";
+            CAST_TEST_PLAYWRIGHT = "${pkgs.playwright-driver}";
             PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers-chromium}";
             packages = with pkgs; [
               cargo rustc rustfmt clippy rust-analyzer pkg-config
               git nix nix-eval-jobs bubblewrap openssh zstd mdbook curl jq binutils sudo util-linux
             ];
           };
-          release = import ./release-shell.nix pkgs;
+          release = import ./nix/release-shell.nix pkgs;
           ci = pkgs.mkShell {
-            MUROS_TEST_SHELL = "${pkgs.bash}/bin/bash";
+            CAST_TEST_SHELL = "${pkgs.bash}/bin/bash";
             packages = with pkgs; [ cargo rustc rustfmt clippy pkg-config git zstd curl jq ];
           };
         });

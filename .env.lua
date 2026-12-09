@@ -1,4 +1,4 @@
--- muros's directory environment.
+-- cast's directory environment.
 
 oslo.direnv.nix_develop()
 

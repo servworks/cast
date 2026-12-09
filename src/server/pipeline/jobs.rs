@@ -81,7 +81,7 @@ pub(super) async fn evaluate(
     capture
         .append(
             format!(
-                "\n[muros: evaluating environments for {} job(s)]\n",
+                "\n[cast: evaluating environments for {} job(s)]\n",
                 jobs.len()
             )
             .into_bytes(),

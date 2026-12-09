@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use muros::server::core::{
+use cast::server::core::{
     builder::Builder,
     worker::{ExecutionMode, ProbeRequest},
 };
-use muros::server::{
+use cast::server::{
     AppState, builders, config::Config, database::entities::worker_capability, workers,
 };
 use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
@@ -137,8 +137,8 @@ async fn cancellation_generations_restart_and_deletion_are_durable() -> Result<(
 async fn only_current_proofs_and_explicit_enablement_reach_machine_file() -> Result<()> {
     let (_root, state, mut machine) = app().await?;
     let row = workers::enqueue(&state, "fixture", request()).await?;
-    let mut profile: muros::server::core::worker::WorkerProfile = serde_json::from_value(json!({
-        "protocol":"muros-worker-v2", "policy":"local-only", "package_system":"x86_64-linux",
+    let mut profile: cast::server::core::worker::WorkerProfile = serde_json::from_value(json!({
+        "protocol":"cast-worker-v2", "policy":"local-only", "package_system":"x86_64-linux",
         "nix_version":"2.31.4", "cores":1, "max_jobs":2, "profile_id":""}))?;
     profile.profile_id = profile.identity()?;
     let proof = json!({"probe_schema":4, "execution_verified":true,
@@ -165,7 +165,7 @@ async fn only_current_proofs_and_explicit_enablement_reach_machine_file() -> Res
     assert_eq!(workers::eligible(&state).await?.len(), 1);
     let path = state.config.state.path.join("machines");
     let machines = std::fs::read_to_string(&path)?;
-    assert!(machines.contains("uncontacted.invalid?remote-program=muros-worker-v2-build-"));
+    assert!(machines.contains("uncontacted.invalid?remote-program=cast-worker-v2-build-"));
     assert_eq!(machines.split_whitespace().nth(1), Some("x86_64-linux"));
     machine.jobs = 7;
     builders::save(&state, machine.clone()).await?;

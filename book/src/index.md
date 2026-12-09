@@ -1,15 +1,15 @@
-# Muros
+# Cast
 
-Muros evaluates Nix flakes, schedules builds on remote SSH builders, and publishes
-outputs to attic. The coordinator never builds derivations locally.
+Cast evaluates Nix flakes, schedules builds on remote SSH builders, and publishes
+outputs to bank. The coordinator never builds derivations locally.
 
 The three programs are:
 
 | Program | Purpose |
 | --- | --- |
-| `murosd` | HTTP API, web interface, polling, evaluation, scheduling and publishing |
-| `muros` | User CLI for repositories, builds, logs and builders |
-| `murosadm` | Local administration, token issuance, database migrations and imports |
+| `castd` | HTTP API, web interface, polling, evaluation, scheduling and publishing |
+| `cast` | User CLI for repositories, builds, logs and builders |
+| `castadm` | Local administration, token issuance, database migrations and imports |
 
 The daemon is monolithic. SQLite is the default; PostgreSQL uses the same schema.
 Anonymous reads are public, including build logs and sanitized delivery errors.
@@ -23,7 +23,7 @@ should read [migration](migration.md) before changing their running service.
 The implementation includes polling, generic triggers, exact-commit
 evaluation, resource limits, remote builds, failure reuse, durable publication,
 web/CLI controls, OIDC/proxy sign-in, CI jobs and an event feed for integrations
-such as `muros-forge`. It does not
+such as `cast-forge`. It does not
 implement GitHub Check Runs, effects or a distributed multi-daemon scheduler.
 
 The [status page](status.md) lists what is implemented and what is not yet.

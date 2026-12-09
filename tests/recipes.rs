@@ -1,8 +1,8 @@
 use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
 use anyhow::{Result, ensure};
-use muros::server::core::recipes::{Limits, RunContext};
-use muros::server::recipes;
+use cast::server::core::recipes::{Limits, RunContext};
+use cast::server::recipes;
 
 fn context() -> RunContext {
     RunContext {
@@ -20,24 +20,24 @@ async fn real_worker_runs_recipes_without_server_configuration() -> Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("Cargo.toml"), "[package]")?;
     std::fs::write(
-        root.path().join(".muros.lua"),
+        root.path().join(".cast.lua"),
         r#"
-        local muros = require('muros')
-        assert(muros.files.read('Cargo.toml') == '[package]')
-        assert(muros.files.changed('Cargo.toml'))
-        assert(not pcall(function() return muros.files.read('/request.json') end))
-        assert(not pcall(function() return muros.files.read('/etc/passwd') end))
+        local cast = require('cast')
+        assert(cast.files.read('Cargo.toml') == '[package]')
+        assert(cast.files.changed('Cargo.toml'))
+        assert(not pcall(function() return cast.files.read('/request.json') end))
+        assert(not pcall(function() return cast.files.read('/etc/passwd') end))
         assert(os == nil and io == nil and loadfile == nil and dofile == nil)
         print('isolated worker ran')
-        muros.recipe { name = 'tests', attribute = 'checks' }
-        muros.recipe { name = 'lint', attribute = 'ci.lint' }
+        cast.recipe { name = 'tests', attribute = 'checks' }
+        cast.recipe { name = 'lint', attribute = 'ci.lint' }
     "#,
     )?;
     let report = recipes::load(
         root.path(),
         context(),
         Limits::default(),
-        Path::new(env!("CARGO_BIN_EXE_muros")),
+        Path::new(env!("CARGO_BIN_EXE_cast")),
     )
     .await?;
     assert_eq!(report.diagnostics, ["isolated worker ran"]);
@@ -50,17 +50,17 @@ async fn real_worker_runs_recipes_without_server_configuration() -> Result<()> {
 async fn worker_errors_are_bounded_and_do_not_fall_back_to_legacy_configs() -> Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("flake.nix"), "{ outputs = _: {}; }")?;
-    std::fs::write(root.path().join(".muros.toml"), "attribute = 'legacy'")?;
+    std::fs::write(root.path().join(".cast.toml"), "attribute = 'legacy'")?;
     std::fs::write(
-        root.path().join("muros.lua"),
-        "muros.attribute = 'legacy-lua'; muros.recipe { name = 'legacy' }",
+        root.path().join("cast.lua"),
+        "cast.attribute = 'legacy-lua'; cast.recipe { name = 'legacy' }",
     )?;
     for (script, expected) in [
         ("error('deliberate error')", "deliberate error"),
         ("while true do end", "instruction budget"),
         ("return {}", "must not return"),
     ] {
-        std::fs::write(root.path().join(".muros.lua"), script)?;
+        std::fs::write(root.path().join(".cast.lua"), script)?;
         let limits = Limits {
             fuel: 10_000,
             ..Default::default()
@@ -69,7 +69,7 @@ async fn worker_errors_are_bounded_and_do_not_fall_back_to_legacy_configs() -> R
             root.path(),
             context(),
             limits,
-            Path::new(env!("CARGO_BIN_EXE_muros")),
+            Path::new(env!("CARGO_BIN_EXE_cast")),
         )
         .await?;
         assert!(
@@ -82,14 +82,14 @@ async fn worker_errors_are_bounded_and_do_not_fall_back_to_legacy_configs() -> R
         assert!(report.plan.is_none());
     }
     std::fs::write(
-        root.path().join(".muros.lua"),
-        "local muros = require('muros'); muros.branches = { 'main' }; muros.trigger = { branches = { 'main' } }",
+        root.path().join(".cast.lua"),
+        "local cast = require('cast'); cast.branches = { 'main' }; cast.trigger = { branches = { 'main' } }",
     )?;
     let report = recipes::load(
         root.path(),
         context(),
         Limits::default(),
-        Path::new(env!("CARGO_BIN_EXE_muros")),
+        Path::new(env!("CARGO_BIN_EXE_cast")),
     )
     .await?;
     assert!(
@@ -99,7 +99,7 @@ async fn worker_errors_are_bounded_and_do_not_fall_back_to_legacy_configs() -> R
             .is_some_and(|error| error.contains("branches has no effect")),
         "an invalid configuration is a Lua error, not an infrastructure failure: {report:?}"
     );
-    std::fs::remove_file(root.path().join(".muros.lua"))?;
+    std::fs::remove_file(root.path().join(".cast.lua"))?;
     let config = recipes::load(
         root.path(),
         context(),
@@ -110,7 +110,7 @@ async fn worker_errors_are_bounded_and_do_not_fall_back_to_legacy_configs() -> R
     .config()?;
     assert!(config.attribute.is_none());
     assert!(config.recipes.is_none());
-    std::fs::remove_file(root.path().join("muros.lua"))?;
+    std::fs::remove_file(root.path().join("cast.lua"))?;
     std::fs::remove_file(root.path().join("flake.nix"))?;
     assert_missing_recipe(root.path()).await;
     Ok(())
@@ -128,7 +128,7 @@ async fn assert_missing_recipe(root: &Path) {
     assert!(
         error
             .to_string()
-            .contains("repository needs a root flake.nix or .muros.lua"),
+            .contains("repository needs a root flake.nix or .cast.lua"),
         "{error:#}"
     );
 }
@@ -137,8 +137,8 @@ async fn assert_missing_recipe(root: &Path) {
 async fn missing_root_flake_and_recipe_fails_before_starting_a_worker() -> Result<()> {
     let root = tempfile::tempdir()?;
     assert_missing_recipe(root.path()).await;
-    for name in [".muros.toml", "muros.toml", "muros.lua", ".build.lua"] {
-        std::fs::write(root.path().join(name), "muros.recipe { name = 'ignored' }")?;
+    for name in [".cast.toml", "cast.toml", "cast.lua", ".build.lua"] {
+        std::fs::write(root.path().join(name), "cast.recipe { name = 'ignored' }")?;
         assert_missing_recipe(root.path()).await;
     }
     Ok(())
@@ -148,7 +148,7 @@ async fn missing_root_flake_and_recipe_fails_before_starting_a_worker() -> Resul
 async fn root_flake_infers_checks_without_lua_or_toml_configuration() -> Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("flake.nix"), "{ outputs = _: {}; }")?;
-    for name in [".muros.toml", "muros.toml", "muros.lua", ".build.lua"] {
+    for name in [".cast.toml", "cast.toml", "cast.lua", ".build.lua"] {
         std::fs::write(
             root.path().join(name),
             "invalid configuration must be ignored",
@@ -175,8 +175,8 @@ async fn root_flake_infers_checks_without_lua_or_toml_configuration() -> Result<
 async fn offline_cli_evaluates_current_checkout_without_a_database() -> Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(
-        root.path().join(".muros.lua"),
-        "assert(muros.files.changed('.muros.lua')); muros.recipe { name = 'cli' }",
+        root.path().join(".cast.lua"),
+        "assert(cast.files.changed('.cast.lua')); cast.recipe { name = 'cli' }",
     )?;
     for args in [
         vec!["init", "-b", "main"],
@@ -202,8 +202,8 @@ async fn offline_cli_evaluates_current_checkout_without_a_database() -> Result<(
             .status()?;
         ensure!(status.success(), "Git fixture setup failed");
     }
-    let output = muros::server::core::process::output(
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_muros"))
+    let output = cast::server::core::process::output(
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_cast"))
             .args(["admin", "-f", "/nonexistent-server-config", "check-recipes"])
             .arg(root.path()),
         Duration::from_secs(10),
@@ -215,7 +215,7 @@ async fn offline_cli_evaluates_current_checkout_without_a_database() -> Result<(
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: muros::server::core::recipes::Report = serde_json::from_slice(&output.stdout)?;
+    let report: cast::server::core::recipes::Report = serde_json::from_slice(&output.stdout)?;
     assert_eq!(report.config()?.recipes.unwrap()[0].name, "cli");
     assert!(!root.path().join("server.db").exists());
     Ok(())
@@ -229,7 +229,7 @@ fn sandbox_has_no_network_share_daemon_socket_or_parent_proc() -> Result<()> {
     let command = recipes::command(
         root.path(),
         None,
-        Path::new(env!("CARGO_BIN_EXE_muros")),
+        Path::new(env!("CARGO_BIN_EXE_cast")),
         input.path(),
     )?;
     let args = command
@@ -248,7 +248,7 @@ fn sandbox_has_no_network_share_daemon_socket_or_parent_proc() -> Result<()> {
 }
 
 fn sandbox_probe(root: &Path, body: &str) -> Result<tokio::process::Command> {
-    let shell = muros::server::core::eval::executable("bash")?.canonicalize()?;
+    let shell = cast::server::core::eval::executable("bash")?.canonicalize()?;
     let executable = root.join("probe");
     std::fs::write(
         &executable,
@@ -277,7 +277,7 @@ async fn actual_sandbox_denies_host_files_writes_and_host_network() -> Result<()
         secret.path().display(),
         listener.local_addr()?.port()
     );
-    let output = muros::server::core::process::output(
+    let output = cast::server::core::process::output(
         &mut sandbox_probe(root.path(), &body)?,
         Duration::from_secs(5),
         4096,
@@ -319,13 +319,13 @@ fn descendants(pid: u32) -> Vec<u32> {
 async fn cancellation_and_deadline_reap_the_sandbox_descendants() -> Result<()> {
     for cancel in [true, false] {
         let root = tempfile::tempdir()?;
-        let sleep = muros::server::core::eval::executable("sleep")?.canonicalize()?;
+        let sleep = cast::server::core::eval::executable("sleep")?.canonicalize()?;
         let mut command = sandbox_probe(
             root.path(),
             &format!("(exec -a sleep {} 60) & wait", sleep.display()),
         )?;
         let task = tokio::spawn(async move {
-            muros::server::core::process::output(&mut command, Duration::from_secs(2), 4096).await
+            cast::server::core::process::output(&mut command, Duration::from_secs(2), 4096).await
         });
         let mut owned = Vec::new();
         for _ in 0..100 {
@@ -397,9 +397,9 @@ async fn cancellation_and_deadline_reap_the_sandbox_descendants() -> Result<()> 
 #[ignore = "requires bubblewrap and user namespaces; run oslo make test-lua-worker"]
 async fn worker_native_allocation_failure_and_diagnostics_do_not_affect_the_host() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let executable = Path::new(env!("CARGO_BIN_EXE_muros"));
+    let executable = Path::new(env!("CARGO_BIN_EXE_cast"));
     std::fs::write(
-        root.path().join(".muros.lua"),
+        root.path().join(".cast.lua"),
         "local x = string.rep('x', 1024*1024*1024); print(#x)",
     )?;
     let limits = Limits {
@@ -414,15 +414,15 @@ async fn worker_native_allocation_failure_and_diagnostics_do_not_affect_the_host
         ("for i = 1, 129 do print('line') end", "diagnostics exceed"),
         ("print(string.rep('x', 4097))", "diagnostic exceeds"),
     ] {
-        std::fs::write(root.path().join(".muros.lua"), script)?;
+        std::fs::write(root.path().join(".cast.lua"), script)?;
         let report = recipes::load(root.path(), context(), Limits::default(), executable).await?;
         assert!(report.error.unwrap().contains(expected));
         assert!(report.plan.is_none());
         assert!(report.diagnostics.len() <= 128);
     }
     std::fs::write(
-        root.path().join(".muros.lua"),
-        "muros.recipe { name = 'recovered' }",
+        root.path().join(".cast.lua"),
+        "cast.recipe { name = 'recovered' }",
     )?;
     let report = recipes::load(root.path(), context(), Limits::default(), executable).await?;
     assert_eq!(report.config()?.recipes.unwrap()[0].name, "recovered");

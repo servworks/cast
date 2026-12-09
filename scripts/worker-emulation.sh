@@ -2,10 +2,10 @@
 set -euo pipefail
 export PATH='@tools@:/usr/sbin:/usr/bin:/sbin:/bin'
 umask 077
-state=/var/lib/muros-worker-emulation
-config=/etc/muros-worker-emulation
-unit=/etc/systemd/system/muros-worker-emulation.service
-root=/nix/var/nix/gcroots/muros-worker-emulation
+state=/var/lib/cast-worker-emulation
+config=/etc/cast-worker-emulation
+unit=/etc/systemd/system/cast-worker-emulation.service
+root=/nix/var/nix/gcroots/cast-worker-emulation
 binfmt=/proc/sys/fs/binfmt_misc
 package='@package@'
 formats='@formats@'
@@ -20,12 +20,12 @@ hex() { printf '%b' "$1" | od -An -v -tx1 | tr -d ' \n'; }
 host_checks() {
   [[ $EUID == 0 ]] || die 'Run on the selected worker as root.'
   [[ $(uname -s) == Linux && "$(uname -m)-linux" == '@native@' ]] || die 'Package does not match the native Linux host.'
-  [[ ! -e /etc/NIXOS ]] || die 'Use services.muros-worker.emulatedSystems on NixOS.'
+  [[ ! -e /etc/NIXOS ]] || die 'Use services.cast-worker.emulatedSystems on NixOS.'
   [[ -d /run/systemd/system ]] || die 'An existing systemd installation is required.'
   plain /etc/nix/nix.conf
   plain /etc/machine-id
-  plain /var/lib/muros-worker/plan.json
-  [[ $(cat /var/lib/muros-worker/phase) == installed ]] || die 'Prepare the native worker first.'
+  plain /var/lib/cast-worker/plan.json
+  [[ $(cat /var/lib/cast-worker/phase) == installed ]] || die 'Prepare the native worker first.'
   /usr/bin/systemctl cat proc-sys-fs-binfmt_misc.mount >/dev/null || die 'The standard systemd binfmt mount unit is required.'
   /usr/bin/systemctl is-active --quiet nix-daemon.service || die 'nix-daemon.service must be active.'
   [[ $(stat -c %u /etc/nix/nix.conf) == 0 && $(stat -c %a /etc/nix/nix.conf) =~ ^[0-7][024][024]$ ]] || die 'nix.conf must be root-owned and not writable by others.'
@@ -52,7 +52,7 @@ registrations() {
     mask=$(hex "$(jq -r --arg system "$system" '.[$system].mask' "$formats")")
     jq -cn --arg system "$system" --arg interpreter "$interpreter" --arg digest "$(hash "$interpreter")" \
       --arg magic "$magic" --arg mask "$mask" \
-      '{system:$system,name:("muros-"+$system),interpreter:$interpreter,sha256:$digest,offset:0,magic:$magic,mask:$mask,flags:"PF"}'
+      '{system:$system,name:("cast-"+$system),interpreter:$interpreter,sha256:$digest,offset:0,magic:$magic,mask:$mask,flags:"PF"}'
   done < <(jq -r '.[]' <<< "$selected")
 }
 
@@ -137,17 +137,17 @@ inventory() {
 unit_config() {
   cat <<EOF
 [Unit]
-Description=Muros explicitly approved foreign Linux execution formats
+Description=Cast explicitly approved foreign Linux execution formats
 Wants=proc-sys-fs-binfmt_misc.mount
 After=proc-sys-fs-binfmt_misc.mount systemd-binfmt.service
-Before=nix-daemon.service muros-worker.service
+Before=nix-daemon.service cast-worker.service
 RequiresMountsFor=/nix/store
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=$package/bin/muros-worker-emulation _activate
-ExecStop=$package/bin/muros-worker-emulation _deactivate
+ExecStart=$package/bin/cast-worker-emulation _activate
+ExecStop=$package/bin/cast-worker-emulation _deactivate
 
 [Install]
 WantedBy=multi-user.target
@@ -160,7 +160,7 @@ plan() {
   for path in "$state" "$config" "$unit" "$root"; do
     ! exists "$path" || die "Refusing to replace an existing installation: $path"
   done
-  ! /usr/bin/systemctl cat muros-worker-emulation.service >/dev/null 2>&1 || die 'An emulation unit already exists.'
+  ! /usr/bin/systemctl cat cast-worker-emulation.service >/dev/null 2>&1 || die 'An emulation unit already exists.'
   selection "$@"
   records=$(registrations | jq -s .)
   conflicts "$records" no
@@ -168,35 +168,35 @@ plan() {
     is_mounted=true
     [[ $(cat "$binfmt/status") == enabled ]] || die 'The shared binfmt registry is disabled.'
   fi
-  if /usr/bin/systemctl is-active --quiet muros-worker.service; then active=true; fi
+  if /usr/bin/systemctl is-active --quiet cast-worker.service; then active=true; fi
   jq -n --arg machine "$(cat /etc/machine-id)" --arg package "$package" --arg before "$(hash /etc/nix/nix.conf)" \
-    --arg worker "$(hash /var/lib/muros-worker/plan.json)" --argjson active "$active" --argjson mounted "$is_mounted" \
+    --arg worker "$(hash /var/lib/cast-worker/plan.json)" --argjson active "$active" --argjson mounted "$is_mounted" \
     --argjson registrations "$records" --argjson inventory "$(inventory | jq -s 'sort_by(.path)')" \
     --arg unit "$(unit_config)" --arg nix "extra-extra-platforms = $(jq -r 'join(" ")' <<< "$selected")" \
     '{schema:1,machine_id:$machine,package:$package,native_system:"@native@",nix_conf_sha256:$before,
       worker_plan_sha256:$worker,worker_active:$active,binfmt_mounted:$mounted,registrations:$registrations,inventory:$inventory,
-      files:{"/etc/systemd/system/muros-worker-emulation.service":$unit,"/etc/muros-worker-emulation/nix.conf":$nix},
+      files:{"/etc/systemd/system/cast-worker-emulation.service":$unit,"/etc/cast-worker-emulation/nix.conf":$nix},
       actions:["stop and restore the current worker SSH listener if active",
         "mount the standard shared binfmt filesystem if necessary",
         "register only selected foreign ELF formats with static PF interpreters (host-wide)",
         "enable a dedicated boot unit without restarting systemd-binfmt or replacing other formats",
         "back up nix.conf and append a managed additive extra-platforms include",
         "restart nix-daemon.service (may interrupt unrelated Nix work)","retain this package with a GC root"],
-      unchanged:["existing binary format registrations and binfmt.d files","administrator SSH","firewall","global builders and compiler-core settings","Muros enrollment and scheduling"],
+      unchanged:["existing binary format registrations and binfmt.d files","administrator SSH","firewall","global builders and compiler-core settings","Cast enrollment and scheduling"],
       rollback:"refuse drift, remove only owned formats/files/unit/root, restore exact Nix config; leave shared kernel module and mount available"}'
 }
 
 acknowledge() {
   [[ $# == 2 && $1 == --acknowledge-host-wide-emulation && $2 == --restart-nix-daemon ]] || die 'Required: --acknowledge-host-wide-emulation --restart-nix-daemon'
   [[ $EUID == 0 ]] || die 'Apply and rollback require root on the selected worker.'
-  exec 9>/run/muros-worker-setup.lock
+  exec 9>/run/cast-worker-setup.lock
   flock -n 9 || die 'Another worker preparation operation is running.'
 }
 
 remember() { printf '%s %s %s\n' "$(hash "$1")" "$(stat -c '%u:%g:%a' "$1")" "$1" >> "$state/managed.sha256"; }
 replace_nix() {
   local temporary
-  temporary=$(mktemp /etc/nix/.muros-emulation.XXXXXX)
+  temporary=$(mktemp /etc/nix/.cast-emulation.XXXXXX)
   cp -p "$1" "$temporary"
   mv -T "$temporary" /etc/nix/nix.conf
 }
@@ -205,7 +205,7 @@ unchanged() {
   [[ $EUID == 0 ]] || die 'Root is required to inspect preparation records.'
   plain "$state/plan.json"
   [[ $(jq -r .package "$state/plan.json") == "$package" ]] || die 'Use the exact package recorded in the plan.'
-  [[ $(hash /var/lib/muros-worker/plan.json) == "$(jq -r .worker_plan_sha256 "$state/plan.json")" ]] || die 'Native worker installation changed.'
+  [[ $(hash /var/lib/cast-worker/plan.json) == "$(jq -r .worker_plan_sha256 "$state/plan.json")" ]] || die 'Native worker installation changed.'
   local digest metadata path current row name
   while read -r digest metadata path; do
     if exists "$path"; then
@@ -275,7 +275,7 @@ apply() {
   : > "$state/managed.sha256"
   trap 'printf "Emulation setup stopped; inspect %s and use this package to rollback.\n" "$state" >&2' ERR
   install -d -m 755 "$config"
-  jq -r '.files["/etc/muros-worker-emulation/nix.conf"]' <<< "$supplied" > "$config/nix.conf"
+  jq -r '.files["/etc/cast-worker-emulation/nix.conf"]' <<< "$supplied" > "$config/nix.conf"
   chmod 644 "$config/nix.conf"; remember "$config/nix.conf"
   unit_config > "$unit"
   chmod 644 "$unit"; remember "$unit"
@@ -283,15 +283,15 @@ apply() {
   was_active=$(jq -r .worker_active <<< "$supplied")
   if [[ $was_active == true ]]; then
     printf '%s\n' true > "$state/listener-restore"
-    /usr/bin/systemctl stop muros-worker.service
+    /usr/bin/systemctl stop cast-worker.service
   fi
   replace_nix "$state/nix.conf.after"
   /usr/bin/systemctl daemon-reload
-  /usr/bin/systemctl enable --now muros-worker-emulation.service
-  /usr/bin/systemctl is-active --quiet muros-worker-emulation.service
+  /usr/bin/systemctl enable --now cast-worker-emulation.service
+  /usr/bin/systemctl is-active --quiet cast-worker-emulation.service
   /usr/bin/systemctl restart nix-daemon.service
   if [[ $was_active == true ]]; then
-    /usr/bin/systemctl start muros-worker.service
+    /usr/bin/systemctl start cast-worker.service
     rm -- "$state/listener-restore"
   fi
   printf '%s\n' installed > "$state/phase"
@@ -303,15 +303,15 @@ rollback() {
   acknowledge "$@"
   unchanged
   local active=false path archive
-  if /usr/bin/systemctl is-active --quiet muros-worker.service; then active=true; fi
+  if /usr/bin/systemctl is-active --quiet cast-worker.service; then active=true; fi
   if [[ $active == true ]]; then printf '%s\n' true > "$state/listener-restore"; fi
   if exists "$state/listener-restore"; then
     plain "$state/listener-restore"
     [[ $(cat "$state/listener-restore") == true ]] || die 'Listener recovery record changed.'
   fi
   printf '%s\n' rolling-back > "$state/phase"
-  if [[ $active == true ]]; then /usr/bin/systemctl stop muros-worker.service; fi
-  if /usr/bin/systemctl cat muros-worker-emulation.service >/dev/null 2>&1; then /usr/bin/systemctl disable --now muros-worker-emulation.service; fi
+  if [[ $active == true ]]; then /usr/bin/systemctl stop cast-worker.service; fi
+  if /usr/bin/systemctl cat cast-worker-emulation.service >/dev/null 2>&1; then /usr/bin/systemctl disable --now cast-worker-emulation.service; fi
   deactivate
   replace_nix "$state/nix.conf.before"
   /usr/bin/systemctl restart nix-daemon.service
@@ -320,7 +320,7 @@ rollback() {
   if [[ -L $root ]]; then rm -- "$root"; fi
   /usr/bin/systemctl daemon-reload
   if exists "$state/listener-restore"; then
-    /usr/bin/systemctl start muros-worker.service
+    /usr/bin/systemctl start cast-worker.service
     rm -- "$state/listener-restore"
   fi
   printf '%s\n' rolled-back > "$state/phase"
@@ -336,7 +336,7 @@ status() {
   [[ -L $root ]] || die 'Emulator GC root is missing.'
   mounted || die 'The shared binfmt registry is not mounted.'
   [[ $(cat "$binfmt/status") == enabled ]] || die 'The shared binfmt registry is not enabled.'
-  /usr/bin/systemctl is-active --quiet muros-worker-emulation.service || die 'Emulation boot unit is not active.'
+  /usr/bin/systemctl is-active --quiet cast-worker-emulation.service || die 'Emulation boot unit is not active.'
   local row name
   while IFS= read -r row; do
     name=$(jq -r .name <<< "$row")
@@ -353,5 +353,5 @@ case ${1:-} in
   status) [[ $# == 1 ]] || die 'Status takes no arguments.'; status ;;
   _activate) [[ $# == 1 ]] || die 'Invalid unit invocation.'; activate ;;
   _deactivate) [[ $# == 1 ]] || die 'Invalid unit invocation.'; deactivate ;;
-  *) die 'Usage: muros-worker-emulation {plan SYSTEM...|apply PLAN ACKNOWLEDGEMENTS|status|rollback ACKNOWLEDGEMENTS}' ;;
+  *) die 'Usage: cast-worker-emulation {plan SYSTEM...|apply PLAN ACKNOWLEDGEMENTS|status|rollback ACKNOWLEDGEMENTS}' ;;
 esac

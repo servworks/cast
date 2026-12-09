@@ -11,45 +11,45 @@ let
       };
     }
   '';
-  config = pkgs.writeText "muros.lua" ''
-    local muros = require("muros")
-    muros.defaults = { timeout = "5m" }
-    muros.recipe { name = "greeting", attribute = "packages.${system}.greeting" }
-    muros.job {
+  config = pkgs.writeText "cast.lua" ''
+    local cast = require("cast")
+    cast.defaults = { timeout = "5m" }
+    cast.recipe { name = "greeting", attribute = "packages.${system}.greeting" }
+    cast.job {
       name = "greet",
       shell = ".#ci",
       artifacts = { "out/**" },
       run = "test \"$(cat marker)\" = from-repository; hello; git --version; curl --version > /dev/null; id -u > /dev/stderr; mkdir -p out; echo artifact-content > out/greeting.txt; cp \"$(command -v hello)\" out/hello; echo job-finished",
     }
-    muros.job {
+    cast.job {
       name = "report",
       needs = { "greet" },
       packages = { "hello" },
-      run = "test \"$(cat .muros/needs/greet/out/greeting.txt)\" = artifact-content; echo report-read-artifact",
+      run = "test \"$(cat .cast/needs/greet/out/greeting.txt)\" = artifact-content; echo report-read-artifact",
     }
-    muros.job { name = "cleanup", needs = { "greet" }, when = "always", run = "echo cleanup-ran" }
-    muros.job { name = "notify", needs = { "greet" }, when = "failure", run = "echo should-not-run" }
-    muros.job { name = "flaky", optional = true, run = "exit 7" }
-    muros.job { name = "isolated", network = false, resources = { memory = "256M", cpus = 1 },
+    cast.job { name = "cleanup", needs = { "greet" }, when = "always", run = "echo cleanup-ran" }
+    cast.job { name = "notify", needs = { "greet" }, when = "failure", run = "echo should-not-run" }
+    cast.job { name = "flaky", optional = true, run = "exit 7" }
+    cast.job { name = "isolated", network = false, resources = { memory = "256M", cpus = 1 },
       run = "! curl -sS --max-time 3 http://server:8090/health; echo memory=$(cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max); echo cpu=$(cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/cpu.max)" }
-    muros.job { name = "needs-gpu", labels = { "gpu" }, optional = true, run = "true" }
+    cast.job { name = "needs-gpu", labels = { "gpu" }, optional = true, run = "true" }
     for _, name in ipairs({ "serial-a", "serial-b" }) do
-      muros.job { name = name, concurrency = "serial", cancel = false,
+      cast.job { name = name, concurrency = "serial", cancel = false,
         run = "echo start=$(date +%s%N); sleep 3; echo end=$(date +%s%N)" }
     end
-    muros.job {
+    cast.job {
       name = "cached",
-      cache = { key = "deps-" .. string.sub(muros.files.hash("marker"), 1, 12), paths = { "target" } },
+      cache = { key = "deps-" .. string.sub(cast.files.hash("marker"), 1, 12), paths = { "target" } },
       run = "if [ -f target/stamp ]; then echo cache-hit; else echo cache-miss; fi; mkdir -p target; echo stamp > target/stamp",
     }
-    muros.job {
+    cast.job {
       name = "scripted",
       needs = { "greet", "greeting" },
       packages = { "hello" },
       run = function(step)
         step.group("hello", function() step.sh("hello") end)
         assert(step.capture("cat " .. step.inputs.greeting.out) == "hi-from-recipe")
-        local greeting = step.capture("cat .muros/needs/greet/out/greeting.txt")
+        local greeting = step.capture("cat .cast/needs/greet/out/greeting.txt")
         assert(greeting == "artifact-content", greeting)
         assert(step.needs.greet.status == "succeeded")
         step.set("greeting", greeting)
@@ -57,13 +57,13 @@ let
         step.emit("release", { tag = "v1", commit = step.context.commit })
       end,
     }
-    muros.job { name = "bundled", needs = { "scripted" }, run = "test \"$(cat .muros/needs/scripted/bundle/marker)\" = from-repository" }
-    if muros.files.exists("sleep") then
-      muros.job { name = "sleeper", run = "sleep 300" }
+    cast.job { name = "bundled", needs = { "scripted" }, run = "test \"$(cat .cast/needs/scripted/bundle/marker)\" = from-repository" }
+    if cast.files.exists("sleep") then
+      cast.job { name = "sleeper", run = "sleep 300" }
     end
-    if muros.files.exists("fail") then
-      muros.job { name = "broken", packages = { "hello" }, run = "echo before-failure; exit 3" }
-      muros.job { name = "after", needs = { "broken" }, run = "echo should-not-run" }
+    if cast.files.exists("fail") then
+      cast.job { name = "broken", packages = { "hello" }, run = "echo before-failure; exit 3" }
+      cast.job { name = "after", needs = { "broken" }, run = "echo should-not-run" }
     end
   '';
   shells = [
@@ -71,11 +71,11 @@ let
     (pkgs.mkShell { packages = map (name: pkgs.${name}) [ "bash" "coreutils" "findutils" "gnugrep" "gnused" "gnutar" "gzip" "git" "curl" "hello" ]; }).inputDerivation
   ];
 in pkgs.testers.runNixOSTest {
-  name = "muros-jobs";
+  name = "cast-jobs";
   nodes = {
     builder = { ... }: {
       imports = [ (import ./worker-node.nix { inherit keys; }) ];
-      services.muros-worker.jobs = { enable = true; cacheSize = "100M"; };
+      services.cast-worker.jobs = { enable = true; cacheSize = "100M"; };
       nix.settings = { experimental-features = [ "nix-command" ]; substituters = pkgs.lib.mkForce [ ]; max-jobs = 2; };
       services.openssh.hostKeys = [ { type = "ed25519"; path = "/etc/ssh/test_host_key"; } ];
       systemd.tmpfiles.rules = [ "C /etc/ssh/test_host_key 0600 root root - ${keys.snakeOilEd25519PrivateKey}" ];
@@ -91,7 +91,7 @@ in pkgs.testers.runNixOSTest {
           git config user.email fixture@example.org
           git config commit.gpgsign false
           cp ${flake} flake.nix
-          cp ${config} .muros.lua
+          cp ${config} .cast.lua
           echo from-repository > marker
           git add .
           git commit -m 'test:job fixture'
@@ -105,21 +105,21 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.murosd = {
+      services.castd = {
         enable = true; inherit package;
-        credentials = { token-secret = "/var/lib/muros-token"; builder-key = "/var/lib/muros-ssh"; };
+        credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 1024; memory-limit = 1536 * 1024 * 1024; };
-          build = { max-concurrent = 2; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
-          token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+          build = { max-concurrent = 2; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
+          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
         };
       };
       system.extraDependencies = [ pkgs.path ] ++ shells;
-      systemd.services.murosd.environment.RUST_LOG = "muros_server=debug,murosd=info";
+      systemd.services.castd.environment.RUST_LOG = "cast_server=debug,castd=info";
       systemd.tmpfiles.rules = [
-        "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901"
-        "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
       ];
       nix.settings.substituters = pkgs.lib.mkForce [ ];
       environment.systemPackages = [ package pkgs.jq ];
@@ -133,10 +133,10 @@ in pkgs.testers.runNixOSTest {
     start_all()
     builder.wait_for_unit("sshd.service")
     builder.wait_for_unit("git-fixture.service")
-    server.wait_for_unit("murosd.service")
-    server.succeed("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n' > /var/lib/murosd/adm.toml""")
-    token = server.succeed("muros admin -f /var/lib/murosd/adm.toml make-token --sub test --admin '*/*'").strip()
+    server.wait_for_unit("castd.service")
+    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
 
     def api(method, path, body=None):
         command = f"curl -fsS -X {method} -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json'"
@@ -178,7 +178,7 @@ in pkgs.testers.runNixOSTest {
     assert "need /nix/store on the target host, such as out/hello" in output, output
     uid = int(next(line for line in output.splitlines() if line.strip().isdigit()))
     assert 61184 <= uid <= 65519, uid
-    builder.succeed("test -z \"$(systemctl list-units --all --plain --no-legend 'muros-job-*')\"")
+    builder.succeed("test -z \"$(systemctl list-units --all --plain --no-legend 'cast-job-*')\"")
     manifest = api("GET", f"runs/{run['id']}/manifests")[0]["content"]
     assert manifest["inputs"][0].get("generated_lock_sha256"), manifest["inputs"]
     by_name = {job["attr"]: job for job in jobs}
@@ -209,7 +209,7 @@ in pkgs.testers.runNixOSTest {
     scripted = by_name["@job::scripted"]
     assert scripted["status"] == "succeeded", scripted
     output = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{scripted['id']}/log")
-    assert "[muros: begin hello]" in output and "Hello, world!" in output, output
+    assert "[cast: begin hello]" in output and "Hello, world!" in output, output
     server.succeed(f"curl -fsS -o /tmp/scripted.tar http://127.0.0.1:8090/api/v1/jobs/{scripted['id']}/artifacts/bundle")
     server.succeed("tar -xOf /tmp/scripted.tar marker | grep from-repository")
     assert by_name["@job::bundled"]["status"] == "succeeded", by_name["@job::bundled"]
@@ -232,7 +232,7 @@ in pkgs.testers.runNixOSTest {
     second_cache = job_log(failed_jobs["@job::cached"])
     assert "cache-hit" in second_cache and "restored cache deps-" in second_cache and "from this ref" in second_cache, second_cache
 
-    builder.succeed("cd /srv/git/project && git checkout -q -b fork && git rm -q fail && sed -i 's/hello; id -u/exit 99; id -u/' .muros.lua && git commit -qam 'test:untrusted change' && git update-ref refs/pull/9/head HEAD && git checkout -q main && git branch -q -D fork")
+    builder.succeed("cd /srv/git/project && git checkout -q -b fork && git rm -q fail && sed -i 's/hello; id -u/exit 99; id -u/' .cast.lua && git commit -qam 'test:untrusted change' && git update-ref refs/pull/9/head HEAD && git checkout -q main && git branch -q -D fork")
     untrusted = builder.succeed("git -C /srv/git/project rev-parse refs/pull/9/head").strip()
     opened = api("POST", "repos/test/jobs/triggers", {"kind": "change", "ref": "refs/pull/9/head", "commit": untrusted,
         "change": {"id": "9", "base_ref": "refs/heads/main"}})
@@ -250,10 +250,10 @@ in pkgs.testers.runNixOSTest {
     events = [event for event in api("GET", "feed?limit=1000")["events"] if event["run"] == run["id"]]
     assert events and all(event["trusted"] is False for event in events), events
     assert any(event["kind"] == "run.finished" and event["change"]["id"] == "9" for event in events), events
-    scope = builder.succeed("ls /var/cache/private/muros").split()[0]
-    entries = f"/var/cache/private/muros/{scope}"
+    scope = builder.succeed("ls /var/cache/private/cast").split()[0]
+    entries = f"/var/cache/private/cast/{scope}"
     builder.succeed(f"mkdir -p {entries}/aged {entries}/huge && touch -d '20 days ago' {entries}/aged && truncate -s 200M {entries}/huge/blob && touch -d '1 day ago' {entries}/huge")
-    builder.succeed("systemctl start muros-worker-caches.service")
+    builder.succeed("systemctl start cast-worker-caches.service")
     builder.succeed(f"test ! -e {entries}/aged && test ! -e {entries}/huge && ls -d {entries}/deps-*")
     inspected = api("POST", "builders/remote/inspect")
     caches = inspected["caches"]
@@ -270,15 +270,15 @@ in pkgs.testers.runNixOSTest {
         return running == ["@job::sleeper"] and any(row["attr"] == "@job::sleeper" and row["status"] == "building" for row in rows)
     retry(only_sleeper, timeout_seconds=300)
     unit = builder.wait_until_succeeds(
-        "test \"$(systemctl list-units --plain --no-legend 'muros-job-*' | wc -l)\" = 1 && "
-        "systemctl list-units --plain --no-legend 'muros-job-*' | cut -d' ' -f1", timeout=60).strip()
+        "test \"$(systemctl list-units --plain --no-legend 'cast-job-*' | wc -l)\" = 1 && "
+        "systemctl list-units --plain --no-legend 'cast-job-*' | cut -d' ' -f1", timeout=60).strip()
     bound = builder.succeed(f"systemctl show -p BindsTo --value {unit}").strip()
     assert bound.startswith(("session-", "sshd@")), bound
-    server.succeed("pkill -f 'muros-worker-v3-job'")
+    server.succeed("pkill -f 'cast-worker-v3-job'")
     builder.wait_until_succeeds(f"! systemctl is-active --quiet {unit}", timeout=60)
     sleeping_run = next(run for run in api("GET", "runs") if run["commit"] == sleeping)
     api("POST", f"runs/{sleeping_run['id']}/cancel")
-    builder.wait_until_succeeds("test -z \"$(systemctl list-units --plain --no-legend 'muros-job-*')\"", timeout=120)
-    print("MUROS_JOBS_OK")
+    builder.wait_until_succeeds("test -z \"$(systemctl list-units --plain --no-legend 'cast-job-*')\"", timeout=120)
+    print("CAST_JOBS_OK")
   '';
 }

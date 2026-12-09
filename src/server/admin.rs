@@ -35,7 +35,7 @@ pub enum AdminCommand {
         )]
         dry_run: bool,
     },
-    #[command(about = "Issue a revocable token for an integration such as muros-forge")]
+    #[command(about = "Issue a revocable token for an integration such as cast-forge")]
     Integration {
         #[command(subcommand)]
         command: IntegrationCommand,
@@ -161,7 +161,7 @@ pub async fn execute(config_path: PathBuf, command: AdminCommand) -> Result<u8> 
         let report = snapshot.apply(&db).await?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         eprintln!(
-            "Repositories are staged disabled. Start/restart muros serve to reconcile builders; review credentials and host keys before enabling repositories."
+            "Repositories are staged disabled. Start/restart cast serve to reconcile builders; review credentials and host keys before enabling repositories."
         );
         return Ok(0);
     }
@@ -269,7 +269,7 @@ async fn issue(
         subject: Set(sub),
         scopes: Set(serde_json::to_value(&claims.access)?),
         expiry: Set(i64::try_from(claims.exp)?),
-        issued_by: Set("murosadm".into()),
+        issued_by: Set("castadm".into()),
         revoked: Set(false),
     }
     .insert(db)

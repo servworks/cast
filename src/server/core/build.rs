@@ -72,7 +72,7 @@ pub fn command(drv: &str, settings: &BuildSettings, substitute_only: bool) -> Re
             "false",
             "--option",
             "system",
-            "muros-controller",
+            "cast-controller",
             "--option",
             "extra-platforms",
             "",
@@ -231,7 +231,7 @@ async fn run_inner(
         if status.success() && collection.is_some() {
             collection_result.context("missing Nix activity stream")??;
         } else if let Some(Err(error)) = collection_result {
-            diagnostic.extend_from_slice(format!("\n[muros: incomplete execution observations: {error:#}]\n").as_bytes());
+            diagnostic.extend_from_slice(format!("\n[cast: incomplete execution observations: {error:#}]\n").as_bytes());
         }
         let named_outputs = if status.success() { parse_outputs(&output)? } else { BTreeMap::new() };
         let outputs = named_outputs.values().cloned().collect();

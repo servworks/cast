@@ -1,7 +1,7 @@
 use std::{path::Path, process::Output, time::Duration};
 
 use anyhow::Result;
-use muros::server::{
+use cast::server::{
     AppState,
     config::Config,
     database::{
@@ -52,7 +52,7 @@ async fn target(root: &Path) -> Result<Config> {
     config.database.url = format!("sqlite://{}?mode=rwc", root.join("target.db").display());
     config.build.ssh_key_runtime_dir = root.join("runtime-key");
     config.build.gc_roots = root.join("roots");
-    if let Ok(base) = std::env::var("MUROS_TEST_IMPORT_POSTGRES") {
+    if let Ok(base) = std::env::var("CAST_TEST_IMPORT_POSTGRES") {
         let db = Database::connect(&base).await?;
         let schema = format!("import_test_{}", uuid::Uuid::new_v4().simple());
         db.execute(Statement::from_string(
@@ -228,8 +228,8 @@ async fn import_is_idempotent_persistent_and_reconciles_without_network() -> Res
     let state = AppState::new(config).await?;
     let machines = std::fs::read_to_string(state.config.state.path.join("machines"))?;
     assert!(machines.is_empty());
-    assert_eq!(muros::server::builders::list(&state).await?.len(), 2);
-    assert!(muros::server::workers::eligible(&state).await?.is_empty());
+    assert_eq!(cast::server::builders::list(&state).await?.len(), 2);
+    assert!(cast::server::workers::eligible(&state).await?.is_empty());
     assert_eq!(
         database::entities::run::Entity::find()
             .count(&state.db)
@@ -306,7 +306,7 @@ async fn concurrent_imports_never_duplicate_or_partially_apply() -> Result<()> {
 async fn admin(args: &[&str]) -> Result<Output> {
     Ok(tokio::time::timeout(
         Duration::from_secs(20),
-        Command::new(env!("CARGO_BIN_EXE_muros"))
+        Command::new(env!("CARGO_BIN_EXE_cast"))
             .arg("admin")
             .args(args)
             .kill_on_drop(true)

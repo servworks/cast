@@ -21,10 +21,11 @@ async fn fixture(
         root.path().join("server.db").display()
     );
     if publishing {
-        config.publish.attic_endpoint = Some("http://127.0.0.1:1".parse()?);
-        let token = root.path().join("attic-token");
-        std::fs::write(&token, "fixture-attic-token")?;
-        config.publish.attic_token_file = Some(token);
+        config.publish.bank_endpoint = Some("http://127.0.0.1:1".parse()?);
+        config.publish.upstream = "http://127.0.0.1:1".parse()?;
+        let token = root.path().join("bank-token");
+        std::fs::write(&token, "fixture-bank-token")?;
+        config.publish.bank_token_file = Some(token);
     }
     let state = AppState::new(config).await?;
     let repo = database::add_repo(
@@ -197,10 +198,38 @@ async fn snapshots_survive_reopen_repo_deletion_and_protect_all_outputs() -> Res
     Ok(())
 }
 
+fn existing_store_path() -> String {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .find_map(|entry| {
+            let text = entry.to_str()?;
+            let rest = text.strip_prefix("/nix/store/")?;
+            let top = rest.split('/').next()?;
+            let candidate = format!("/nix/store/{top}");
+            crate::server::core::eval::validate_store_path(&candidate)
+                .ok()
+                .map(|()| candidate)
+        })
+        .unwrap_or_else(|| OUT.to_owned())
+}
+
 #[tokio::test]
 async fn publication_retry_is_durable_and_cancellation_ignores_backoff() -> Result<()> {
     let (_root, state, parent, target) = fixture(vec![], true).await?;
-    let (queued, _, _) = handoff(&state, &parent, &target).await?;
+    let store_path = existing_store_path();
+    assert!(
+        enqueue(
+            &state,
+            &parent,
+            &target,
+            target.log_id.as_deref().unwrap(),
+            BTreeMap::from([("out".into(), store_path)]),
+            false
+        )
+        .await?
+    );
+    let queued = publish_queue::Entity::find().one(&state.db).await?.unwrap();
     let (stop, stopped) = watch::channel(false);
     let worker = tokio::spawn(run_loop(state.clone(), stopped));
     let failed = wait_for(&state, &queued.id, |row| row.last_error.is_some()).await?;
@@ -725,7 +754,7 @@ async fn startup_gives_pins_of_earlier_publications_to_their_repository() -> Res
     let mut named = queued.clone().into_active_model();
     named.pin_name = Set(Some("pkg".into()));
     named.update(&state.db).await?;
-    let endpoint = state.config.publish.attic_endpoint.clone().unwrap();
+    let endpoint = state.config.publish.bank_endpoint.clone().unwrap();
     let (_, key) = pin_key(&endpoint, "pkg")?;
     pin_generation::ActiveModel {
         id: Set(key.clone()),
@@ -815,11 +844,11 @@ async fn publications_only_reach_caches_the_repository_may_use() -> Result<()> {
 }
 
 #[tokio::test]
-async fn publications_sharing_a_pin_key_or_a_job_never_run_together() -> Result<()> {
-    let row = |id: &str, job: &str, pin: Option<&str>| publish_queue::Model {
+async fn publications_sharing_a_pin_key_job_or_cache_output_never_run_together() -> Result<()> {
+    let row = |id: &str, job: &str, cache: &str, pin: Option<&str>| publish_queue::Model {
         id: id.into(),
         job_id: job.into(),
-        target_cache: "packages".into(),
+        target_cache: cache.into(),
         pin_name: pin.map(str::to_owned),
         attempts: 0,
         last_error: None,
@@ -830,24 +859,139 @@ async fn publications_sharing_a_pin_key_or_a_job_never_run_together() -> Result<
     let active = HashMap::from([(
         "running".to_owned(),
         Active {
-            queued: row("running", "job-a", Some("pkg")),
+            queued: row("running", "job-a", "packages", Some("pkg")),
+            outputs: BTreeSet::from([OUT.to_owned()]),
             task: idle,
         },
     )]);
+    let other_out = vec![DEV.to_owned()];
+    let same_out = vec![OUT.to_owned()];
     let endpoint: url::Url = "https://cache.example.org/".parse()?;
     for check in [Some(&endpoint), None] {
         assert!(conflicts(
             &active,
-            &row("same-pin", "job-b", Some("pkg")),
+            &row("same-pin", "job-b", "packages", Some("pkg")),
+            &other_out,
             check
         ));
-        assert!(conflicts(&active, &row("same-job", "job-a", None), check));
+        assert!(conflicts(
+            &active,
+            &row("same-job", "job-a", "packages", None),
+            &other_out,
+            check
+        ));
+        assert!(conflicts(
+            &active,
+            &row("same-cache-out", "job-e", "packages", None),
+            &same_out,
+            check
+        ));
         assert!(!conflicts(
             &active,
-            &row("other-pin", "job-c", Some("lib")),
+            &row("other-cache-same-out", "job-f", "bresilla", None),
+            &same_out,
             check
         ));
-        assert!(!conflicts(&active, &row("unpinned", "job-d", None), check));
+        assert!(!conflicts(
+            &active,
+            &row("other-pin", "job-c", "packages", Some("lib")),
+            &other_out,
+            check
+        ));
+        assert!(!conflicts(
+            &active,
+            &row("unpinned", "job-d", "packages", None),
+            &other_out,
+            check
+        ));
+        let mut post_build = row("post-build-same-out", "job-g", "packages", None);
+        post_build.status = "post-build".into();
+        assert!(!conflicts(&active, &post_build, &same_out, check));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_store_path_requeues_job_up_to_limit_then_fails() -> Result<()> {
+    let (_root, state, parent, target) = fixture(vec![], true).await?;
+    let err = crate::server::core::publish::missing_store_path(anyhow::anyhow!(
+        "querying publish closure: path '{OUT}' is not valid"
+    ));
+
+    for attempt in 0..MAX_MISSING_OUTPUT_REQUEUES {
+        let mut current = job::Entity::find_by_id(&target.id)
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .into_active_model();
+        current.status = Set("building".into());
+        current.attempts = Set(1);
+        let current = current.update(&state.db).await?;
+        assert!(
+            enqueue(
+                &state,
+                &parent,
+                &current,
+                current.log_id.as_deref().unwrap(),
+                BTreeMap::from([("out".into(), OUT.into())]),
+                false
+            )
+            .await?
+        );
+        let queued = publish_queue::Entity::find()
+            .filter(publish_queue::Column::Status.eq("queued"))
+            .one(&state.db)
+            .await?
+            .unwrap();
+        retry(&state, &queued, &err).await?;
+
+        let pub_row = publish_queue::Entity::find_by_id(&queued.id)
+            .one(&state.db)
+            .await?
+            .unwrap();
+        assert_eq!(pub_row.status, "cancelled", "attempt {attempt}");
+        let job_row = job::Entity::find_by_id(&target.id)
+            .one(&state.db)
+            .await?
+            .unwrap();
+        assert_eq!(job_row.status, "queued", "attempt {attempt}");
+        assert!(!root_directory(&state, &queued.id)?.exists());
+    }
+
+    let mut exhausted = job::Entity::find_by_id(&target.id)
+        .one(&state.db)
+        .await?
+        .unwrap()
+        .into_active_model();
+    exhausted.status = Set("building".into());
+    exhausted.attempts = Set(1);
+    let exhausted = exhausted.update(&state.db).await?;
+    assert!(
+        enqueue(
+            &state,
+            &parent,
+            &exhausted,
+            exhausted.log_id.as_deref().unwrap(),
+            BTreeMap::from([("out".into(), OUT.into())]),
+            false
+        )
+        .await?
+    );
+    let final_queued = publish_queue::Entity::find()
+        .filter(publish_queue::Column::Status.eq("queued"))
+        .one(&state.db)
+        .await?
+        .unwrap();
+    retry(&state, &final_queued, &err).await?;
+    let final_pub = publish_queue::Entity::find_by_id(&final_queued.id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(final_pub.status, "failed");
+    let final_job = job::Entity::find_by_id(&target.id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(final_job.status, "failed");
     Ok(())
 }

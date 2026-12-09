@@ -90,14 +90,12 @@ impl JobCeilings {
 impl WorkerProfile {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(
-                self.protocol.as_str(),
-                "muros-worker-v2" | "muros-worker-v3"
-            ) && self.policy == "local-only",
+            matches!(self.protocol.as_str(), "cast-worker-v2" | "cast-worker-v3")
+                && self.policy == "local-only",
             "worker must provide the reviewed local-only SSH session policy"
         );
         ensure!(
-            self.jobs.is_none() || self.protocol == "muros-worker-v3",
+            self.jobs.is_none() || self.protocol == "cast-worker-v3",
             "job ceilings need a v3 worker profile"
         );
         if let Some(jobs) = &self.jobs {
@@ -143,7 +141,7 @@ impl WorkerProfile {
     pub fn program(&self, probe: bool) -> Result<String> {
         self.validate()?;
         let mode = if probe { "probe" } else { "build" };
-        Ok(format!("muros-worker-v2-{mode}-{}", self.profile_id))
+        Ok(format!("cast-worker-v2-{mode}-{}", self.profile_id))
     }
 }
 
@@ -299,7 +297,7 @@ mod tests {
     #[test]
     fn inspection_inventory_is_bounded_and_distinct_from_session_limits() -> Result<()> {
         let mut report: WorkerInspection = serde_json::from_value(serde_json::json!({
-            "profile": {"protocol":"muros-worker-v2", "policy":"local-only",
+            "profile": {"protocol":"cast-worker-v2", "policy":"local-only",
                 "package_system":"x86_64-linux", "nix_version":"2.31.4",
                 "cores":3, "max_jobs":2, "profile_id":""},
             "inventory": {"schema_version":1, "kernel_os":"Linux", "kernel_machine":"x86_64",
@@ -365,7 +363,7 @@ mod tests {
     #[test]
     fn worker_profiles_require_the_local_only_protocol_and_bounded_capacity() -> Result<()> {
         let mut profile = WorkerProfile {
-            protocol: "muros-worker-v2".into(),
+            protocol: "cast-worker-v2".into(),
             policy: "local-only".into(),
             package_system: "x86_64-linux".into(),
             nix_version: "2.31.4".into(),
@@ -377,7 +375,7 @@ mod tests {
         profile.profile_id = profile.identity()?;
         profile.validate()?;
         let mut v3 = profile.clone();
-        v3.protocol = "muros-worker-v3".into();
+        v3.protocol = "cast-worker-v3".into();
         v3.jobs = Some(JobCeilings {
             cpus_max: 4,
             features: vec!["kvm".into()],
@@ -385,7 +383,7 @@ mod tests {
             tasks_max: 4096,
             timeout_max: 3600,
         });
-        let nix = r#"{"cores":3,"jobs":{"cpus_max":4,"features":["kvm"],"memory_max":"8G","tasks_max":4096,"timeout_max":3600},"max_jobs":2,"nix_version":"2.31.4","package_system":"x86_64-linux","policy":"local-only","protocol":"muros-worker-v3"}"#;
+        let nix = r#"{"cores":3,"jobs":{"cpus_max":4,"features":["kvm"],"memory_max":"8G","tasks_max":4096,"timeout_max":3600},"max_jobs":2,"nix_version":"2.31.4","package_system":"x86_64-linux","policy":"local-only","protocol":"cast-worker-v3"}"#;
         assert_eq!(
             v3.identity()?,
             format!("{:x}", Sha256::digest(nix)),
@@ -423,14 +421,10 @@ mod tests {
                 .contains("userns")
         );
         let mut downgraded = v3.clone();
-        downgraded.protocol = "muros-worker-v2".into();
+        downgraded.protocol = "cast-worker-v2".into();
         downgraded.profile_id = downgraded.identity()?;
         assert!(downgraded.validate().is_err(), "ceilings need a v3 profile");
-        assert!(
-            profile
-                .program(false)?
-                .starts_with("muros-worker-v2-build-")
-        );
+        assert!(profile.program(false)?.starts_with("cast-worker-v2-build-"));
         profile.cores = 4;
         assert!(profile.validate().is_err());
         profile.cores = 3;

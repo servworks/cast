@@ -5,7 +5,7 @@ assert jobCpusMax >= 1 && jobCpusMax <= 256;
 assert jobTimeoutMax >= 1 && jobTimeoutMax <= 86400;
 let
   profile = {
-    protocol = "muros-worker-v3";
+    protocol = "cast-worker-v3";
     policy = "local-only";
     package_system = pkgs.stdenv.hostPlatform.system;
     nix_version = pkgs.nix.version;
@@ -25,35 +25,35 @@ let
   };
   inspection = import ./worker-inspection.nix { inherit pkgs; profile = report; };
 in pkgs.writeShellApplication {
-  name = "muros-worker-session";
+  name = "cast-worker-session";
   runtimeInputs = [ pkgs.nix ];
   text = ''
     unset NIX_REMOTE NIX_CONFIG NIX_CONF_DIR
     export NIX_USER_CONF_FILES=/dev/null
     case "''${SSH_ORIGINAL_COMMAND:-}" in
-      muros-worker-info-v1)
+      cast-worker-info-v1)
         printf '%s\n' ${pkgs.lib.escapeShellArg (builtins.toJSON report)}
         exit 0
         ;;
-      muros-worker-inspect-v1)
-        exec ${inspection}/bin/muros-worker-inspection
+      cast-worker-inspect-v1)
+        exec ${inspection}/bin/cast-worker-inspection
         ;;
-      'nix-daemon --stdio'|'muros-worker-v2-build-${report.profile_id} --stdio')
+      'nix-daemon --stdio'|'cast-worker-v2-build-${report.profile_id} --stdio')
         cores=${toString cores}
         jobs=${toString maxJobs}
         ;;
-      'muros-worker-v2-probe-${report.profile_id} --stdio')
+      'cast-worker-v2-probe-${report.profile_id} --stdio')
         cores=1
         jobs=1
         ;;
-      'muros-worker-v3-job-${report.profile_id} '*' --stdio')
+      'cast-worker-v3-job-${report.profile_id} '*' --stdio')
         ${if jobs then ''
         read -r _ step timeout own fallback flags _ <<< "$SSH_ORIGINAL_COMMAND"
         reject() {
-          printf '%s\n' 'Invalid Muros job request.' >&2
+          printf '%s\n' 'Invalid Cast job request.' >&2
           exit 126
         }
-        if [[ ! "$step" =~ ^/nix/store/[0-9a-z]{32}-[^/]+/bin/muros$ ]] || [[ ! -x "$step" ]] || [[ ! "$timeout" =~ ^[0-9]{1,6}$ ]] \
+        if [[ ! "$step" =~ ^/nix/store/[0-9a-z]{32}-[^/]+/bin/cast$ ]] || [[ ! -x "$step" ]] || [[ ! "$timeout" =~ ^[0-9]{1,6}$ ]] \
           || (( timeout > ${toString jobTimeoutMax} )) || [[ ! "$own" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$fallback" =~ ^(-|[0-9a-f]{32})$ ]] || [[ ! "$flags" =~ ^(-|[a-zA-Z0-9=,]{1,128})$ ]]; then
           reject
         fi
@@ -67,7 +67,7 @@ in pkgs.writeShellApplication {
           esac
         }
         limits=()
-        mode=(--stdio --workspace /var/tmp/muros-workspace)
+        mode=(--stdio --workspace /var/tmp/cast-workspace)
         if [[ "$flags" != - ]]; then
           IFS=, read -ra items <<< "$flags"
           for item in "''${items[@]}"; do
@@ -100,25 +100,25 @@ in pkgs.writeShellApplication {
         fi
         cache=()
         if [[ "$own" != - ]]; then
-          cache+=("--property=CacheDirectory=muros/$own")
+          cache+=("--property=CacheDirectory=cast/$own")
         fi
         if [[ "$fallback" != - && "$fallback" != "$own" ]]; then
-          cache+=("--property=BindReadOnlyPaths=-/var/cache/private/muros/$fallback:/var/cache/muros-default")
+          cache+=("--property=BindReadOnlyPaths=-/var/cache/private/cast/$fallback:/var/cache/cast-default")
         fi
         exec ${pkgs.systemd}/bin/systemd-run --quiet --pipe --wait --collect --service-type=exec \
-          --unit "muros-job-$(cat /proc/sys/kernel/random/uuid)" \
+          --unit "cast-job-$(cat /proc/sys/kernel/random/uuid)" \
           --property=DynamicUser=yes --property=PrivateTmp=yes --property=ProtectSystem=strict \
           --property=ProtectHome=yes --property=NoNewPrivileges=yes --property=PrivateDevices=yes --property=RestrictNamespaces=yes \
           --property=RuntimeMaxSec="$timeout" --property=MemoryMax=${jobMemoryMax} \
           --property=TasksMax=${toString jobTasksMax} --property=WorkingDirectory=/var/tmp "''${cache[@]}" "''${limits[@]}" \
           -- "$step" step "''${mode[@]}"
         '' else ''
-        printf '%s\n' 'This Muros worker does not run jobs; enable services.muros-worker.jobs.enable.' >&2
+        printf '%s\n' 'This Cast worker does not run jobs; enable services.cast-worker.jobs.enable.' >&2
         exit 126
         ''}
         ;;
       *)
-        printf '%s\n' 'Muros worker profile mismatch or unsupported operation; review and probe this worker again.' >&2
+        printf '%s\n' 'Cast worker profile mismatch or unsupported operation; review and probe this worker again.' >&2
         exit 126
         ;;
     esac

@@ -7,13 +7,13 @@ api-endpoint = "http://localhost:8090/"
 allowed-hosts = ["localhost", "127.0.0.1"]
 
 [database]
-url = "sqlite:///tmp/muros-dev/server.db?mode=rwc"
+url = "sqlite:///tmp/cast-dev/server.db?mode=rwc"
 
 [state]
-path = "/tmp/muros-dev"
+path = "/tmp/cast-dev"
 
 [eval]
 sandbox = false # cgroup delegation is only available under the NixOS service
 
 [build]
-gc-roots = "/tmp/muros-dev/roots"
+gc-roots = "/tmp/cast-dev/roots"

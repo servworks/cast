@@ -10,8 +10,8 @@ work=$(mktemp -d "$base/run.XXXXXX")
 printf '%s\n' "$work" > "$base/latest"
 qemu_pid= controller_invocation= git_pid=
 cleanup() {
-  if [[ -n $controller_invocation && $(systemctl --user show murosd.service -p InvocationID --value) == "$controller_invocation" ]]; then
-    systemctl --user stop murosd.service || true
+  if [[ -n $controller_invocation && $(systemctl --user show castd.service -p InvocationID --value) == "$controller_invocation" ]]; then
+    systemctl --user stop castd.service || true
   fi
   for pid in "$git_pid" "$qemu_pid"; do
     if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
@@ -46,10 +46,10 @@ $(sed 's/^/    /' "$work/admin-host")
 runcmd:
   - [touch, /root/cloud-ready]
 EOF
-printf 'instance-id: muros-portable-%s\nlocal-hostname: muros-debian\n' "${work##*/}" > "$work/meta-data"
-"$MUROS_TEST_MKISOFS" -quiet -output "$work/seed.iso" -volid cidata -joliet -rock "$work/user-data" "$work/meta-data"
-"$MUROS_TEST_QEMU/qemu-img" create -f qcow2 -F qcow2 -b "$image" "$work/disk.qcow2" 16G
-"$MUROS_TEST_QEMU/qemu-system-x86_64" -enable-kvm -cpu host -smp 2 -m 3072 \
+printf 'instance-id: cast-portable-%s\nlocal-hostname: cast-debian\n' "${work##*/}" > "$work/meta-data"
+"$CAST_TEST_MKISOFS" -quiet -output "$work/seed.iso" -volid cidata -joliet -rock "$work/user-data" "$work/meta-data"
+"$CAST_TEST_QEMU/qemu-img" create -f qcow2 -F qcow2 -b "$image" "$work/disk.qcow2" 16G
+"$CAST_TEST_QEMU/qemu-system-x86_64" -enable-kvm -cpu host -smp 2 -m 3072 \
   -display none -serial "file:$work/console.log" -monitor none \
   -drive "file=$work/disk.qcow2,if=virtio,format=qcow2" -drive "file=$work/seed.iso,format=raw,media=cdrom,readonly=on" \
   -netdev user,id=net,hostfwd=tcp:127.0.0.1:22260-:22,hostfwd=tcp:127.0.0.1:22261-:2222 \
@@ -71,19 +71,19 @@ setup=$(readlink -f target/worker-setup)
 mapfile -t paths < <(nix-store -qR "$setup")
 nix-store --export "${paths[@]}" | guest '/nix/var/nix/profiles/default/bin/nix-store --import' > "$work/import.log"
 cat "$work/controller.pub" | guest 'cat > /root/controller.pub'
-setup_bin="$setup/bin/muros-worker-setup"
+setup_bin="$setup/bin/cast-worker-setup"
 ack='--acknowledge-root-equivalent-nix-access --restart-nix-daemon'
 guest 'sha256sum /etc/nix/nix.conf > /root/nix-before.sha256; sha256sum /etc/ssh/sshd_config > /root/ssh-before.sha256'
 guest "$setup_bin plan /root/controller.pub 10.0.2.15 2222 > /root/plan.json"
-guest 'sha256sum -c /root/nix-before.sha256; sha256sum -c /root/ssh-before.sha256; test ! -e /etc/muros-worker'
+guest 'sha256sum -c /root/nix-before.sha256; sha256sum -c /root/ssh-before.sha256; test ! -e /etc/cast-worker'
 if guest "$setup_bin apply /root/plan.json"; then echo 'Unacknowledged apply was accepted.' >&2; exit 1; fi
 guest "sed 's/machine_id/other_machine/' /root/plan.json > /root/tampered-plan.json"
 if guest "$setup_bin apply /root/tampered-plan.json $ack"; then echo 'Tampered plan was accepted.' >&2; exit 1; fi
-guest 'test ! -e /var/lib/muros-worker; test ! -e /etc/muros-worker; sha256sum -c /root/nix-before.sha256'
+guest 'test ! -e /var/lib/cast-worker; test ! -e /etc/cast-worker; sha256sum -c /root/nix-before.sha256'
 guest "$setup_bin apply /root/plan.json $ack" | tee "$work/apply.log"
 guest "$setup_bin status" > "$work/status.log"
-host_key=$(guest "cut -d ' ' -f 1,2 /etc/muros-worker/host_key.pub")
-guest 'sha256sum -c /root/ssh-before.sha256; test -L /nix/var/nix/gcroots/muros-worker'
+host_key=$(guest "cut -d ' ' -f 1,2 /etc/cast-worker/host_key.pub")
+guest 'sha256sum -c /root/ssh-before.sha256; test -L /nix/var/nix/gcroots/cast-worker'
 mkdir -p "$work/state" "$work/git/test/project"
 head -c 32 /dev/urandom > "$work/secret"
 chmod 600 "$work/secret"
@@ -109,46 +109,46 @@ ssh-key-runtime-dir = "$work/runtime"
 probe-expression = "$(readlink -f target/worker-probe)"
 EOF
 bin="$PWD/target/debug"
-"$bin/muros" admin -f "$work/server.toml" db migrate
-token=$("$bin/muros" admin -f "$work/server.toml" make-token --sub fixture --admin '*/*' --validity 1h)
-[[ $(systemctl --user show murosd.service -p LoadState --value) == not-found ]] || { echo 'Refusing to replace an existing user murosd.service.' >&2; exit 1; }
-systemd-run --user --collect --unit=murosd --property=Type=exec --property=Delegate=memory \
+"$bin/cast" admin -f "$work/server.toml" db migrate
+token=$("$bin/cast" admin -f "$work/server.toml" make-token --sub fixture --admin '*/*' --validity 1h)
+[[ $(systemctl --user show castd.service -p LoadState --value) == not-found ]] || { echo 'Refusing to replace an existing user castd.service.' >&2; exit 1; }
+systemd-run --user --collect --unit=castd --property=Type=exec --property=Delegate=memory \
   --property="StandardOutput=append:$work/server.log" --property="StandardError=append:$work/server.log" \
   --setenv="PATH=$PATH" --setenv="NIX_CONFIG=$NIX_CONFIG" --setenv=NIX_USER_CONF_FILES=/dev/null \
-  "$bin/muros" serve -f "$work/server.toml"
-controller_invocation=$(systemctl --user show murosd.service -p InvocationID --value)
+  "$bin/cast" serve -f "$work/server.toml"
+controller_invocation=$(systemctl --user show castd.service -p InvocationID --value)
 address=
 for _ in $(seq 1 100); do
   address=$(grep -oE '127\.0\.0\.1:[0-9]+' "$work/server.log" | tail -1 || true)
   if [[ -n $address ]] && curl -fsS "http://$address/health" >/dev/null; then break; fi
-  systemctl --user is-active --quiet murosd.service
+  systemctl --user is-active --quiet castd.service
   sleep 0.1
 done
 api() { curl --fail-with-body -sS -H "Authorization: Bearer $token" -H 'Content-Type: application/json' "$@"; }
-export MUROS_CONFIG="$work/client.toml"
-"$bin/muros" login portable "http://$address" "$token"
-"$bin/muros" builder add debian --address 127.0.0.1:22261 --user muros-worker --systems x86_64-linux --host-key "$host_key"
-"$bin/muros" builder inspect debian | tee "$work/inspection.json" | jq -e '
+export CAST_CONFIG="$work/client.toml"
+"$bin/cast" login portable "http://$address" "$token"
+"$bin/cast" builder add debian --address 127.0.0.1:22261 --user cast-worker --systems x86_64-linux --host-key "$host_key"
+"$bin/cast" builder inspect debian | tee "$work/inspection.json" | jq -e '
   .inspection_status == "available" and .reported_system == "x86_64-linux"
   and .inventory.memory_total_bytes > 0 and .inventory.store_available_bytes > 0
   and .inventory.processors_available > 0 and .profile.policy == "local-only"'
-"$bin/muros" builder capabilities debian | jq -e 'length == 0'
+"$bin/cast" builder capabilities debian | jq -e 'length == 0'
 test ! -s "$work/state/machines"
-"$bin/muros" builder probe debian --system x86_64-linux | tee "$work/probe.json"
-"$bin/muros" builder capabilities debian | jq -e 'length == 1 and .[0].ready == true and .[0].proof.profile.policy == "local-only"'
-"$bin/muros" builder add debian --address 127.0.0.1:22261 --user muros-worker --systems x86_64-linux --host-key "$host_key" --enabled
+"$bin/cast" builder probe debian --system x86_64-linux | tee "$work/probe.json"
+"$bin/cast" builder capabilities debian | jq -e 'length == 1 and .[0].ready == true and .[0].proof.profile.policy == "local-only"'
+"$bin/cast" builder add debian --address 127.0.0.1:22261 --user cast-worker --systems x86_64-linux --host-key "$host_key" --enabled
 cat > "$work/git/test/project/flake.nix" <<EOF
 {
-  inputs.nixpkgs.url = "path:$MUROS_TEST_NIXPKGS";
+  inputs.nixpkgs.url = "path:$CAST_TEST_NIXPKGS";
   outputs = { self, nixpkgs }: let
     pkgs = import nixpkgs { system = "x86_64-linux"; };
     dependency = builtins.derivation {
-      name = "muros-portable-dependency-${work##*/}"; system = "x86_64-linux";
+      name = "cast-portable-dependency-${work##*/}"; system = "x86_64-linux";
       builder = "\${pkgs.bash}/bin/bash"; preferLocalBuild = true;
       args = [ "-eu" "-c" "test \"\$NIX_BUILD_CORES\" = 1; echo dependency > \"\$out\"" ];
     };
     proof = builtins.derivation {
-      name = "muros-portable-root-${work##*/}"; system = "x86_64-linux";
+      name = "cast-portable-root-${work##*/}"; system = "x86_64-linux";
       builder = "\${pkgs.bash}/bin/bash"; preferLocalBuild = true;
       inherit dependency; outputs = [ "out" "dev" ];
       args = [ "-eu" "-c" "test \"\$NIX_BUILD_CORES\" = 1; read -r value < \"\$dependency\"; test \"\$value\" = dependency; echo debian-worker > \"\$out\"; echo headers > \"\$dev\"" ];
@@ -179,7 +179,7 @@ output=$(jq -r '.[0].outputs[0]' "$work/jobs.json")
 guest "grep -E 'debian-worker|headers' '$output'"
 if [[ -n $emulation ]]; then
   emulator=$(readlink -f target/worker-emulation)
-  emu="$emulator/bin/muros-worker-emulation"
+  emu="$emulator/bin/cast-worker-emulation"
   emu_ack='--acknowledge-host-wide-emulation --restart-nix-daemon'
   mapfile -t paths < <(nix-store -qR "$emulator")
   nix-store --export "${paths[@]}" | guest '/nix/var/nix/profiles/default/bin/nix-store --import' > "$work/emulator-import.log"
@@ -195,25 +195,25 @@ if [[ -n $emulation ]]; then
   if guest "$emu apply /root/emulation-plan.json"; then echo 'Unacknowledged emulation was accepted.' >&2; exit 1; fi
   jq '.registrations[0].flags = "PCF"' "$work/emulation-plan.json" | guest 'cat > /root/tampered-emulation.json'
   if guest "$emu apply /root/tampered-emulation.json $emu_ack"; then echo 'Tampered emulation plan was accepted.' >&2; exit 1; fi
-  guest 'test ! -e /var/lib/muros-worker-emulation; sha256sum -c /root/pre-emulation.sha256 /root/unrelated.sha256'
-  "$bin/muros" builder add debian --address 127.0.0.1:22261 --user muros-worker --systems x86_64-linux,aarch64-linux --host-key "$host_key" --enabled
-  if "$bin/muros" builder probe debian --system aarch64-linux --emulated-on x86_64-linux > "$work/arm-before.json"; then echo 'ARM worked before emulation preparation.' >&2; exit 1; fi
+  guest 'test ! -e /var/lib/cast-worker-emulation; sha256sum -c /root/pre-emulation.sha256 /root/unrelated.sha256'
+  "$bin/cast" builder add debian --address 127.0.0.1:22261 --user cast-worker --systems x86_64-linux,aarch64-linux --host-key "$host_key" --enabled
+  if "$bin/cast" builder probe debian --system aarch64-linux --emulated-on x86_64-linux > "$work/arm-before.json"; then echo 'ARM worked before emulation preparation.' >&2; exit 1; fi
   jq -e '.ready == false and .status == "failed"' "$work/arm-before.json"
   guest 'mkdir -p /run/systemd/system/nix-daemon.service.d; printf "[Service]\nExecStartPre=/bin/false\n" > /run/systemd/system/nix-daemon.service.d/fixture-failure.conf; systemctl daemon-reload; systemctl show nix-daemon.service -p ExecStartPre | grep /bin/false'
   if guest "$emu apply /root/emulation-plan.json $emu_ack"; then echo 'Injected daemon restart failure was ignored.' >&2; exit 1; fi
-  guest 'rm /run/systemd/system/nix-daemon.service.d/fixture-failure.conf; rmdir /run/systemd/system/nix-daemon.service.d; systemctl daemon-reload; systemctl reset-failed nix-daemon.service; test "$(cat /var/lib/muros-worker-emulation/phase)" = preparing; ! systemctl is-active --quiet muros-worker.service'
+  guest 'rm /run/systemd/system/nix-daemon.service.d/fixture-failure.conf; rmdir /run/systemd/system/nix-daemon.service.d; systemctl daemon-reload; systemctl reset-failed nix-daemon.service; test "$(cat /var/lib/cast-worker-emulation/phase)" = preparing; ! systemctl is-active --quiet cast-worker.service'
   if guest "$emu status"; then echo 'Interrupted preparation was reported installed.' >&2; exit 1; fi
-  guest 'mkdir -p /run/systemd/system/muros-worker.service.d; printf "[Service]\nExecStartPre=/bin/false\n" > /run/systemd/system/muros-worker.service.d/fixture-failure.conf; systemctl daemon-reload; systemctl show muros-worker.service -p ExecStartPre | grep /bin/false'
+  guest 'mkdir -p /run/systemd/system/cast-worker.service.d; printf "[Service]\nExecStartPre=/bin/false\n" > /run/systemd/system/cast-worker.service.d/fixture-failure.conf; systemctl daemon-reload; systemctl show cast-worker.service -p ExecStartPre | grep /bin/false'
   if guest "$emu rollback $emu_ack"; then echo 'Injected listener restoration failure was ignored.' >&2; exit 1; fi
-  guest 'test "$(cat /var/lib/muros-worker-emulation/phase)" = rolling-back; test -f /var/lib/muros-worker-emulation/listener-restore; test ! -e /etc/muros-worker-emulation; sha256sum -c /root/pre-emulation.sha256 /root/unrelated.sha256'
-  guest 'rm /run/systemd/system/muros-worker.service.d/fixture-failure.conf; rmdir /run/systemd/system/muros-worker.service.d; systemctl daemon-reload; systemctl reset-failed muros-worker.service'
+  guest 'test "$(cat /var/lib/cast-worker-emulation/phase)" = rolling-back; test -f /var/lib/cast-worker-emulation/listener-restore; test ! -e /etc/cast-worker-emulation; sha256sum -c /root/pre-emulation.sha256 /root/unrelated.sha256'
+  guest 'rm /run/systemd/system/cast-worker.service.d/fixture-failure.conf; rmdir /run/systemd/system/cast-worker.service.d; systemctl daemon-reload; systemctl reset-failed cast-worker.service'
   guest "$emu rollback $emu_ack" | tee "$work/emulation-recovery.log"
-  guest 'systemctl is-active --quiet muros-worker.service; test ! -e /var/lib/muros-worker-emulation; sha256sum -c /root/pre-emulation.sha256 /root/unrelated.sha256'
+  guest 'systemctl is-active --quiet cast-worker.service; test ! -e /var/lib/cast-worker-emulation; sha256sum -c /root/pre-emulation.sha256 /root/unrelated.sha256'
   guest "$emu plan aarch64-linux > /root/emulation-plan.json"
   guest "$emu apply /root/emulation-plan.json $emu_ack" | tee "$work/emulation-apply.json"
   if guest "$setup_bin rollback $ack"; then echo 'Native worker removal bypassed emulation ownership.' >&2; exit 1; fi
-  guest 'sha256sum -c /root/unrelated.sha256 /root/ssh-before.sha256; grep "flags: PF" /proc/sys/fs/binfmt_misc/muros-aarch64-linux'
-  "$bin/muros" builder probe debian --system aarch64-linux --emulated-on x86_64-linux > "$work/arm-proof.json"
+  guest 'sha256sum -c /root/unrelated.sha256 /root/ssh-before.sha256; grep "flags: PF" /proc/sys/fs/binfmt_misc/cast-aarch64-linux'
+  "$bin/cast" builder probe debian --system aarch64-linux --emulated-on x86_64-linux > "$work/arm-proof.json"
   jq -e '.ready and .request.mode == "emulated" and .proof.report.bash_hosttype == "aarch64"' "$work/arm-proof.json"
   mkdir -p "$work/git/test/arm"
   sed 's/x86_64-linux/aarch64-linux/g' "$work/git/test/project/flake.nix" > "$work/git/test/arm/flake.nix"
@@ -234,7 +234,7 @@ if [[ -n $emulation ]]; then
   arm_bash=$(nix derivation show "$(jq -r '.[0].drv_path' "$work/arm-jobs.json")" | jq -er 'to_entries[0].value.env.builder')
   native_bash=$(nix derivation show "$(jq -r '.[0].drv_path' "$work/jobs.json")" | jq -er 'to_entries[0].value.env.builder')
   guest "$native_bash -s -- '$arm_bash'" <<'EOF'
-exec -a muros-argv0 "$1" -c 'test "$0" = muros-argv0'
+exec -a cast-argv0 "$1" -c 'test "$0" = cast-argv0'
 EOF
 fi
 old_boot=$(guest 'cat /proc/sys/kernel/random/boot_id')
@@ -247,24 +247,24 @@ for _ in $(seq 1 90); do
 done
 [[ -n $new_boot && $new_boot != "$old_boot" ]]
 guest "$setup_bin status"
-"$bin/muros" builder probe debian --system x86_64-linux > "$work/probe-after-reboot.json"
+"$bin/cast" builder probe debian --system x86_64-linux > "$work/probe-after-reboot.json"
 if [[ -n $emulation ]]; then
   guest "$emu status" > "$work/emulation-after-reboot.json"
   guest 'sha256sum -c /root/unrelated.sha256'
-  "$bin/muros" builder probe debian --system aarch64-linux --emulated-on x86_64-linux > "$work/arm-after-reboot.json"
+  "$bin/cast" builder probe debian --system aarch64-linux --emulated-on x86_64-linux > "$work/arm-after-reboot.json"
   guest 'printf "0\n" > /proc/sys/fs/binfmt_misc/status'
   if guest "$emu status"; then echo 'Globally disabled emulation was reported healthy.' >&2; exit 1; fi
   guest 'printf "1\n" > /proc/sys/fs/binfmt_misc/status'
-  guest 'cp -p /etc/muros-worker-emulation/nix.conf /root/emulation-nix.conf; printf "\n# operator edit\n" >> /etc/muros-worker-emulation/nix.conf'
+  guest 'cp -p /etc/cast-worker-emulation/nix.conf /root/emulation-nix.conf; printf "\n# operator edit\n" >> /etc/cast-worker-emulation/nix.conf'
   if guest "$emu rollback $emu_ack"; then echo 'Emulation rollback overwrote file drift.' >&2; exit 1; fi
-  guest 'cp -p /root/emulation-nix.conf /etc/muros-worker-emulation/nix.conf; printf "0\n" > /proc/sys/fs/binfmt_misc/muros-aarch64-linux'
+  guest 'cp -p /root/emulation-nix.conf /etc/cast-worker-emulation/nix.conf; printf "0\n" > /proc/sys/fs/binfmt_misc/cast-aarch64-linux'
   if guest "$emu rollback $emu_ack"; then echo 'Emulation rollback overwrote kernel drift.' >&2; exit 1; fi
-  guest 'printf "1\n" > /proc/sys/fs/binfmt_misc/muros-aarch64-linux; systemctl is-active --quiet muros-worker.service'
+  guest 'printf "1\n" > /proc/sys/fs/binfmt_misc/cast-aarch64-linux; systemctl is-active --quiet cast-worker.service'
   guest "$emu rollback $emu_ack" | tee "$work/emulation-rollback.log"
-  guest 'sha256sum -c /root/pre-emulation.sha256 /root/unrelated.sha256 /root/ssh-before.sha256; test ! -e /proc/sys/fs/binfmt_misc/muros-aarch64-linux; test ! -e /etc/muros-worker-emulation; test ! -L /nix/var/nix/gcroots/muros-worker-emulation; ! systemctl is-enabled --quiet muros-worker-emulation.service'
-  if "$bin/muros" builder probe debian --system aarch64-linux --emulated-on x86_64-linux > "$work/arm-after-rollback.json"; then echo 'ARM remained enabled after rollback.' >&2; exit 1; fi
+  guest 'sha256sum -c /root/pre-emulation.sha256 /root/unrelated.sha256 /root/ssh-before.sha256; test ! -e /proc/sys/fs/binfmt_misc/cast-aarch64-linux; test ! -e /etc/cast-worker-emulation; test ! -L /nix/var/nix/gcroots/cast-worker-emulation; ! systemctl is-enabled --quiet cast-worker-emulation.service'
+  if "$bin/cast" builder probe debian --system aarch64-linux --emulated-on x86_64-linux > "$work/arm-after-rollback.json"; then echo 'ARM remained enabled after rollback.' >&2; exit 1; fi
   jq -e '.ready == false and .status == "failed"' "$work/arm-after-rollback.json"
-  "$bin/muros" builder probe debian --system x86_64-linux > "$work/native-after-emulation.json"
+  "$bin/cast" builder probe debian --system x86_64-linux > "$work/native-after-emulation.json"
   old_boot=$(guest 'cat /proc/sys/kernel/random/boot_id')
   guest reboot || true
   sleep 3
@@ -274,14 +274,14 @@ if [[ -n $emulation ]]; then
     sleep 2
   done
   [[ -n $new_boot && $new_boot != "$old_boot" ]]
-  guest 'sha256sum -c /root/pre-emulation.sha256 /root/unrelated.sha256; test ! -e /proc/sys/fs/binfmt_misc/muros-aarch64-linux'
+  guest 'sha256sum -c /root/pre-emulation.sha256 /root/unrelated.sha256; test ! -e /proc/sys/fs/binfmt_misc/cast-aarch64-linux'
   guest "$setup_bin status"
-  "$bin/muros" builder probe debian --system x86_64-linux > "$work/native-after-rollback-reboot.json"
-  printf '%s\n' 'MUROS_PORTABLE_EMULATION_OK Debian13 ARM-sandbox argv0 reviewed-plan conflict-refusal reboot drift-refusal interrupted-apply rollback-retry native-continuity unrelated-formats-preserved'
+  "$bin/cast" builder probe debian --system x86_64-linux > "$work/native-after-rollback-reboot.json"
+  printf '%s\n' 'CAST_PORTABLE_EMULATION_OK Debian13 ARM-sandbox argv0 reviewed-plan conflict-refusal reboot drift-refusal interrupted-apply rollback-retry native-continuity unrelated-formats-preserved'
 fi
 guest 'cp -p /etc/nix/nix.conf /root/installed.nix.conf; printf "\n# operator edit\n" >> /etc/nix/nix.conf'
 if guest "$setup_bin rollback $ack"; then echo 'Rollback overwrote operator drift.' >&2; exit 1; fi
-guest 'grep -q "operator edit" /etc/nix/nix.conf; systemctl is-active --quiet muros-worker.service; cp -p /root/installed.nix.conf /etc/nix/nix.conf'
+guest 'grep -q "operator edit" /etc/nix/nix.conf; systemctl is-active --quiet cast-worker.service; cp -p /root/installed.nix.conf /etc/nix/nix.conf'
 guest "$setup_bin rollback $ack" | tee "$work/rollback.log"
-guest 'sha256sum -c /root/nix-before.sha256; sha256sum -c /root/ssh-before.sha256; ! getent passwd muros-worker; test ! -e /etc/muros-worker; test ! -L /nix/var/nix/gcroots/muros-worker; systemctl is-active --quiet nix-daemon.service; ! systemctl is-active --quiet muros-worker.service'
-printf '%s\n' 'MUROS_PORTABLE_WORKER_OK Debian13 existing-Nix reviewed-setup native-probe root-flake dependency aliases named-outputs reboot rollback-drift preserved-admin-SSH'
+guest 'sha256sum -c /root/nix-before.sha256; sha256sum -c /root/ssh-before.sha256; ! getent passwd cast-worker; test ! -e /etc/cast-worker; test ! -L /nix/var/nix/gcroots/cast-worker; systemctl is-active --quiet nix-daemon.service; ! systemctl is-active --quiet cast-worker.service'
+printf '%s\n' 'CAST_PORTABLE_WORKER_OK Debian13 existing-Nix reviewed-setup native-probe root-flake dependency aliases named-outputs reboot rollback-drift preserved-admin-SSH'

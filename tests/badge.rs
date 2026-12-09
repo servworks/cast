@@ -3,7 +3,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use muros::server::{
+use cast::server::{
     AppState,
     api::router,
     config::Config,
@@ -78,7 +78,7 @@ async fn badges_use_latest_branch_state_without_reflecting_untrusted_text() -> R
     );
     assert!(
         String::from_utf8(to_bytes(response.into_body(), 4096).await?.to_vec())?
-            .contains("muros: unknown")
+            .contains("cast: unknown")
     );
     let first = pipeline::enqueue(&f.state, &f.repo.id, "main", &f.head)
         .await?
@@ -105,7 +105,7 @@ async fn badges_use_latest_branch_state_without_reflecting_untrusted_text() -> R
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         let svg = String::from_utf8(to_bytes(response.into_body(), 4096).await?.to_vec())?;
-        assert!(svg.contains(&format!("muros: {text}")));
+        assert!(svg.contains(&format!("cast: {text}")));
         assert!(!svg.contains("script"));
     }
     let branch = "<script>alert(1)</script>";
@@ -126,7 +126,7 @@ async fn badges_use_latest_branch_state_without_reflecting_untrusted_text() -> R
         .oneshot(badge(&format!("{}?{}", url.path(), url.query().unwrap())))
         .await?;
     let svg = String::from_utf8(to_bytes(response.into_body(), 4096).await?.to_vec())?;
-    assert!(svg.contains("muros: passing"));
+    assert!(svg.contains("cast: passing"));
     assert!(!svg.contains("script"));
     repo::ActiveModel {
         id: Set(f.repo.id.clone()),
@@ -138,7 +138,7 @@ async fn badges_use_latest_branch_state_without_reflecting_untrusted_text() -> R
     let response = app.oneshot(badge("/badge/alias/local-name.svg")).await?;
     assert!(
         String::from_utf8(to_bytes(response.into_body(), 4096).await?.to_vec())?
-            .contains("muros: disabled")
+            .contains("cast: disabled")
     );
     Ok(())
 }
@@ -170,9 +170,9 @@ async fn browser_badges() -> Result<()> {
     let address = listener.local_addr()?;
     let app = router(f.state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    let result = tokio::process::Command::new(std::env::var("MUROS_TEST_NODE")?)
+    let result = tokio::process::Command::new(std::env::var("CAST_TEST_NODE")?)
         .arg("../tests/forge-browser.cjs")
-        .env("MUROS_FORGE_URL", format!("http://{address}"))
+        .env("CAST_FORGE_URL", format!("http://{address}"))
         .kill_on_drop(true)
         .status()
         .await;

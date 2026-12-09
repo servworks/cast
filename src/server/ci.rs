@@ -335,7 +335,7 @@ pub fn job_name(attr: &str) -> Option<&str> {
     attr.strip_prefix(JOB)?.strip_prefix("::")
 }
 
-/// The `muros` executable for workers whose native system is `system`.
+/// The `cast` executable for workers whose native system is `system`.
 fn step_path(state: &AppState, system: &str) -> Result<PathBuf> {
     let step = if system == crate::server::core::recipes::native_system() {
         std::env::current_exe()?
@@ -343,16 +343,16 @@ fn step_path(state: &AppState, system: &str) -> Result<PathBuf> {
         state
             .config
             .jobs
-            .muros_step
+            .cast_step
             .get(system)
             .cloned()
             .with_context(|| {
-                format!("no muros binary for {system} workers; set jobs.muros-step.{system}")
+                format!("no cast binary for {system} workers; set jobs.cast-step.{system}")
             })?
     };
     ensure!(
         step.starts_with("/nix/store/") && step.is_file(),
-        "muros for {system} must be installed from the Nix store to run jobs on workers"
+        "cast for {system} must be installed from the Nix store to run jobs on workers"
     );
     Ok(step)
 }
@@ -737,7 +737,7 @@ fn environment_path(environment: &job::Model) -> Result<String> {
     let paths = crate::server::scheduler::output_paths(&environment.outputs);
     paths
         .into_iter()
-        .find(|path| path.contains("-muros-env-"))
+        .find(|path| path.contains("-cast-env-"))
         .context("the job environment has no output path")
 }
 
@@ -801,7 +801,7 @@ async fn execute(
     };
     if let Some(error) = &error {
         let _ = capture
-            .append(format!("\n[muros: {error}]\n").into_bytes())
+            .append(format!("\n[cast: {error}]\n").into_bytes())
             .await;
     }
     if let Err(error) = crate::server::logs::finish(state, &id, &capture).await {
@@ -997,13 +997,13 @@ pub async fn probe(
         );
         ensure!(
             report["version"] == env!("CARGO_PKG_VERSION"),
-            "the worker ran muros-step {}, not {}",
+            "the worker ran cast-step {}, not {}",
             report["version"],
             env!("CARGO_PKG_VERSION")
         );
         ensure!(
             report["system"] == system.as_str(),
-            "the worker's muros-step runs as {}, not as its native {system}",
+            "the worker's cast-step runs as {}, not as its native {system}",
             report["system"]
         );
         Ok::<_, anyhow::Error>(report)
@@ -1261,7 +1261,7 @@ async fn handshake(
         .map_err(infrastructure)?;
     let Some((Frame::Reply { ok, n, result }, _)) = answer else {
         bail!(
-            "the worker's muros-step does not speak job protocol {}",
+            "the worker's cast-step does not speak job protocol {}",
             job_protocol::VERSION
         );
     };
@@ -1279,7 +1279,7 @@ async fn handshake(
         .collect();
     ensure!(
         missing.is_empty(),
-        "the worker's muros-step lacks {}",
+        "the worker's cast-step lacks {}",
         missing.join(", ")
     );
     Ok(())
@@ -1340,7 +1340,7 @@ async fn session(
     capture
         .append(
             format!(
-                "[muros: copying the job environment to {}]\n",
+                "[cast: copying the job environment to {}]\n",
                 binding.machine.name
             )
             .into_bytes(),
@@ -1490,9 +1490,9 @@ async fn session(
                 }
                 Some((Frame::Artifact { name }, bytes)) => {
                     if let Some(artifact) = uploads.chunk(state, name, &bytes).await? {
-                        let mut note = format!("[muros: stored artifact {} ({} files, {} bytes)]\n", artifact.name, artifact.files, artifact.size);
+                        let mut note = format!("[cast: stored artifact {} ({} files, {} bytes)]\n", artifact.name, artifact.files, artifact.size);
                         if let Some(first) = artifact.nix_linked.first() {
-                            note += &format!("[muros: warning: {} file(s) of artifact {} need /nix/store on the target host, such as {first}]\n", artifact.nix_linked.len(), artifact.name);
+                            note += &format!("[cast: warning: {} file(s) of artifact {} need /nix/store on the target host, such as {first}]\n", artifact.nix_linked.len(), artifact.name);
                         }
                         capture.append(note.into_bytes()).await?;
                     }

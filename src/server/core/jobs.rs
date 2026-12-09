@@ -170,12 +170,12 @@ fn package_name(name: &str) -> bool {
         })
 }
 
-/// Checks `muros.defaults` on its own: known fields with valid values, nothing a job alone sets.
+/// Checks `cast.defaults` on its own: known fields with valid values, nothing a job alone sets.
 pub fn validate_defaults(defaults: &Value) -> Result<()> {
     let probe = serde_json::json!({ "name": "defaults", "run": "true" });
     JobSpec::from_lua(defaults, &probe, "x86_64-linux")
         .map(|_| ())
-        .context("muros.defaults")
+        .context("cast.defaults")
 }
 
 impl JobSpec {
@@ -187,7 +187,7 @@ impl JobSpec {
                 for (key, value) in object {
                     ensure!(
                         !(inherited && matches!(key.as_str(), "function" | "run" | "name")),
-                        "muros.defaults cannot set {key}"
+                        "cast.defaults cannot set {key}"
                     );
                     let replaced = match key.as_str() {
                         "shell" => own("packages"),

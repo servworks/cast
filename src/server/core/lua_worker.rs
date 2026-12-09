@@ -1,4 +1,4 @@
-//! The isolated Lua worker: murosd, murosadm and `muros exec` evaluate `.muros.lua` in a
+//! The isolated Lua worker: castd, castadm and `cast exec` evaluate `.cast.lua` in a
 //! bubblewrap sandbox by re-running their own executable with `--lua-worker`.
 
 use std::{
@@ -112,7 +112,7 @@ pub fn command(
         .arg("/worktree")
         .arg("--ro-bind")
         .arg(executable)
-        .arg("/muros-worker")
+        .arg("/cast-worker")
         .arg("--ro-bind")
         .arg(request)
         .arg("/request.json");
@@ -127,7 +127,7 @@ pub fn command(
             "--chdir",
             "/worktree",
             "--",
-            "/muros-worker",
+            "/cast-worker",
             "--lua-worker",
             "/request.json",
         ])

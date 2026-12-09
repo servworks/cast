@@ -117,7 +117,7 @@ impl Drop for Collection {
 impl Observer {
     pub fn new() -> Result<Self> {
         let directory = tempfile::Builder::new()
-            .prefix("muros-events-")
+            .prefix("cast-events-")
             .tempdir_in("/tmp")?;
         let listener = UnixListener::bind(directory.path().join("activity"))?;
         Ok(Self {

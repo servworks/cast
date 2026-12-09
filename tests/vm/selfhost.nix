@@ -17,7 +17,7 @@ let
     virtualisation.diskSize = 32768;
   };
 in pkgs.testers.runNixOSTest {
-  name = "muros-selfhost-ci";
+  name = "cast-selfhost-ci";
   nodes = {
     origin = { ... }: {
       imports = [ common ];
@@ -30,11 +30,11 @@ in pkgs.testers.runNixOSTest {
       systemd.services.git-fixture = {
         wantedBy = [ "multi-user.target" ]; path = [ pkgs.git pkgs.coreutils pkgs.nix ];
         preStart = ''
-          mkdir -p /srv/git/muros/source
-          cp -R ${source}/. /srv/git/muros/source/
-          chmod -R u+w /srv/git/muros
-          cd /srv/git/muros
-          cp source/integration-tests/selfhost.muros.lua .muros.lua
+          mkdir -p /srv/git/cast/source
+          cp -R ${source}/. /srv/git/cast/source/
+          chmod -R u+w /srv/git/cast
+          cd /srv/git/cast
+          cp source/tests/vm/selfhost.cast.lua .cast.lua
           git init -b main; git config user.name fixture; git config user.email fixture@example.org
           git add .
           nix flake lock ./source --override-input nixpkgs path:${pkgs.path} --override-input crane path:${craneSource}
@@ -49,9 +49,20 @@ in pkgs.testers.runNixOSTest {
           listen = [ { addr = "0.0.0.0"; port = 8081; } ];
           root = pkgs.writeTextDir "nix-cache-info" "StoreDir: /nix/store\n";
         };
+        virtualHosts.cache = {
+          listen = [ { addr = "0.0.0.0"; port = 8082; } ];
+          locations."/" = {
+            proxyPass = "http://127.0.0.1:8080";
+            extraConfig = ''
+              client_max_body_size 0;
+              proxy_request_buffering off;
+              proxy_set_header X-Attic-Nar-Info-Preamble-Size $http_x_bank_nar_info_preamble_size;
+            '';
+          };
+        };
       };
       environment.systemPackages = [ pkgs.git pkgs.attic-server pkgs.sqlite ];
-      networking.firewall.allowedTCPPorts = [ 9418 8080 8081 ];
+      networking.firewall.allowedTCPPorts = [ 9418 8080 8081 8082 ];
       virtualisation.memorySize = 2048;
     };
     builder = { ... }: {
@@ -65,23 +76,23 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ common module ];
-      services.murosd = {
+      services.castd = {
         enable = true; inherit package;
-        credentials = { token-secret = "/var/lib/muros-token"; builder-key = "/var/lib/muros-ssh"; };
+        credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 1024; memory-limit = 2048 * 1024 * 1024; timeout = "5m"; };
-          build = { max-concurrent = 1; timeout = "30m"; max-silent-time = "20m"; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
+          build = { max-concurrent = 1; timeout = "30m"; max-silent-time = "20m"; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
           publish = {
-            attic-endpoint = "http://origin:8080"; direct-endpoint = "http://origin:8080"; upstream = "http://origin:8081";
-            attic-token-file = "/var/lib/murosd/attic-token";
+            bank-endpoint = "http://origin:8082"; direct-endpoint = "http://origin:8082"; upstream = "http://origin:8081";
+            bank-token-file = "/var/lib/castd/bank-token";
           };
-          token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
         };
       };
       systemd.tmpfiles.rules = [
-        "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901"
-        "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
       ];
       environment.systemPackages = [ package ];
       virtualisation.memorySize = 4096;
@@ -99,20 +110,20 @@ in pkgs.testers.runNixOSTest {
     origin.wait_for_unit("atticd.service")
     origin.wait_for_unit("nginx.service")
     builder.wait_for_unit("sshd.service")
-    server.wait_for_unit("murosd.service")
+    server.wait_for_unit("castd.service")
     for machine in [server, builder]:
         for check in expected.values():
             machine.succeed("nix-store --check-validity " + check["output"])
             machine.succeed("nix-store --delete " + check["output"])
             machine.fail("nix-store --check-validity " + check["output"])
-    revision = origin.succeed("git -C /srv/git/muros rev-parse HEAD").strip()
+    revision = origin.succeed("git -C /srv/git/cast rev-parse HEAD").strip()
     cache_token = origin.succeed("ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE= atticadm -f ${atticConfig} make-token --sub selfhost --validity 1h --push '*' --pull '*' --create-cache '*'").strip()
     body = json.dumps({"keypair": "Generate", "is_public": True, "store_dir": "/nix/store", "priority": 40, "upstream_cache_key_names": []})
-    origin.succeed(f"curl -fsS -X POST -H 'Authorization: Bearer {cache_token}' -H 'Content-Type: application/json' --data {shlex.quote(body)} http://127.0.0.1:8080/_api/v1/cache-config/muros-ci")
-    server.succeed("printf %s " + shlex.quote(cache_token) + " > /var/lib/murosd/attic-token; chown murosd:murosd /var/lib/murosd/attic-token; chmod 600 /var/lib/murosd/attic-token")
-    server.succeed("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n' > /var/lib/murosd/adm.toml""")
-    token = server.succeed("muros admin -f /var/lib/murosd/adm.toml make-token --sub selfhost --admin '*/*'").strip()
+    origin.succeed(f"curl -fsS -X POST -H 'Authorization: Bearer {cache_token}' -H 'Content-Type: application/json' --data {shlex.quote(body)} http://127.0.0.1:8080/_api/v1/cache-config/cast-ci")
+    server.succeed("printf %s " + shlex.quote(cache_token) + " > /var/lib/castd/bank-token; chown castd:castd /var/lib/castd/bank-token; chmod 600 /var/lib/castd/bank-token")
+    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub selfhost --admin '*/*'").strip()
 
     def api(method, path, body=None):
         command = f"curl -fsS -X {method} -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json' "
@@ -124,29 +135,29 @@ in pkgs.testers.runNixOSTest {
     ${import ./enroll-worker.nix { inherit pkgs; }}
     api("POST", "builders", {"name": "remote", "address": "builder", "systems": ["${system}"], "enabled": True, "host_key": "${builtins.concatStringsSep " " (pkgs.lib.take 2 (pkgs.lib.splitString " " keys.snakeOilEd25519PublicKey))}"})
     verify_worker()
-    api("POST", "repos", {"owner": "self", "name": "muros", "url": "git://origin/muros", "poll_interval": 2})
-    api("PUT", "repos/self/muros/caches", {"caches": ["muros-ci"]})
+    api("POST", "repos", {"owner": "self", "name": "cast", "url": "git://origin/cast", "poll_interval": 2})
+    api("PUT", "repos/self/cast/caches", {"caches": ["cast-ci"]})
     try:
         deadline = time.monotonic() + 2700
         next_progress = time.monotonic()
         while time.monotonic() < deadline:
-            runs = api("GET", "repos/self/muros/runs")
+            runs = api("GET", "repos/self/cast/runs")
             if len(runs) == 1 and runs[0]["status"] in {"succeeded", "failed"}:
                 break
             if time.monotonic() >= next_progress:
                 progress = api("GET", f"runs/{runs[0]['id']}/jobs") if len(runs) == 1 else []
-                print("MUROS_SELFHOST_PROGRESS", json.dumps([{key: job[key] for key in ["attr", "status", "attempts", "error"]} for job in progress]), flush=True)
+                print("CAST_SELFHOST_PROGRESS", json.dumps([{key: job[key] for key in ["attr", "status", "attempts", "error"]} for job in progress]), flush=True)
                 print(builder.succeed("ps -C rustc -o pid,etime,time,pcpu,comm --no-headers || true"), flush=True)
                 next_progress = time.monotonic() + 60
             time.sleep(1)
         else:
             raise AssertionError("self-hosted CI exceeded its 2700-second fixture deadline")
-        run = api("GET", "repos/self/muros/runs")[0]
+        run = api("GET", "repos/self/cast/runs")[0]
         jobs = api("GET", f"runs/{run['id']}/jobs")
         assert run["status"] == "succeeded" and run["commit"] == revision, (run, jobs)
     except Exception:
-        print(server.succeed("journalctl -u murosd --no-pager -n 150"))
-        for run in api("GET", "repos/self/muros/runs"):
+        print(server.succeed("journalctl -u castd --no-pager -n 150"))
+        for run in api("GET", "repos/self/cast/runs"):
             failed_jobs = api("GET", f"runs/{run['id']}/jobs")
             print(failed_jobs)
             for job in failed_jobs:
@@ -170,13 +181,13 @@ in pkgs.testers.runNixOSTest {
         assert {"fmt": "cargo fmt", "clippy": "-D warnings", "tests": "test result: ok"}[name] in build_log, build_log
         server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{job['id']}/log > /tmp/selfhost-{name}.log")
         server.copy_from_vm(f"/tmp/selfhost-{name}.log")
-    query = "SELECT o.store_path FROM object o JOIN cache c ON o.cache_id=c.id WHERE c.name='muros-ci';"
+    query = "SELECT o.store_path FROM object o JOIN cache c ON o.cache_id=c.id WHERE c.name='cast-ci';"
     published = origin.succeed("sqlite3 /var/lib/atticd/server.db " + shlex.quote(query)).splitlines()
     closure = set(server.succeed("nix path-info --recursive " + " ".join(check["output"] for check in expected.values())).splitlines())
     assert set(published) == closure, (published, closure)
     report = {"revision": revision, "jobs": jobs, "published": published, "source": "${source}"}
     server.succeed("printf %s " + shlex.quote(json.dumps(report, indent=2)) + " > /tmp/selfhost-report.json")
     server.copy_from_vm("/tmp/selfhost-report.json")
-    print("MUROS_SELFHOST_CI_OK", json.dumps(report))
+    print("CAST_SELFHOST_CI_OK", json.dumps(report))
   '';
 }

@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::server::forge::{
+    castd::{Castd, Page, Repo, bounded},
     config::{Config, Instance, Kind, token},
-    murosd::{Murosd, Page, Repo, bounded},
 };
 
 const OWNERS: usize = 10_000;
@@ -170,7 +170,7 @@ impl Store {
 
 pub struct Follower {
     config: Arc<Config>,
-    murosd: Murosd,
+    castd: Castd,
     client: reqwest::Client,
     store: Store,
     repos: HashMap<String, Repo>,
@@ -240,16 +240,16 @@ fn describe(text: &str) -> String {
 }
 
 impl Follower {
-    pub fn new(config: Arc<Config>, murosd: Murosd) -> Result<Self> {
+    pub fn new(config: Arc<Config>, castd: Castd) -> Result<Self> {
         let store = Store::open(&config.state_directory)?;
         Ok(Self {
             config,
-            murosd,
+            castd,
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(600))
-                .user_agent(concat!("muros-forge/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!("cast-forge/", env!("CARGO_PKG_VERSION")))
                 .build()?,
             store,
             repos: HashMap::new(),
@@ -272,7 +272,7 @@ impl Follower {
                 _ = stopped.changed() => break,
                 result = self.step(Duration::from_secs(30)) => {
                     if let Err(error) = result {
-                        tracing::warn!(%error, "following the murosd feed");
+                        tracing::warn!(%error, "following the castd feed");
                         tokio::select! {
                             _ = stopped.changed() => break,
                             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -298,7 +298,7 @@ impl Follower {
             self.store.instances = configured;
             self.store.save()?;
         }
-        let (events, cursor) = match self.murosd.feed(self.store.cursor, wait).await? {
+        let (events, cursor) = match self.castd.feed(self.store.cursor, wait).await? {
             Page::Gone { cursor } => {
                 tracing::warn!(
                     expired = self.store.cursor,
@@ -334,7 +334,7 @@ impl Follower {
     async fn resync(&mut self, only: Option<&std::collections::BTreeSet<String>>) -> Result<()> {
         let config = self.config.clone();
         self.repos.clear();
-        for repo in self.murosd.repos().await? {
+        for repo in self.castd.repos().await? {
             let Some(target) = Self::target(&config, &repo)? else {
                 continue;
             };
@@ -346,7 +346,7 @@ impl Follower {
                 continue;
             }
             let mut seen = std::collections::HashSet::new();
-            for run in self.murosd.runs(&repo.owner, &repo.name).await? {
+            for run in self.castd.runs(&repo.owner, &repo.name).await? {
                 let (id, commit) = (text(&run, "id"), text(&run, "commit"));
                 if crate::server::core::git::validate_object_id(&commit).is_err()
                     || !seen.insert(commit.clone())
@@ -377,7 +377,7 @@ impl Follower {
     async fn repository(&mut self, name: &str) -> Result<Option<Repo>> {
         if !self.repos.contains_key(name) {
             self.repos = self
-                .murosd
+                .castd
                 .repos()
                 .await?
                 .into_iter()
@@ -566,10 +566,7 @@ impl Follower {
             Some("release") => self.release(target, event).await,
             Some("comment") => self.comment(target, event).await,
             Some(other) => {
-                tracing::debug!(
-                    event = other,
-                    "ignoring an emit muros-forge does not handle"
-                );
+                tracing::debug!(event = other, "ignoring an emit cast-forge does not handle");
                 Ok(())
             }
             None => Ok(()),
@@ -631,7 +628,7 @@ impl Follower {
             let archive = directory
                 .path()
                 .join(crate::server::core::artifacts::file_name(&name));
-            let size = self.murosd.artifact(&job, &name, &archive).await?;
+            let size = self.castd.artifact(&job, &name, &archive).await?;
             let file = crate::server::core::artifacts::file_name(&name);
             self.upload(target, &created, &archive, size, &file).await?;
         }
@@ -652,7 +649,7 @@ impl Follower {
             .context("release response without id")?;
         let request = match target.instance.kind {
             Kind::Gitea => {
-                let boundary = format!("muros-{id}-{size}");
+                let boundary = format!("cast-{id}-{size}");
                 let head = format!(
                     "--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"{file}\"\r\nContent-Type: application/x-tar\r\n\r\n"
                 );

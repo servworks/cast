@@ -9,11 +9,11 @@ let
     outputHashAlgo = "sha256";
     outputHash = builtins.hashString "sha256" "${text}\n";
   };
-  cached = check "muros-cached" "cached";
-  local = check "muros-local" "local";
+  cached = check "cast-cached" "cached";
+  local = check "cast-local" "local";
   fixture = pkgs.writeText "flake.nix" ''
     {
-      outputs = _: builtins.trace ("muros-eval-head" + builtins.concatStringsSep "" (builtins.genList (_: "x") 10000) + "muros-eval-tail") (let
+      outputs = _: builtins.trace ("cast-eval-head" + builtins.concatStringsSep "" (builtins.genList (_: "x") 10000) + "cast-eval-tail") (let
         check = name: text: builtins.derivation {
           inherit name;
           system = "${system}";
@@ -24,13 +24,13 @@ let
           outputHash = builtins.hashString "sha256" "''${text}\n";
         };
       in { checks.${system} = {
-        cached = check "muros-cached" "cached";
-        local = check "muros-local" "local";
-        fresh = check "muros-fresh" "fresh";
+        cached = check "cast-cached" "cached";
+        local = check "cast-local" "local";
+        fresh = check "cast-fresh" "fresh";
       }; });
     }
   '';
-  cache = pkgs.runCommand "muros-eval-cache" { nativeBuildInputs = [ pkgs.nix ]; } ''
+  cache = pkgs.runCommand "cast-eval-cache" { nativeBuildInputs = [ pkgs.nix ]; } ''
     mkdir -p $out/nar
     nix-store --dump ${cached} > $out/nar/cached.nar
     hash=$(nix --extra-experimental-features nix-command hash file --type sha256 --base32 $out/nar/cached.nar)
@@ -51,19 +51,19 @@ let
   '';
   server = memory: { ... }: {
     imports = [ module ];
-    services.murosd = {
+    services.castd = {
       enable = true;
       inherit package;
-      credentials.token-secret = "/var/lib/muros-token";
+      credentials.token-secret = "/var/lib/cast-token";
       settings = {
         listen = "0.0.0.0:8090";
         polling.spread = "0s";
         eval = { workers = 1; max-memory-size = 128; memory-limit = memory; timeout = "30s"; };
         build.log-cap = "4KiB";
-        token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+        token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
       };
     };
-    systemd.tmpfiles.rules = [ "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901" ];
+    systemd.tmpfiles.rules = [ "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901" ];
     nix.settings.substituters = pkgs.lib.mkForce [ "http://origin:8081" ];
     system.extraDependencies = [ local ];
     environment.systemPackages = [ package pkgs.jq ];
@@ -71,7 +71,7 @@ let
     virtualisation.memorySize = 1536;
   };
 in pkgs.testers.runNixOSTest {
-  name = "muros-eval";
+  name = "cast-eval";
   nodes = {
     origin = { ... }: {
       environment.systemPackages = [ pkgs.git ];
@@ -85,7 +85,7 @@ in pkgs.testers.runNixOSTest {
           git config user.name fixture
           git config user.email fixture@example.org
           cp ${fixture} flake.nix
-          echo 'muros.branches = { "feature/*" }; muros.recipe { name = "checks" }' > .muros.lua
+          echo 'cast.branches = { "feature/*" }; cast.recipe { name = "checks" }' > .cast.lua
           git add .
           git commit -m 'test:eval fixture'
           git branch feature/same-tree
@@ -114,12 +114,12 @@ in pkgs.testers.runNixOSTest {
     server.succeed("nix-store --check-validity ${local}")
 
     def add_repo(machine):
-        machine.wait_for_unit("murosd.service")
-        machine.succeed("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
-        machine.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n' > /var/lib/murosd/adm.toml""")
-        token = machine.succeed("muros admin -f /var/lib/murosd/adm.toml make-token --sub test --admin '*/*'").strip()
-        machine.succeed(f"muros login test http://127.0.0.1:8090 '{token}'")
-        machine.succeed("muros repo add git://origin/project --owner test --name project --interval 1s")
+        machine.wait_for_unit("castd.service")
+        machine.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
+        machine.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
+        token = machine.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
+        machine.succeed(f"cast login test http://127.0.0.1:8090 '{token}'")
+        machine.succeed("cast repo add git://origin/project --owner test --name project --interval 1s")
 
     def get(machine, endpoint):
         return json.loads(machine.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/{endpoint}"))
@@ -133,10 +133,10 @@ in pkgs.testers.runNixOSTest {
     cache_states = []
     for run in runs:
         captured = server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{run['id']}/log")
-        assert "muros-eval-head" in captured and "muros-eval-tail" in captured and "log truncated" in captured, captured
+        assert "cast-eval-head" in captured and "cast-eval-tail" in captured and "log truncated" in captured, captured
         assert len(captured.encode()) < 4300
-        server.succeed(f"test -f /var/lib/murosd/logs/{run['eval_log_id']}/meta.json")
-        server.succeed(f"jq -e '.closed and .truncated' /var/lib/murosd/logs/{run['eval_log_id']}/meta.json")
+        server.succeed(f"test -f /var/lib/castd/logs/{run['eval_log_id']}/meta.json")
+        server.succeed(f"jq -e '.closed and .truncated' /var/lib/castd/logs/{run['eval_log_id']}/meta.json")
         server.succeed(f"curl -fsSN --max-time 10 http://127.0.0.1:8090/api/v1/runs/{run['id']}/log/stream | grep 'event: done'")
         jobs = get(server, f"runs/{run['id']}/jobs")
         assert len(jobs) == 3, jobs
@@ -147,12 +147,12 @@ in pkgs.testers.runNixOSTest {
         assert all(j["status"] == "cached" for j in jobs if not j["attr"].endswith("fresh")), jobs
         assert all(j["status"] == "failed" and "no enabled, execution-verified builder" in j["error"] for j in jobs if j["attr"].endswith("fresh")), jobs
     assert "cached" in cache_states, cache_states
-    server.succeed("test -z \"$(find /var/lib/murosd/worktrees -name .git -print)\"")
-    server.succeed("grep -q '[0-9]' /sys/fs/cgroup/system.slice/murosd.service/supervisor/cgroup.procs")
-    server.succeed("test -z \"$(find /sys/fs/cgroup/system.slice/murosd.service -maxdepth 1 -name 'eval-*' -print)\"")
+    server.succeed("test -z \"$(find /var/lib/castd/worktrees -name .git -print)\"")
+    server.succeed("grep -q '[0-9]' /sys/fs/cgroup/system.slice/castd.service/supervisor/cgroup.procs")
+    server.succeed("test -z \"$(find /sys/fs/cgroup/system.slice/castd.service -maxdepth 1 -name 'eval-*' -print)\"")
     server.succeed("grep 'max-jobs = 0' /etc/nix/nix.conf")
-    server.succeed("test -z \"$(find /var/lib/murosd/gcroots -type l -print)\"")
-    server.succeed("test $(find /nix/var/nix/gcroots/per-user/muros/latest -type l | wc -l) -eq 2")
+    server.succeed("test -z \"$(find /var/lib/castd/gcroots -type l -print)\"")
+    server.succeed("test $(find /nix/var/nix/gcroots/per-user/cast/latest -type l | wc -l) -eq 2")
 
     add_repo(lowmem)
     lowmem.wait_until_succeeds("""curl -fsS http://127.0.0.1:8090/api/v1/runs | jq -e 'length == 2 and all(.[]; .status == "failed")'""", timeout=90)
@@ -160,12 +160,12 @@ in pkgs.testers.runNixOSTest {
     assert all("memory cgroup" in r["error"] for r in failed), failed
     for run in failed:
         lowmem.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{run['id']}/log | grep 'memory cgroup'")
-        lowmem.succeed(f"jq -e '.closed' /var/lib/murosd/logs/{run['eval_log_id']}/meta.json")
+        lowmem.succeed(f"jq -e '.closed' /var/lib/castd/logs/{run['eval_log_id']}/meta.json")
     lowmem.sleep(3)
     assert [r["id"] for r in get(lowmem, "runs")] == [r["id"] for r in failed]
-    lowmem.succeed("test -z \"$(find /var/lib/murosd/gcroots -type l -print)\"")
-    lowmem.succeed("systemctl is-active murosd.service")
-    lowmem.succeed("test -z \"$(find /sys/fs/cgroup/system.slice/murosd.service -maxdepth 1 -name 'eval-*' -print)\"")
-    print("MUROS_EVAL_OK")
+    lowmem.succeed("test -z \"$(find /var/lib/castd/gcroots -type l -print)\"")
+    lowmem.succeed("systemctl is-active castd.service")
+    lowmem.succeed("test -z \"$(find /sys/fs/cgroup/system.slice/castd.service -maxdepth 1 -name 'eval-*' -print)\"")
+    print("CAST_EVAL_OK")
   '';
 }

@@ -22,19 +22,19 @@ let
   };
   fixture = pkgs.writeText "container-flake.nix" ''
     { outputs = { self }: { checks.${system}.proof = assert self ? rev; builtins.derivation {
-      name = "muros-container-proof"; system = "${system}";
-      builder = "/bin/sh"; args = [ "-c" "echo MUROS_CONTAINER_REMOTE_BUILD >&2; echo remote-only > $out" ];
+      name = "cast-container-proof"; system = "${system}";
+      builder = "/bin/sh"; args = [ "-c" "echo CAST_CONTAINER_REMOTE_BUILD >&2; echo remote-only > $out" ];
     }; }; }
   '';
   evaluator = pkgs.writeShellScriptBin "nix-eval-jobs" ''
     set -eu
-    test ! -r /run/credentials/murosd.service/token-secret
-    test ! -r /var/lib/murosd/server.db
+    test ! -r /run/credentials/castd.service/token-secret
+    test ! -r /var/lib/castd/server.db
     checked=0
     for proc in /proc/[0-9]*; do
-      if [ "$(cat "$proc/comm" 2>/dev/null || true)" = murosd ]; then
+      if [ "$(cat "$proc/comm" 2>/dev/null || true)" = castd ]; then
         checked=$((checked + 1))
-        for file in "$proc/environ" "$proc/mem" "$proc/fd/0" "$proc/root/run/credentials/murosd.service/token-secret"; do
+        for file in "$proc/environ" "$proc/mem" "$proc/fd/0" "$proc/root/run/credentials/castd.service/token-secret"; do
           if (exec 9< "$file") 2>/dev/null; then
             echo "sandbox can open protected daemon process data" >&2
             exit 1
@@ -43,14 +43,14 @@ let
       fi
     done
     test "$checked" -gt 0
-    for file in /proc/[0-9]*/root/run/credentials/murosd.service/token-secret; do
+    for file in /proc/[0-9]*/root/run/credentials/castd.service/token-secret; do
       test ! -r "$file"
     done
-    echo MUROS_CONTAINER_SANDBOX_ISOLATED >&2
+    echo CAST_CONTAINER_SANDBOX_ISOLATED >&2
     exec ${pkgs.nix-eval-jobs}/bin/nix-eval-jobs "$@"
   '';
 in pkgs.testers.runNixOSTest {
-  name = "muros-container";
+  name = "cast-container";
   nodes = {
     builder = { ... }: {
       imports = [ (import ./worker-node.nix { inherit keys; maxJobs = 1; }) ];
@@ -111,23 +111,23 @@ in pkgs.testers.runNixOSTest {
             serviceConfig.Type = "oneshot";
             script = "${pkgs.nix}/bin/nix-store --load-db < /var/lib/container-store/registration";
           };
-          services.murosd = {
+          services.castd = {
             enable = true; inherit package;
-            credentials = { token-secret = "/var/lib/muros-token"; builder-key = "/var/lib/muros-ssh"; };
+            credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
             settings = {
               listen = "0.0.0.0:8090"; polling.spread = "0s";
               eval = {
                 workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024;
                 timeout = "30s"; procfs = "parent-read-only";
               };
-              build = { max-concurrent = 1; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
-              token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+              build = { max-concurrent = 1; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
+              token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
             };
           };
-          systemd.services.murosd.path = pkgs.lib.mkBefore [ evaluator ];
+          systemd.services.castd.path = pkgs.lib.mkBefore [ evaluator ];
           systemd.tmpfiles.rules = [
-            "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901"
-            "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}"
+            "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
+            "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
           ];
           environment.systemPackages = [ package pkgs.jq ];
         };
@@ -174,12 +174,12 @@ in pkgs.testers.runNixOSTest {
         return host.succeed("nixos-container run ci -- sh -ec " + shlex.quote(command))
 
     host.wait_until_succeeds("curl -fsS -H 'Host: localhost' http://10.231.2.2:8090/health", timeout=60)
-    inside("test $(systemctl show murosd -p NRestarts --value) = 0")
-    inside("test $(systemctl show murosd -p NoNewPrivileges --value) = yes; test -z \"$(systemctl show murosd -p CapabilityBoundingSet --value)\"")
+    inside("test $(systemctl show castd -p NRestarts --value) = 0")
+    inside("test $(systemctl show castd -p NoNewPrivileges --value) = yes; test -z \"$(systemctl show castd -p CapabilityBoundingSet --value)\"")
     inside("grep 'max-jobs = 0' /etc/nix/nix.conf")
-    inside("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
-    inside("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n' > /var/lib/murosd/adm.toml""")
-    token = inside("muros admin -f /var/lib/murosd/adm.toml make-token --sub container --admin '*/*'").strip()
+    inside("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
+    inside("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
+    token = inside("cast admin -f /var/lib/castd/adm.toml make-token --sub container --admin '*/*'").strip()
 
     def api(method, path, body=None):
         command = f"curl -fsS -X {method} -H 'Host: localhost' -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json' "
@@ -197,11 +197,11 @@ in pkgs.testers.runNixOSTest {
     jobs = api("GET", f"runs/{run['id']}/jobs")
     eval_log = host.succeed(f"curl -fsS -H 'Host: localhost' http://10.231.2.2:8090/api/v1/runs/{run['id']}/log")
     assert run["status"] == "succeeded", (run, jobs, eval_log)
-    assert "MUROS_CONTAINER_SANDBOX_ISOLATED" in eval_log, eval_log
+    assert "CAST_CONTAINER_SANDBOX_ISOLATED" in eval_log, eval_log
     assert len(jobs) == 1 and jobs[0]["status"] == "succeeded" and jobs[0]["builder"] == "remote", jobs
-    assert "MUROS_CONTAINER_REMOTE_BUILD" in builder.succeed("nix-store -l " + shlex.quote(jobs[0]["drv_path"]))
-    inside("test -z \"$(find /sys/fs/cgroup/system.slice/murosd.service -maxdepth 1 -name 'eval-*' -print)\"")
-    inside("systemctl restart murosd; systemctl is-active murosd")
+    assert "CAST_CONTAINER_REMOTE_BUILD" in builder.succeed("nix-store -l " + shlex.quote(jobs[0]["drv_path"]))
+    inside("test -z \"$(find /sys/fs/cgroup/system.slice/castd.service -maxdepth 1 -name 'eval-*' -print)\"")
+    inside("systemctl restart castd; systemctl is-active castd")
     assert api("GET", "runs")[0]["id"] == run["id"]
     output = jobs[0]["outputs"][0]
     inside("nix-store --check-validity " + shlex.quote(output))
@@ -218,8 +218,8 @@ in pkgs.testers.runNixOSTest {
     assert replay_jobs[0]["id"] != jobs[0]["id"], (jobs, replay_jobs)
     inside("nix-store --check-validity " + shlex.quote(output))
     report = {"deployment_reference": "${reference}", "private_users": 524288, "run": run, "jobs": jobs, "eval_log": eval_log, "replay_jobs": replay_jobs}
-    script = "assert(muros.files.exists('flake.nix')); assert(io == nil and os == nil); muros.recipe { name = 'nested' }; print('MUROS_NESTED_LUA_OK')"
-    builder.succeed("printf %s " + shlex.quote(script) + " > /srv/git/project/.muros.lua; git -C /srv/git/project add .; git -C /srv/git/project -c commit.gpgsign=false commit -m 'test:nested Lua worker'")
+    script = "assert(cast.files.exists('flake.nix')); assert(io == nil and os == nil); cast.recipe { name = 'nested' }; print('CAST_NESTED_LUA_OK')"
+    builder.succeed("printf %s " + shlex.quote(script) + " > /srv/git/project/.cast.lua; git -C /srv/git/project add .; git -C /srv/git/project -c commit.gpgsign=false commit -m 'test:nested Lua worker'")
     revision = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
     host.wait_until_succeeds("curl -fsS -H 'Host: localhost' http://10.231.2.2:8090/api/v1/runs | jq -e " + shlex.quote('any(.[]; .commit == "' + revision + '" and (.status == "succeeded" or .status == "failed"))'), timeout=90)
     lua_run = next(row for row in api("GET", "runs") if row["commit"] == revision)
@@ -227,10 +227,10 @@ in pkgs.testers.runNixOSTest {
     assert lua_run["status"] == "succeeded" and len(lua_jobs) == 1, (lua_run, lua_jobs)
     assert lua_jobs[0]["recipe"] == "nested" and lua_jobs[0]["outputs"] == [output], lua_jobs
     lua_log = host.succeed(f"curl -fsS -H 'Host: localhost' http://10.231.2.2:8090/api/v1/runs/{lua_run['id']}/log")
-    assert "MUROS_NESTED_LUA_OK" in lua_log, lua_log
+    assert "CAST_NESTED_LUA_OK" in lua_log, lua_log
     report.update(lua_run=lua_run, lua_jobs=lua_jobs, lua_log=lua_log)
     host.succeed("printf %s " + shlex.quote(json.dumps(report, indent=2)) + " > /tmp/container-report.json")
     host.copy_from_vm("/tmp/container-report.json")
-    print("MUROS_CONTAINER_OK")
+    print("CAST_CONTAINER_OK")
   '';
 }

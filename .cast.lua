@@ -1,19 +1,19 @@
-local muros = require("muros")
+local cast = require("cast")
 
-muros.recipe { name = "build", attribute = "artifacts.x86_64-linux" }
+cast.recipe { name = "build", attribute = "artifacts.x86_64-linux" }
 
-muros.defaults = { shell = ".#ci", timeout = "1h" }
+cast.defaults = { shell = ".#ci", timeout = "1h" }
 local target = {
-    key = "cargo-" .. string.sub(muros.files.hash("Cargo.lock", "rust-toolchain.toml"), 1, 16),
+    key = "cargo-" .. string.sub(cast.files.hash("Cargo.lock", "rust-toolchain.toml"), 1, 16),
     paths = { "target", "~/.cargo/registry" },
 }
-muros.job { name = "fmt", run = "cargo fmt --all -- --check" }
-muros.job {
+cast.job { name = "fmt", run = "cargo fmt --all -- --check" }
+cast.job {
     name = "clippy",
     cache = target,
     run = "cargo clippy --locked --workspace --all-targets --all-features -- -Dwarnings",
 }
-muros.job {
+cast.job {
     name = "test",
     cache = target,
     run = "cargo test --locked --workspace --all-targets --all-features",
@@ -27,7 +27,7 @@ for _, suite in ipairs({
     { "import-postgres", "bash tests/import-postgres.sh" },
     { "badges", "cargo test --locked --test badge browser_badges -- --ignored --nocapture" },
 }) do
-    muros.job { name = suite[1], shell = ".#default", features = { "userns" }, cache = target, run = suite[2] }
+    cast.job { name = suite[1], shell = ".#default", features = { "userns" }, cache = target, run = suite[2] }
 end
 
 -- NixOS VM tests, built on a builder with the kvm and nixos-test features.
@@ -36,22 +36,22 @@ for _, check in ipairs({
     "recipes", "retry", "reuse", "publish-queue", "publish", "jobs", "worker-policy", "worker-emulation",
     "selfhost", "selfhost-jobs", "book",
 }) do
-    muros.recipe { name = "vm-" .. check, attribute = "checks.x86_64-linux." .. check }
+    cast.recipe { name = "vm-" .. check, attribute = "checks.x86_64-linux." .. check }
 end
 
 -- Only v* tags and manual triggers run CI; pushes to main do not.
-muros.trigger = { mode = "tag", branches = { "main" }, tags = { "v*" }, manual = true }
-if muros.context.event == "tag" then
+cast.trigger = { mode = "tag", branches = { "main" }, tags = { "v*" }, manual = true }
+if cast.context.event == "tag" then
     -- arm64 is cross-compiled on x86_64; verify-arm64 runs it natively or under QEMU.
     local targets = {
-        { "x86_64-linux", "amd64", "packages.x86_64-linux.muros-static" },
-        { "aarch64-linux", "arm64", "packages.x86_64-linux.muros-static-aarch64" },
+        { "x86_64-linux", "amd64", "packages.x86_64-linux.cast-static" },
+        { "aarch64-linux", "arm64", "packages.x86_64-linux.cast-static-aarch64" },
     }
     local needs = {}
     for _, target in ipairs(targets) do
         local system, arch = target[1], target[2]
-        muros.recipe { name = "static-" .. arch, attribute = target[3] }
-        muros.job {
+        cast.recipe { name = "static-" .. arch, attribute = target[3] }
+        cast.job {
             name = "verify-" .. arch,
             system = system,
             shell = ".#release",
@@ -66,7 +66,7 @@ if muros.context.event == "tag" then
         needs[#needs + 1] = "static-" .. arch
         needs[#needs + 1] = "verify-" .. arch
     end
-    muros.job {
+    cast.job {
         name = "release",
         shell = ".#release",
         needs = needs,
@@ -74,13 +74,13 @@ if muros.context.event == "tag" then
         run = function(step)
             local names = {}
             for _, target in ipairs(targets) do
-                local name = "muros-linux-" .. target[2]
+                local name = "cast-linux-" .. target[2]
                 local bin = step.inputs["static-" .. target[2]].out .. "/bin"
-                step.sh("mkdir -p " .. name .. " && cp " .. bin .. "/muros " .. name .. "/")
+                step.sh("mkdir -p " .. name .. " && cp " .. bin .. "/cast " .. name .. "/")
                 step.artifact(name, { name .. "/*" })
                 names[#names + 1] = name
             end
-            step.emit("release", { tag = muros.context.tag, artifacts = names })
+            step.emit("release", { tag = cast.context.tag, artifacts = names })
         end,
     }
 end

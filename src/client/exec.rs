@@ -131,7 +131,7 @@ async fn environments(root: &Path, jobs: &[JobSpec]) -> Result<BTreeMap<String, 
     };
     let mut built = BTreeMap::new();
     for job in jobs {
-        eprintln!("[muros: building the environment of {}]", job.name);
+        eprintln!("[cast: building the environment of {}]", job.name);
         let output = Command::new("nix")
             .args([
                 "--extra-experimental-features",
@@ -174,7 +174,7 @@ async fn recipe(
     let Some(attribute) = &recipe.attribute else {
         return discovered(root, recipe).await;
     };
-    eprintln!("[muros: building recipe {name} ({attribute})]");
+    eprintln!("[cast: building recipe {name} ({attribute})]");
     let flake = root.join(&recipe.flake_dir);
     let output = Command::new("nix")
         .args([
@@ -225,7 +225,7 @@ async fn discovered(
         system = crate::server::core::envs::nix_string(&system),
     );
     eprintln!(
-        "[muros: discovering recipe {} in {}]",
+        "[cast: discovering recipe {} in {}]",
         recipe.name,
         flake.display()
     );
@@ -252,7 +252,7 @@ async fn discovered(
             entry["attr"].as_str().unwrap_or_default(),
             entry["drv"].as_str().unwrap_or_default(),
         );
-        eprintln!("[muros: building {attr}]");
+        eprintln!("[cast: building {attr}]");
         let built = Command::new("nix")
             .args([
                 "--extra-experimental-features",
@@ -281,8 +281,7 @@ async fn discovered(
 }
 
 fn step_command(workspace: &Path, sandbox: bool) -> Result<Command> {
-    let step = std::env::current_exe()?.with_file_name("muros-step");
-    ensure!(step.is_file(), "muros-step is not installed next to muros");
+    let step = std::env::current_exe()?;
     let bwrap = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|directory| directory.join("bwrap"))
         .find(|path| path.is_file());
@@ -325,6 +324,7 @@ fn step_command(workspace: &Path, sandbox: bool) -> Result<Command> {
         (false, _) => Command::new(&step),
     };
     command
+        .arg("step")
         .arg("--stdio")
         .arg("--workspace")
         .arg(workspace)
@@ -476,7 +476,7 @@ async fn run_job(
     tokio::pin!(interrupt);
     let code = loop {
         tokio::select! {
-            frame = frames.next() => match frame?.context("muros-step closed the session")? {
+            frame = frames.next() => match frame?.context("cast-step closed the session")? {
                 (Frame::Log, bytes) => {
                     stdout.write_all(&bytes).await?;
                     stdout.flush().await?;
@@ -490,7 +490,7 @@ async fn run_job(
                 }
                 (Frame::Emit { event }, data) => {
                     let data: Value = serde_json::from_slice(&data)?;
-                    eprintln!("[muros: emit {event} {data}]");
+                    eprintln!("[cast: emit {event} {data}]");
                 }
                 (Frame::Artifact { name }, bytes) if bytes.is_empty() => {
                     let (current, path, mut file) = artifact.take().context("empty artifact")?;
@@ -498,7 +498,7 @@ async fn run_job(
                     file.flush().await?;
                     let linked = crate::server::core::artifacts::inspect(&path)?.nix_linked;
                     if let Some(first) = linked.first() {
-                        eprintln!("[muros: warning: {} file(s) of artifact {name} need /nix/store on the target host, such as {first}]", linked.len());
+                        eprintln!("[cast: warning: {} file(s) of artifact {name} need /nix/store on the target host, such as {first}]", linked.len());
                     }
                     stored.push((name, path));
                 }
@@ -517,11 +517,11 @@ async fn run_job(
                 }
                 (Frame::Result { code, error }, _) => {
                     if let Some(error) = error {
-                        eprintln!("[muros: job {} failed: {error}]", job.name);
+                        eprintln!("[cast: job {} failed: {error}]", job.name);
                     }
                     break code;
                 }
-                (other, _) => bail!("unexpected frame from muros-step: {other:?}"),
+                (other, _) => bail!("unexpected frame from cast-step: {other:?}"),
             },
             _ = &mut interrupt => {
                 let _ = job_protocol::write(&mut input, &Frame::Cancel, b"").await;
@@ -607,7 +607,7 @@ pub async fn exec(options: Options) -> Result<u8> {
         });
         if !job.when.admits(all_succeeded) {
             let status = if all_succeeded { "unneeded" } else { "skipped" };
-            eprintln!("[muros: job {} {status}]", job.name);
+            eprintln!("[cast: job {} {status}]", job.name);
             finished.insert(
                 job.name.clone(),
                 (
@@ -623,7 +623,7 @@ pub async fn exec(options: Options) -> Result<u8> {
             }
             continue;
         }
-        eprintln!("[muros: running {}]", job.name);
+        eprintln!("[cast: running {}]", job.name);
         let ran = run_job(
             job,
             &built[&job.name],
@@ -641,7 +641,7 @@ pub async fn exec(options: Options) -> Result<u8> {
         } else {
             "failed"
         };
-        eprintln!("[muros: job {} {status}]", job.name);
+        eprintln!("[cast: job {} {status}]", job.name);
         if status == "failed" && !job.optional && (job.name == options.job || result == 0) {
             result = 1;
         }
@@ -656,7 +656,7 @@ pub async fn exec(options: Options) -> Result<u8> {
             ),
         );
     }
-    let target = root.join(".muros-exec").join(&options.job);
+    let target = root.join(".cast-exec").join(&options.job);
     for (name, path) in finished
         .get(&options.job)
         .map(|(_, artifacts)| artifacts.as_slice())
@@ -665,7 +665,7 @@ pub async fn exec(options: Options) -> Result<u8> {
         std::fs::create_dir_all(&target)?;
         let saved = target.join(crate::server::core::artifacts::file_name(name));
         std::fs::copy(path, &saved)?;
-        eprintln!("[muros: artifact {name} saved to {}]", saved.display());
+        eprintln!("[cast: artifact {name} saved to {}]", saved.display());
     }
     Ok(result)
 }

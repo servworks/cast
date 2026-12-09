@@ -148,9 +148,9 @@ fn failure() -> ApiError {
 
 fn cookie_name(state: &AppState) -> &'static str {
     if state.config.api_endpoint.scheme() == "https" {
-        "__Host-muros_login"
+        "__Host-cast_login"
     } else {
-        "muros_login"
+        "cast_login"
     }
 }
 

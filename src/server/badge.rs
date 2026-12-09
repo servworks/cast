@@ -66,7 +66,7 @@ async fn badge(
         _ => ("unknown", "#6e7781"),
     };
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="146" height="22" role="img" aria-label="muros: {text}"><title>muros: {text}</title><rect width="146" height="22" rx="3" fill="{color}"/><path fill="#24292f" d="M3 0h49v22H3a3 3 0 0 1-3-3V3a3 3 0 0 1 3-3"/><g fill="#fff" text-anchor="middle" font-family="Verdana,sans-serif" font-size="11"><text x="26" y="15">muros</text><text x="99" y="15">{text}</text></g></svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="146" height="22" role="img" aria-label="cast: {text}"><title>cast: {text}</title><rect width="146" height="22" rx="3" fill="{color}"/><path fill="#24292f" d="M3 0h49v22H3a3 3 0 0 1-3-3V3a3 3 0 0 1 3-3"/><g fill="#fff" text-anchor="middle" font-family="Verdana,sans-serif" font-size="11"><text x="26" y="15">cast</text><text x="99" y="15">{text}</text></g></svg>"##
     );
     Ok((
         [

@@ -21,7 +21,7 @@ use crate::server::core::repo_config::{Recipe, RepoConfig, validate_recipe_name}
 
 pub use files::validate_path;
 
-pub const SOURCE_NAME: &str = ".muros.lua";
+pub const SOURCE_NAME: &str = ".cast.lua";
 const SETTINGS: [&str; 7] = [
     "flake_dir",
     "attribute",
@@ -143,7 +143,7 @@ pub fn source_name(worktree: &Path) -> Result<Option<&'static str>> {
         Err(error) => return Err(error.into()),
     }
     let metadata = std::fs::symlink_metadata(worktree.join("flake.nix")).context(
-        "repository needs a root flake.nix or .muros.lua; nested flakes require .muros.lua",
+        "repository needs a root flake.nix or .cast.lua; nested flakes require .cast.lua",
     )?;
     ensure!(
         metadata.is_file(),
@@ -335,7 +335,7 @@ fn evaluate_inner(
                     let mut map = map.borrow_mut();
                     if !map.contains_key(&name) && map.len() >= 32 {
                         return Err(RuntimeError::new(anyhow::anyhow!(
-                            "at most 32 of muros.{registrar}"
+                            "at most 32 of cast.{registrar}"
                         ))
                         .into());
                     }
@@ -468,10 +468,10 @@ fn evaluate_inner(
         api.set_readonly(&ctx, true);
         module.set(ctx, "files", api)?;
         module.set(ctx, "context", context_table(ctx, context)?)?;
-        ctx.set_global("muros", module);
+        ctx.set_global("cast", module);
         let files = config_files.clone();
         ctx.set_global(
-            "__muros_module",
+            "__cast_module",
             native_callback(ctx, move |ctx, _, mut stack| {
                 let name = stack.consume::<String>(ctx)?;
                 let path = module_path(&name).map_err(RuntimeError::new)?;
@@ -534,7 +534,7 @@ fn evaluate_inner(
                 if key == JOB_DEFAULTS {
                     if !matches!(value, Value::Nil | Value::Table(_)) {
                         return Err(RuntimeError::new(anyhow::anyhow!(
-                            "muros.defaults must be a table"
+                            "cast.defaults must be a table"
                         ))
                         .into());
                     }
@@ -549,7 +549,7 @@ fn evaluate_inner(
                 }
                 if !SETTINGS.contains(&key.as_str()) {
                     return Err(RuntimeError::new(anyhow::anyhow!(
-                        "unknown or reserved muros setting {key:?}"
+                        "unknown or reserved cast setting {key:?}"
                     ))
                     .into());
                 }
@@ -571,7 +571,7 @@ fn evaluate_inner(
     let mut fuel = limits.fuel;
     execute(
         &mut lua,
-        "muros require",
+        "cast require",
         REQUIRE,
         limits,
         started,
@@ -580,10 +580,8 @@ fn evaluate_inner(
     execute(&mut lua, source, &text, limits, started, &mut fuel)?;
     let settings = lua.try_enter(|ctx| {
         let module = ctx.fetch(&module);
-        if !matches!(ctx.get_global_value("muros"), Value::Table(current) if current == module) {
-            return Err(
-                RuntimeError::new(anyhow::anyhow!("muros API must not be replaced")).into(),
-            );
+        if !matches!(ctx.get_global_value("cast"), Value::Table(current) if current == module) {
+            return Err(RuntimeError::new(anyhow::anyhow!("cast API must not be replaced")).into());
         }
         let reserved = ctx.fetch(&reserved);
         for name in RESERVED {
@@ -594,7 +592,7 @@ fn evaluate_inner(
             };
             if !unchanged {
                 return Err(RuntimeError::new(anyhow::anyhow!(
-                    "muros.{name} API must not be replaced"
+                    "cast.{name} API must not be replaced"
                 ))
                 .into());
             }
@@ -604,7 +602,7 @@ fn evaluate_inner(
         for (key, value) in module.iter(ctx) {
             let Value::String(key) = key else {
                 return Err(
-                    RuntimeError::new(anyhow::anyhow!("muros settings need string keys")).into(),
+                    RuntimeError::new(anyhow::anyhow!("cast settings need string keys")).into(),
                 );
             };
             let key = std::str::from_utf8(key.as_bytes()).map_err(RuntimeError::new)?;
@@ -617,7 +615,7 @@ fn evaluate_inner(
             }
             if !SETTINGS.contains(&key) {
                 return Err(
-                    RuntimeError::new(anyhow::anyhow!("unknown muros setting {key:?}")).into(),
+                    RuntimeError::new(anyhow::anyhow!("unknown cast setting {key:?}")).into(),
                 );
             }
             settings.insert(
@@ -662,7 +660,7 @@ fn evaluate_inner(
                 .values()
                 .map(|value| {
                     serde_json::from_value(value.clone())
-                        .context("invalid muros.schedule; use { name, cron }")
+                        .context("invalid cast.schedule; use { name, cron }")
                 })
                 .collect::<Result<_>>()?,
         );
@@ -674,7 +672,7 @@ fn evaluate_inner(
                 .values()
                 .map(|value| {
                     serde_json::from_value(value.clone())
-                        .context("invalid muros.input; use { name, default, description }")
+                        .context("invalid cast.input; use { name, default, description }")
                 })
                 .collect::<Result<_>>()?,
         );
@@ -825,7 +823,7 @@ fn module_path(name: &str) -> Result<String> {
                     .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))),
         "invalid Lua module name"
     );
-    Ok(format!(".muros/lua/{}", name.replace('.', "/")))
+    Ok(format!(".cast/lua/{}", name.replace('.', "/")))
 }
 
 fn validate_source(source: &str) -> Result<()> {
@@ -891,9 +889,9 @@ fn execute(
 }
 
 const REQUIRE: &str = r#"
-local source = __muros_module
-__muros_module = nil
-local loaded = { muros = muros }
+local source = __cast_module
+__cast_module = nil
+local loaded = { cast = cast }
 local loading = {}
 function require(name)
     if loaded[name] ~= nil then return loaded[name] end

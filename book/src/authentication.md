@@ -7,7 +7,7 @@ read-only. Configure either OIDC or proxy authentication, not both.
 ## API tokens
 
 ```sh
-murosadm -f /secure/admin.toml make-token --sub automation \
+castadm -f /secure/admin.toml make-token --sub automation \
   --name nightly --validity 30d --read 'team/*' --control 'team/project'
 ```
 
@@ -25,9 +25,9 @@ do not need CSRF headers. Do not send bearer tokens to browser forms.
 
 ```toml
 [auth.oidc]
-issuer = "https://id.example.org/oauth2/openid/muros"
-client-id = "muros"
-client-secret-file = "/run/credentials/murosd.service/oidc-secret"
+issuer = "https://id.example.org/oauth2/openid/cast"
+client-id = "cast"
+client-secret-file = "/run/credentials/castd.service/oidc-secret"
 admin-claim = "build_role"
 admin-value = "admin"
 ```
@@ -37,7 +37,7 @@ Use the issuer exactly as discovery publishes it, including trailing slashes.
 An existing oauth2-proxy client uses a different callback; create a separate
 registration or coordinate the change instead of silently repurposing it.
 
-Muros uses authorization code flow, S256 PKCE, a browser-bound nonce and single-use
+Cast uses authorization code flow, S256 PKCE, a browser-bound nonce and single-use
 login state with a ten-minute lifetime. Discovery selects Basic or POST client
 authentication. ID-token signature, issuer, audience, authorized party, nonce
 and times are checked. Only an exact configured admin value in a string or
@@ -54,7 +54,7 @@ address in `X-Forwarded-For` rather than to the proxy.
 Sessions survive daemon restarts and expire at the earlier of twelve hours or
 ID-token expiry. Role changes apply at the next sign-in or session expiry.
 Changing issuer, client ID or claim policy invalidates old sessions. Access,
-refresh and ID tokens are not persisted. Logout ends the local Muros session,
+refresh and ID tokens are not persisted. Logout ends the local Cast session,
 not the identity provider's session in other applications.
 
 HTTPS and certificate/hostname verification are required, except for loopback
@@ -75,11 +75,11 @@ admin-group = "admin"
 Trust only direct peer IP addresses. The proxy must remove incoming identity
 headers and replace them with authenticated values. Forwarded client IP headers
 do not establish trust. Groups are comma-separated and matched exactly.
-The current proxy identity is checked on every request; a Muros cookie alone
+The current proxy identity is checked on every request; a Cast cookie alone
 does not authenticate a proxy user.
 
 Mount oauth2-proxy's `/oauth2/start` and `/oauth2/sign_out` endpoints on the same
-public origin. Muros login redirects to the start endpoint; logout revokes the
+public origin. Cast login redirects to the start endpoint; logout revokes the
 local session and redirects to sign-out. Provider-wide logout is separate.
 
 ## Browser writes

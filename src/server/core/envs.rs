@@ -102,7 +102,7 @@ pub fn select(
     nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ base nixpkgs.legacyPackages.${{system}};
   }});
   dump = name: shell: shell.overrideAttrs (_: {{
-    name = \"muros-env-${{name}}\";
+    name = \"cast-env-${{name}}\";
     outputs = [ \"out\" ];
     builder = shell.stdenv.shell;
     args = [ \"-ec\" {} ];

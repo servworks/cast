@@ -37,22 +37,24 @@ class Proxy(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", "0"))
         port = self.server.server_port
         is_upload = self.path == "/_api/v1/upload-path"
-        preamble_size = int(self.headers.get("X-Attic-Nar-Info-Preamble-Size", "0"))
+        preamble_size = int(self.headers.get("X-Bank-Nar-Info-Preamble-Size", "0"))
         assert 0 <= preamble_size <= min(size, 1048576)
         prefix = self.rfile.read(preamble_size if is_upload else size)
         metadata = json.loads(prefix)
         event = {"kind": "upload" if is_upload else "missing", "port": port, "size": size, "metadata": metadata}
         remaining = size - len(prefix)
-        rejected = fault("fail-target") or (is_upload and fault("delay-old") and metadata["store_path"].endswith("-muros-custom-delayed"))
+        rejected = fault("fail-target") or (is_upload and fault("delay-old") and metadata["store_path"].endswith("-cast-custom-delayed"))
         status = 413 if port == 8081 and size > 95_000_000 else 503 if rejected else None
         connection = None
         try:
             if status is None:
                 connection = http.client.HTTPConnection("127.0.0.1", 8080, timeout=90)
                 connection.putrequest(self.command, self.path)
-                for name in ("Authorization", "Content-Length", "Content-Type", "X-Attic-Nar-Info-Preamble-Size"):
+                for name in ("Authorization", "Content-Length", "Content-Type"):
                     if name in self.headers:
                         connection.putheader(name, self.headers[name])
+                if "X-Bank-Nar-Info-Preamble-Size" in self.headers:
+                    connection.putheader("X-Attic-Nar-Info-Preamble-Size", self.headers["X-Bank-Nar-Info-Preamble-Size"])
                 connection.endheaders()
                 connection.send(prefix)
             while remaining:

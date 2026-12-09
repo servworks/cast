@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
 use anyhow::{Result, ensure};
-use muros::server::core::{
+use cast::server::core::{
     eval::{self, EvalEvent, EvalJob, EvalSettings, ProcfsMode},
     repo_config::{DiscoveryRoot, RepoConfig},
 };
@@ -12,7 +12,7 @@ async fn git(root: &Path, args: &[&str]) -> Result<String> {
         .current_dir(root)
         .args([
             "-c",
-            "user.name=Muros fixture",
+            "user.name=Cast fixture",
             "-c",
             "user.email=fixture@example.invalid",
             "-c",
@@ -70,7 +70,7 @@ async fn evaluate(source: &str, config: RepoConfig) -> Result<Vec<EvalJob>> {
 
 const FLAKE: &str = r#"{
     outputs = _: let
-        d = builtins.derivation { name = "muros-discovery"; system = "x86_64-linux";
+        d = builtins.derivation { name = "cast-discovery"; system = "x86_64-linux";
             builder = "/bin/sh"; args = [ "-c" "exit 99" ];
             outputs = [ "out" "dev" ]; requiredSystemFeatures = [ "big-parallel" ]; };
     in {
@@ -127,7 +127,7 @@ async fn automatic_discovery_preserves_aliases_named_outputs_and_execution_requi
 async fn artifact_labels_do_not_override_derivation_execution_platform() -> Result<()> {
     let source = r#"{ outputs = _: {
         packages.aarch64-linux.arm_cross = builtins.derivation {
-            name = "muros-arm-cross-labelled";
+            name = "cast-arm-cross-labelled";
             system = "x86_64-linux";
             targetSystem = "aarch64-linux";
             builder = "/bin/sh";
@@ -175,7 +175,7 @@ async fn missing_roots_and_empty_flakes_are_not_evaluation_errors() -> Result<()
     for root in ["packages", "checks"] {
         let source = format!(
             r#"{{ outputs = _: {{ {root}.x86_64-linux.only = builtins.derivation {{
-            name = "muros-single-root"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "exit 99" ];
+            name = "cast-single-root"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "exit 99" ];
         }}; }}; }}"#
         );
         let jobs = evaluate(&source, RepoConfig::default()).await?;
@@ -194,7 +194,7 @@ async fn missing_roots_and_empty_flakes_are_not_evaluation_errors() -> Result<()
 #[ignore = "requires the Nix development shell; rejects evaluation-time builds"]
 async fn import_from_derivation_is_rejected_before_execution() -> Result<()> {
     let source = r#"{ outputs = _: let d = builtins.derivation {
-        name = "muros-forbidden-ifd"; system = "x86_64-linux";
+        name = "cast-forbidden-ifd"; system = "x86_64-linux";
         builder = "/bin/sh"; args = [ "-c" "echo BUILDER_EXECUTED >&2; exit 99" ];
         preferLocalBuild = true;
     }; in { packages.x86_64-linux.forbidden = import d; }; }"#;
@@ -208,7 +208,7 @@ async fn import_from_derivation_is_rejected_before_execution() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires the Nix development shell; verifies no controller build fallback"]
 async fn prefer_local_and_dependency_derivations_cannot_execute_on_controller() -> Result<()> {
-    use muros::server::core::build::{self, BuildSettings};
+    use cast::server::core::build::{self, BuildSettings};
     use tokio::sync::watch;
     let root = tempfile::tempdir()?;
     let machines = root.path().join("machines");
@@ -224,14 +224,14 @@ async fn prefer_local_and_dependency_derivations_cannot_execute_on_controller() 
         let name = root.path().file_name().unwrap().to_string_lossy();
         let expression = format!(
             r#"let
-            d = builtins.derivation {{ name = "muros-no-controller-{name}";
+            d = builtins.derivation {{ name = "cast-no-controller-{name}";
                 system = builtins.currentSystem; builder = "/bin/sh";
-                args = [ "-c" "echo MUROS_FORBIDDEN_EXECUTION >&2; echo built > $out" ];
+                args = [ "-c" "echo CAST_FORBIDDEN_EXECUTION >&2; echo built > $out" ];
                 preferLocalBuild = true; allowSubstitutes = false; }};
-            parent = builtins.derivation {{ name = "muros-no-controller-parent-{name}";
+            parent = builtins.derivation {{ name = "cast-no-controller-parent-{name}";
                 system = builtins.currentSystem; builder = "/bin/sh";
                 dependency = d; preferLocalBuild = true; allowSubstitutes = false;
-                args = [ "-c" "echo MUROS_FORBIDDEN_EXECUTION >&2; echo built > $out" ]; }};
+                args = [ "-c" "echo CAST_FORBIDDEN_EXECUTION >&2; echo built > $out" ]; }};
             in {}"#,
             if nested { "parent" } else { "d" }
         );
@@ -258,9 +258,9 @@ async fn prefer_local_and_dependency_derivations_cannot_execute_on_controller() 
             !result.status.success(),
             "controller executed a forbidden derivation"
         );
-        assert!(!log.contains("MUROS_FORBIDDEN_EXECUTION"), "{log}");
+        assert!(!log.contains("CAST_FORBIDDEN_EXECUTION"), "{log}");
         assert!(
-            log.contains("muros-controller"),
+            log.contains("cast-controller"),
             "missing explicit execution-platform rejection: {log}"
         );
     }
@@ -273,7 +273,7 @@ async fn unlocked_inputs_are_locked_outside_the_repository_and_then_evaluate() -
     let dependency = tempfile::tempdir()?;
     std::fs::write(
         dependency.path().join("flake.nix"),
-        FLAKE.replace("muros-discovery", "muros-locked-input"),
+        FLAKE.replace("cast-discovery", "cast-locked-input"),
     )?;
     let root = tempfile::tempdir()?;
     std::fs::write(
@@ -309,7 +309,7 @@ async fn unlocked_inputs_are_locked_outside_the_repository_and_then_evaluate() -
     };
     let mut command = eval::lock_command(root.path(), &config, &settings, None, &output)?;
     let result =
-        muros::server::core::process::output(&mut command, settings.timeout, 1024 * 1024).await?;
+        cast::server::core::process::output(&mut command, settings.timeout, 1024 * 1024).await?;
     ensure!(
         result.status.success(),
         "{}",
@@ -345,7 +345,7 @@ async fn unlocked_inputs_are_locked_outside_the_repository_and_then_evaluate() -
         jobs.iter().any(|job| job
             .drv_path
             .as_deref()
-            .is_some_and(|drv| drv.contains("muros-locked-input"))),
+            .is_some_and(|drv| drv.contains("cast-locked-input"))),
         "{jobs:?}"
     );
     Ok(())
@@ -355,7 +355,7 @@ async fn unlocked_inputs_are_locked_outside_the_repository_and_then_evaluate() -
 #[ignore = "requires the Nix development shell; evaluates fixtures without building them"]
 async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let nixpkgs = std::env::var("MUROS_TEST_NIXPKGS")?;
+    let nixpkgs = std::env::var("CAST_TEST_NIXPKGS")?;
     std::fs::write(
         root.path().join("flake.nix"),
         format!(
@@ -385,7 +385,7 @@ async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result
     let output = locks.path().join("run.lock");
     let mut lock = eval::lock_command(root.path(), &config, &settings, None, &output)?;
     let locked =
-        muros::server::core::process::output(&mut lock, settings.timeout, 1024 * 1024).await?;
+        cast::server::core::process::output(&mut lock, settings.timeout, 1024 * 1024).await?;
     ensure!(
         locked.status.success(),
         "{}",
@@ -393,7 +393,7 @@ async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result
     );
     settings.lock_override = Some(output);
     let job =
-        |name: &str, shell: Option<&str>, packages: &[&str]| muros::server::core::jobs::JobSpec {
+        |name: &str, shell: Option<&str>, packages: &[&str]| cast::server::core::jobs::JobSpec {
             name: name.into(),
             run: "hello".into(),
             shell: shell.map(str::to_owned),
@@ -422,7 +422,7 @@ async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result
         job("listed", None, &["hello"]),
         job("base", None, &[]),
     ];
-    let select = muros::server::core::envs::select(&jobs, None, &Default::default())?;
+    let select = cast::server::core::envs::select(&jobs, None, &Default::default())?;
     let command = eval::env_command(root.path(), &config, &settings, None, &select, true)?;
     let (tx, mut rx) = mpsc::channel(16);
     let task = eval::run(command, settings.timeout, tx, None);
@@ -446,10 +446,10 @@ async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result
             && job
                 .drv_path
                 .as_deref()
-                .is_some_and(|drv| drv.contains("muros-env-"))),
+                .is_some_and(|drv| drv.contains("cast-env-"))),
         "{evaluated:?}"
     );
-    let standalone = muros::server::core::envs::select(
+    let standalone = cast::server::core::envs::select(
         &[job("bare", None, &["hello"])],
         Some(&format!("path:{nixpkgs}")),
         &Default::default(),

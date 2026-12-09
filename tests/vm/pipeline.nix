@@ -3,41 +3,41 @@ let
   keys = import (pkgs.path + "/nixos/tests/ssh-keys.nix") pkgs;
   fixture = pkgs.writeText "flake.nix" ''
     { outputs = { self }: { checks.${pkgs.stdenv.hostPlatform.system}.proof = assert self ? rev; builtins.derivation {
-        name = "muros-pipeline-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
+        name = "cast-pipeline-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
         builder = "/bin/sh"; args = [ "-c" "echo hello-from-remote-builder >&2; echo remote-only > $out" ];
     }; }; }
   '';
   slow = pkgs.writeText "slow-flake.nix" ''
     { outputs = _: { checks.${pkgs.stdenv.hostPlatform.system} = {
       proof = builtins.derivation {
-        name = "muros-pipeline-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
+        name = "cast-pipeline-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
         builder = "/bin/sh"; args = [ "-c" "echo hello-from-remote-builder >&2; echo remote-only > $out" ];
       };
       zzz = builtins.derivation {
-        name = "muros-cancel-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
+        name = "cast-cancel-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
         builder = "/bin/sh"; args = [ "-c" "echo cancel-start >&2; i=0; while [ $i -lt 1000 ]; do echo log-payload-$i >&2; i=$((i+1)); done; while :; do :; done; echo should-not-finish > $out" ];
       };
       zzzz = builtins.derivation {
-        name = "muros-queued-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
+        name = "cast-queued-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
         builder = "/bin/sh"; args = [ "-c" "while :; do :; done; echo should-not-finish > $out" ];
       };
     }; }; }
   '';
   heartbeat = pkgs.writeText "heartbeat-flake.nix" ''
     { outputs = _: { checks.${pkgs.stdenv.hostPlatform.system}.zzz = builtins.derivation {
-      name = "muros-overall-timeout-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
+      name = "cast-overall-timeout-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
       builder = "/bin/sh"; args = [ "-c" "while :; do echo heartbeat >&2; i=0; while [ $i -lt 10000 ]; do i=$((i+1)); done; done; echo should-not-finish > $out" ];
     }; }; }
   '';
   discovery = pkgs.writeText "discovery-flake.nix" ''
     { outputs = _: let
       dep = builtins.derivation {
-        name = "muros-discovery-dependency"; system = "${pkgs.stdenv.hostPlatform.system}";
+        name = "cast-discovery-dependency"; system = "${pkgs.stdenv.hostPlatform.system}";
         preferLocalBuild = true; builder = "/bin/sh";
         args = [ "-c" "echo dependency > $out" ];
       };
       shared = builtins.derivation {
-        name = "muros-discovery-aliases"; system = "${pkgs.stdenv.hostPlatform.system}";
+        name = "cast-discovery-aliases"; system = "${pkgs.stdenv.hostPlatform.system}";
         preferLocalBuild = true; dependency = dep; outputs = [ "out" "dev" ];
         builder = "/bin/sh";
         args = [ "-c" "echo REMOTE_DISCOVERY_ONCE >&2; echo runtime > $out; echo headers > $dev" ];
@@ -49,11 +49,11 @@ let
     }; }
   '';
 in pkgs.testers.runNixOSTest {
-  name = "muros-pipeline";
+  name = "cast-pipeline";
   nodes = {
     builder = { ... }: {
       imports = [ (import ./worker-node.nix { inherit keys; }) ];
-      specialisation.changed-profile.configuration.services.muros-worker.cores = pkgs.lib.mkForce 3;
+      specialisation.changed-profile.configuration.services.cast-worker.cores = pkgs.lib.mkForce 3;
       nix.settings = { experimental-features = [ "nix-command" ]; substituters = pkgs.lib.mkForce [ ]; max-jobs = 2; };
       services.openssh.hostKeys = [ { type = "ed25519"; path = "/etc/ssh/test_host_key"; } ];
       systemd.tmpfiles.rules = [ "C /etc/ssh/test_host_key 0600 root root - ${keys.snakeOilEd25519PrivateKey}" ];
@@ -63,7 +63,7 @@ in pkgs.testers.runNixOSTest {
         preStart = ''
           mkdir -p /srv/git/project; cd /srv/git/project
           git init -b main; git config user.name fixture; git config user.email fixture@example.org
-          cp ${fixture} flake.nix; echo 'muros.branches = { "feature/*" }; muros.recipe { name = "checks" }' > .muros.lua
+          cp ${fixture} flake.nix; echo 'cast.branches = { "feature/*" }; cast.recipe { name = "checks" }' > .cast.lua
           git add .; git commit -m 'test:pipeline fixture'; git branch feature/same-tree
           chmod -R a+rX /srv/git
         '';
@@ -74,17 +74,17 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.murosd = {
+      services.castd = {
         enable = true; inherit package;
-        credentials = { token-secret = "/var/lib/muros-token"; builder-key = "/var/lib/muros-ssh"; };
+        credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
-          build = { max-concurrent = 1; timeout = "20s"; max-silent-time = "8s"; log-cap = "4KiB"; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
-          token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+          build = { max-concurrent = 1; timeout = "20s"; max-silent-time = "8s"; log-cap = "4KiB"; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
+          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
         };
       };
-      systemd.tmpfiles.rules = [ "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901" "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}" ];
+      systemd.tmpfiles.rules = [ "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901" "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}" ];
       nix.settings.substituters = pkgs.lib.mkForce [ ];
       environment.systemPackages = [ package pkgs.jq ];
       virtualisation.memorySize = 1536;
@@ -96,11 +96,11 @@ in pkgs.testers.runNixOSTest {
     start_all()
     builder.wait_for_unit("sshd.service")
     builder.wait_for_unit("git-fixture.service")
-    server.wait_for_unit("murosd.service")
-    server.succeed("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n' > /var/lib/murosd/adm.toml""")
-    token = server.succeed("muros admin -f /var/lib/murosd/adm.toml make-token --sub test --admin '*/*'").strip()
-    cli = "MUROS_CONFIG=/tmp/muros-cli.toml muros"
+    server.wait_for_unit("castd.service")
+    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
+    cli = "CAST_CONFIG=/tmp/cast-cli.toml cast"
     server.succeed(cli + " login fixture http://127.0.0.1:8090 " + shlex.quote(token))
 
     def api(method, path, body=None):
@@ -141,8 +141,8 @@ in pkgs.testers.runNixOSTest {
         else:
             assert executed == [] and attempts[0]["mode"] == "substitute_only", records
     server.succeed("grep 'max-jobs = 0' /etc/nix/nix.conf")
-    server.succeed("test -z \"$(find /var/lib/murosd/gcroots /nix/var/nix/gcroots/per-user/muros/runs -type l -print)\"")
-    old_roots = server.succeed("find /nix/var/nix/gcroots/per-user/muros/latest -type l -printf '%l\\n'")
+    server.succeed("test -z \"$(find /var/lib/castd/gcroots /nix/var/nix/gcroots/per-user/cast/runs -type l -print)\"")
+    old_roots = server.succeed("find /nix/var/nix/gcroots/per-user/cast/latest -type l -printf '%l\\n'")
     assert len(old_roots.strip().splitlines()) == 1, old_roots
     server.succeed("nix-store --gc")
     server.succeed("nix path-info " + shlex.quote(all_jobs[0]["outputs"][0]))
@@ -173,8 +173,8 @@ in pkgs.testers.runNixOSTest {
     assert len(cancelled_attempts) == 1 and cancelled_attempts[0]["status"] == "cancelled", cancelled_attempts
     cancelled_records = api("GET", f"attempts/{cancelled_attempts[0]['id']}/observations")["records"]
     assert any(record["kind"] == "execution" and record["derivation"] == job["drv_path"] for record in cancelled_records), cancelled_records
-    assert server.succeed("find /nix/var/nix/gcroots/per-user/muros/latest -type l -printf '%l\\n'") == old_roots
-    server.succeed("test -z \"$(find /var/lib/murosd/gcroots /nix/var/nix/gcroots/per-user/muros/runs -type l -print)\"")
+    assert server.succeed("find /nix/var/nix/gcroots/per-user/cast/latest -type l -printf '%l\\n'") == old_roots
+    server.succeed("test -z \"$(find /var/lib/castd/gcroots /nix/var/nix/gcroots/per-user/cast/runs -type l -print)\"")
 
     before = api("GET", f"runs/{running['id']}/jobs")
     siblings = [j for j in before if j["id"] != job["id"]]
@@ -187,14 +187,14 @@ in pkgs.testers.runNixOSTest {
     assert [j for j in after if j["id"] != job["id"]] == siblings, (before, after)
     assert next(j for j in after if j["id"] == job["id"])["log_id"] != next(j for j in before if j["id"] == job["id"])["log_id"]
     server.succeed("nix path-info " + shlex.quote(job["drv_path"]))
-    latest_dir = server.succeed("find /nix/var/nix/gcroots/per-user/muros/latest -mindepth 2 -maxdepth 2 -type d").strip()
+    latest_dir = server.succeed("find /nix/var/nix/gcroots/per-user/cast/latest -mindepth 2 -maxdepth 2 -type d").strip()
     server.succeed(f"ln -s {shlex.quote(all_jobs[0]['outputs'][0])} {shlex.quote(latest_dir + '/uncommitted-0')}")
-    server.succeed("mkdir -p /var/lib/murosd/gcroots/deleted-run /nix/var/nix/gcroots/per-user/muros/runs/deleted-run /nix/var/nix/gcroots/per-user/muros/latest/deleted-repo/unknown")
-    for directory in ["/var/lib/murosd/gcroots/deleted-run", "/nix/var/nix/gcroots/per-user/muros/runs/deleted-run", "/nix/var/nix/gcroots/per-user/muros/latest/deleted-repo/unknown"]:
+    server.succeed("mkdir -p /var/lib/castd/gcroots/deleted-run /nix/var/nix/gcroots/per-user/cast/runs/deleted-run /nix/var/nix/gcroots/per-user/cast/latest/deleted-repo/unknown")
+    for directory in ["/var/lib/castd/gcroots/deleted-run", "/nix/var/nix/gcroots/per-user/cast/runs/deleted-run", "/nix/var/nix/gcroots/per-user/cast/latest/deleted-repo/unknown"]:
         server.succeed(f"ln -s {shlex.quote(all_jobs[0]['outputs'][0])} {directory}/orphan")
-    server.succeed("chown -hR murosd:murosd /var/lib/murosd/gcroots/deleted-run /nix/var/nix/gcroots/per-user/muros/runs/deleted-run /nix/var/nix/gcroots/per-user/muros/latest/deleted-repo")
-    server.succeed("systemctl kill --kill-whom=all --signal=KILL murosd.service")
-    server.wait_until_succeeds("systemctl is-active murosd.service", timeout=30)
+    server.succeed("chown -hR castd:castd /var/lib/castd/gcroots/deleted-run /nix/var/nix/gcroots/per-user/cast/runs/deleted-run /nix/var/nix/gcroots/per-user/cast/latest/deleted-repo")
+    server.succeed("systemctl kill --kill-whom=all --signal=KILL castd.service")
+    server.wait_until_succeeds("systemctl is-active castd.service", timeout=30)
     server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{job['id']}/attempts | jq -e 'length == 3'", timeout=60)
     recovered_attempts = api("GET", f"jobs/{job['id']}/attempts")
     assert recovered_attempts[1]["status"] == "interrupted" and not recovered_attempts[1]["observations_complete"], recovered_attempts
@@ -202,7 +202,7 @@ in pkgs.testers.runNixOSTest {
     assert requeued["status"] in ("queued", "building") and requeued["error"] is None, requeued
     assert api("GET", f"runs/{running['id']}")["status"] == "building"
     server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{job['id']}/attempts | jq -e 'length == 3 and .[2].status == \"running\"'", timeout=60)
-    server.succeed("systemctl restart murosd.service")
+    server.succeed("systemctl restart castd.service")
     server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/health", timeout=30)
     server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{job['id']}/attempts | jq -e 'length == 4'", timeout=60)
     stopped_attempts = api("GET", f"jobs/{job['id']}/attempts")
@@ -218,10 +218,10 @@ in pkgs.testers.runNixOSTest {
     assert [j for j in recovered if j["id"] != job["id"]] == siblings, recovered
     builder.wait_until_succeeds("! ps -eo user= | grep -E '^[[:space:]]*nixbld[0-9]+[[:space:]]*$'", timeout=30)
     server.succeed(f"curl -fsSN --max-time 10 http://127.0.0.1:8090/api/v1/jobs/{job['id']}/log/stream | grep 'event: done'")
-    assert server.succeed("find /nix/var/nix/gcroots/per-user/muros/latest -type l -printf '%l\\n'") == old_roots
-    server.succeed("test ! -e /var/lib/murosd/gcroots/deleted-run; test ! -e /nix/var/nix/gcroots/per-user/muros/runs/deleted-run; test ! -e /nix/var/nix/gcroots/per-user/muros/latest/deleted-repo")
+    assert server.succeed("find /nix/var/nix/gcroots/per-user/cast/latest -type l -printf '%l\\n'") == old_roots
+    server.succeed("test ! -e /var/lib/castd/gcroots/deleted-run; test ! -e /nix/var/nix/gcroots/per-user/cast/runs/deleted-run; test ! -e /nix/var/nix/gcroots/per-user/cast/latest/deleted-repo")
     server.succeed(f"test ! -L {shlex.quote(latest_dir + '/uncommitted-0')}")
-    server.wait_until_succeeds("test -z \"$(find /var/lib/murosd/gcroots /nix/var/nix/gcroots/per-user/muros/runs -type l -print)\"")
+    server.wait_until_succeeds("test -z \"$(find /var/lib/castd/gcroots /nix/var/nix/gcroots/per-user/cast/runs -type l -print)\"")
     api("POST", f"jobs/{job['id']}/restart")
     server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{running['id']} | jq -e '.status == \"failed\"'", timeout=40)
     timed_out = next(j for j in api("GET", f"runs/{running['id']}/jobs") if j["id"] == job["id"])
@@ -230,7 +230,7 @@ in pkgs.testers.runNixOSTest {
     timeout_attempts = api("GET", f"jobs/{job['id']}/attempts")
     assert len(timeout_attempts) == 5 and timeout_attempts[4]["status"] == "failed", timeout_attempts
     assert 5000 <= timed_out["finished_at"] - timed_out["started_at"] < 20000, timed_out
-    assert server.succeed("find /nix/var/nix/gcroots/per-user/muros/latest -type l -printf '%l\\n'") == old_roots
+    assert server.succeed("find /nix/var/nix/gcroots/per-user/cast/latest -type l -printf '%l\\n'") == old_roots
 
     builder.succeed("cp ${heartbeat} /srv/git/project/flake.nix; cd /srv/git/project; git add flake.nix; git commit -m 'test:overall timeout'")
     revision = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
@@ -242,22 +242,22 @@ in pkgs.testers.runNixOSTest {
     assert 17000 <= total_job["finished_at"] - total_job["started_at"] < 30000, total_job
     server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{total_job['id']}/log | grep heartbeat")
     builder.wait_until_succeeds("! ps -eo user= | grep -E '^[[:space:]]*nixbld[0-9]+[[:space:]]*$'", timeout=30)
-    assert server.succeed("find /nix/var/nix/gcroots/per-user/muros/latest -type l -printf '%l\\n'") == old_roots
-    server.wait_until_succeeds("test -z \"$(find /var/lib/murosd/gcroots /nix/var/nix/gcroots/per-user/muros/runs -type l -print)\"")
+    assert server.succeed("find /nix/var/nix/gcroots/per-user/cast/latest -type l -printf '%l\\n'") == old_roots
+    server.wait_until_succeeds("test -z \"$(find /var/lib/castd/gcroots /nix/var/nix/gcroots/per-user/cast/runs -type l -print)\"")
     server.succeed(cli + f" run restart {total_run['id']}")
     server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{total_run['id']}/jobs | jq -e 'any(.[]; .status == \"building\" and .attempts == 1 and .id != \"{total_job['id']}\")'", timeout=30)
     total_job = api("GET", f"runs/{total_run['id']}/jobs")[0]
     server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{total_job['id']}/log | grep heartbeat", timeout=30)
     builder.wait_until_succeeds("ps -eo user= | grep -E '^[[:space:]]*nixbld[0-9]+[[:space:]]*$'", timeout=15)
     api("DELETE", "repos/test/project")
-    server.succeed("test -z \"$(find /nix/var/nix/gcroots/per-user/muros/latest -type l -print)\"")
+    server.succeed("test -z \"$(find /nix/var/nix/gcroots/per-user/cast/latest -type l -print)\"")
     builder.wait_until_succeeds("! ps -eo user= | grep -E '^[[:space:]]*nixbld[0-9]+[[:space:]]*$'", timeout=30)
-    server.wait_until_succeeds("test -z \"$(find /var/lib/murosd/gcroots /nix/var/nix/gcroots/per-user/muros/runs -type l -print)\"")
+    server.wait_until_succeeds("test -z \"$(find /var/lib/castd/gcroots /nix/var/nix/gcroots/per-user/cast/runs -type l -print)\"")
     server.succeed("nix-store --gc")
     server.fail("nix path-info " + shlex.quote(all_jobs[0]["outputs"][0]))
-    server.succeed("systemctl restart murosd.service")
-    server.wait_for_unit("murosd.service")
-    server.succeed("test -z \"$(find /nix/var/nix/gcroots/per-user/muros -type l -print)\"")
+    server.succeed("systemctl restart castd.service")
+    server.wait_for_unit("castd.service")
+    server.succeed("test -z \"$(find /nix/var/nix/gcroots/per-user/cast -type l -print)\"")
     builder.succeed("mkdir /srv/git/discovery; cd /srv/git/discovery; git init -b main; git config user.name fixture; git config user.email fixture@example.org; cp ${discovery} flake.nix; git add flake.nix; git commit -m 'test:automatic discovery'; chmod -R a+rX .")
     api("POST", "repos", {"owner": "test", "name": "discovery", "url": "git://builder/discovery", "poll_interval": 1})
     revision = builder.succeed("git -C /srv/git/discovery rev-parse HEAD").strip()
@@ -291,7 +291,7 @@ in pkgs.testers.runNixOSTest {
     assert api("GET", f"runs/{empty['id']}/jobs") == []
     assert api("GET", f"runs/{empty['id']}/manifests")[0]["content"]["empty_reason"] == "selection contains no buildable derivations"
     builder.succeed("/run/current-system/specialisation/changed-profile/bin/switch-to-configuration test", timeout=120)
-    builder.succeed("mkdir /srv/git/profile; cd /srv/git/profile; git init -b main; git config user.name fixture; git config user.email fixture@example.org; sed 's/muros-pipeline-proof/muros-profile-change-proof/g' ${fixture} > flake.nix; git add flake.nix; git commit -m 'test:profile binding'; chmod -R a+rX .")
+    builder.succeed("mkdir /srv/git/profile; cd /srv/git/profile; git init -b main; git config user.name fixture; git config user.email fixture@example.org; sed 's/cast-pipeline-proof/cast-profile-change-proof/g' ${fixture} > flake.nix; git add flake.nix; git commit -m 'test:profile binding'; chmod -R a+rX .")
     api("POST", "repos", {"owner":"test","name":"profile","url":"git://builder/profile","poll_interval":3600})
     server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/api/v1/repos/test/profile/runs | jq -e 'length == 1 and .[0].status == \"failed\"'", timeout=60)
     profile_run = api("GET", "repos/test/profile/runs")[0]
@@ -306,7 +306,7 @@ in pkgs.testers.runNixOSTest {
     retried = api("GET", f"jobs/{rejected['id']}/attempts")
     assert len(retried) == 2 and retried[0]["id"] != retried[1]["id"], retried
     assert retried[1]["dispatch"]["candidates"][0]["profile"]["cores"] == 3, retried
-    builder.succeed("mkdir /srv/git/offline; cd /srv/git/offline; git init -b main; git config user.name fixture; git config user.email fixture@example.org; sed 's/muros-pipeline-proof/muros-offline-proof/g' ${fixture} > flake.nix; git add flake.nix; git commit -m 'test:offline worker'; chmod -R a+rX .")
+    builder.succeed("mkdir /srv/git/offline; cd /srv/git/offline; git init -b main; git config user.name fixture; git config user.email fixture@example.org; sed 's/cast-pipeline-proof/cast-offline-proof/g' ${fixture} > flake.nix; git add flake.nix; git commit -m 'test:offline worker'; chmod -R a+rX .")
     builder.succeed("iptables -I INPUT -p tcp --dport 22 -j REJECT; ip6tables -I INPUT -p tcp --dport 22 -j REJECT")
     api("POST", "repos", {"owner":"test","name":"offline","url":"git://builder/offline","poll_interval":3600})
     server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/api/v1/repos/test/offline/runs | jq -e 'length == 1 and .[0].status == \"failed\"'", timeout=60)
@@ -332,9 +332,9 @@ in pkgs.testers.runNixOSTest {
     server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{offline_run['id']}/jobs | jq -e '.[0].status == \"succeeded\"'", timeout=60)
     restored_attempts = api("GET", f"jobs/{offline_job['id']}/attempts")
     assert len(restored_attempts) == 4 and restored_attempts[3]["observations_complete"], restored_attempts
-    print("MUROS_DISPATCH_RETRY_OK bounded-transport-retry disabled-worker fresh-snapshot")
-    print("MUROS_ATTEMPT_PROVENANCE_OK actual-worker dependency cached-alias profile-drift explicit-reprobe history")
-    print("MUROS_DISCOVERY_MANIFEST_OK aliases named-outputs prefer-local dependency empty-selection")
-    print("MUROS_CLI_PIPELINE_OK")
+    print("CAST_DISPATCH_RETRY_OK bounded-transport-retry disabled-worker fresh-snapshot")
+    print("CAST_ATTEMPT_PROVENANCE_OK actual-worker dependency cached-alias profile-drift explicit-reprobe history")
+    print("CAST_DISCOVERY_MANIFEST_OK aliases named-outputs prefer-local dependency empty-selection")
+    print("CAST_CLI_PIPELINE_OK")
   '';
 }

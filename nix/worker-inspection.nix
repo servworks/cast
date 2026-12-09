@@ -1,6 +1,6 @@
 { pkgs, profile }:
 pkgs.writeShellApplication {
-  name = "muros-worker-inspection";
+  name = "cast-worker-inspection";
   runtimeInputs = [ pkgs.coreutils pkgs.gawk pkgs.jq ];
   text = ''
     export LC_ALL=C
@@ -20,8 +20,8 @@ pkgs.writeShellApplication {
     read -r store_total store_available <<< "$disk"
     if (( store_available < 0 )); then store_available=0; fi
     caches=null
-    if [[ -r /var/lib/muros-worker-caches/report.json ]]; then
-      caches=$(jq -c 'if type == "object" then . else null end' /var/lib/muros-worker-caches/report.json 2>/dev/null || echo null)
+    if [[ -r /var/lib/cast-worker-caches/report.json ]]; then
+      caches=$(jq -c 'if type == "object" then . else null end' /var/lib/cast-worker-caches/report.json 2>/dev/null || echo null)
     fi
     jq -n \
       --argjson profile ${pkgs.lib.escapeShellArg (builtins.toJSON profile)} \

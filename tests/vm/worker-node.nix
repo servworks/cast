@@ -1,7 +1,7 @@
 { keys, cores ? 1, maxJobs ? 2 }:
 {
-  imports = [ ../../nixos/worker.nix ];
-  services.muros-worker = {
+  imports = [ ../../nix/worker.nix ];
+  services.cast-worker = {
     enable = true;
     acknowledgeTrustedAccess = true;
     user = "nix-ssh";

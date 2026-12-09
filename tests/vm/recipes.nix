@@ -16,7 +16,7 @@ let
     { outputs = _: builtins.listToAttrs (map (name: {
       inherit name;
       value.${pkgs.stdenv.hostPlatform.system}.proof = builtins.derivation {
-        name = "muros-lua-" + name;
+        name = "cast-lua-" + name;
         system = "${pkgs.stdenv.hostPlatform.system}";
         builder = "/bin/sh";
         args = [ "-c" (if name == "broken" then "echo lua-build-failure >&2; exit 1"
@@ -24,27 +24,27 @@ let
       };
     }) [ "first" "second" "broken" "checks" ]); }
   '';
-  config = pkgs.writeText "muros.lua" ''
-    local muros = require("muros")
-    assert(muros.context.branch == "main")
-    assert(muros.context.is_default_branch)
-    assert(muros.files.changed("Cargo.toml"))
-    assert(muros.files.read("Cargo.toml"):find("fixture"))
+  config = pkgs.writeText "cast.lua" ''
+    local cast = require("cast")
+    assert(cast.context.branch == "main")
+    assert(cast.context.is_default_branch)
+    assert(cast.files.changed("Cargo.toml"))
+    assert(cast.files.read("Cargo.toml"):find("fixture"))
     assert(os == nil and io == nil and dofile == nil and loadfile == nil)
-    assert(not pcall(function() muros.files.read("/run/credentials/murosd.service/token-secret") end))
-    muros.cache = { pin = true, pin_name = "{recipe}-{name}" }
-    muros.recipe { name = "first", attribute = "first", cache = { default = "first-cache" } }
-    if muros.files.exists("Cargo.toml") then require("rust").register() end
+    assert(not pcall(function() cast.files.read("/run/credentials/castd.service/token-secret") end))
+    cast.cache = { pin = true, pin_name = "{recipe}-{name}" }
+    cast.recipe { name = "first", attribute = "first", cache = { default = "first-cache" } }
+    if cast.files.exists("Cargo.toml") then require("rust").register() end
     print("Lua selected two recipes")
   '';
   helper = pkgs.writeText "rust.lua" ''
-    local muros = require("muros")
+    local cast = require("cast")
     return { register = function()
-      muros.recipe { name = "second", attribute = "second", cache = { default = "second-cache" } }
+      cast.recipe { name = "second", attribute = "second", cache = { default = "second-cache" } }
     end }
   '';
 in pkgs.testers.runNixOSTest {
-  name = "muros-lua-recipes";
+  name = "cast-lua-recipes";
   nodes = {
     builder = { ... }: {
       imports = [ (import ./worker-node.nix { inherit keys; }) ];
@@ -69,17 +69,17 @@ in pkgs.testers.runNixOSTest {
       systemd.services.git-fixture = {
         wantedBy = [ "multi-user.target" ]; path = [ pkgs.git pkgs.coreutils ];
         preStart = ''
-          mkdir -p /srv/git/project/.muros/lua
+          mkdir -p /srv/git/project/.cast/lua
           cd /srv/git/project
           git init -b main
           git config user.name fixture
           git config user.email fixture@example.org
           git config commit.gpgsign false
           cp ${flake} flake.nix
-          cp ${config} .muros.lua
-          cp ${helper} .muros/lua/rust.lua
+          cp ${config} .cast.lua
+          cp ${helper} .cast/lua/rust.lua
           echo 'fixture' > Cargo.toml
-          echo 'attribute = "not-a-valid-attribute"' > .muros.toml
+          echo 'attribute = "not-a-valid-attribute"' > .cast.toml
           git add .
           git commit -m 'test:lua recipe fixture'
           chmod -R a+rX /srv/git
@@ -91,26 +91,26 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.murosd = {
+      services.castd = {
         enable = true; inherit package;
-        credentials = { token-secret = "/var/lib/muros-token"; builder-key = "/var/lib/muros-ssh"; };
+        credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
           lua = { fuel = 100000; timeout-ms = 2000; };
-          build = { max-concurrent = 1; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
+          build = { max-concurrent = 1; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
           publish = {
-            attic-endpoint = "http://builder:8081"; direct-endpoint = "http://builder:8082";
+            bank-endpoint = "http://builder:8081"; direct-endpoint = "http://builder:8082";
             upstream = "http://builder:8083"; pin-endpoint = "http://builder:8084";
-            attic-token-file = "/var/lib/murosd/attic-token"; pin-token-file = "/var/lib/murosd/pin-token";
+            bank-token-file = "/var/lib/castd/bank-token"; pin-token-file = "/var/lib/castd/pin-token";
           };
-          token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
         };
       };
       systemd.tmpfiles.rules = [
-        "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901"
-        "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}"
-        "f /var/lib/murosd/pin-token 0600 murosd murosd - fixture-pin-token"
+        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/castd/pin-token 0600 castd castd - fixture-pin-token"
       ];
       nix.settings.substituters = pkgs.lib.mkForce [ ];
       environment.systemPackages = [ package pkgs.jq pkgs.sqlite ];
@@ -125,15 +125,15 @@ in pkgs.testers.runNixOSTest {
     builder.wait_for_unit("git-fixture.service")
     builder.wait_for_unit("atticd.service")
     builder.wait_for_unit("publish-fixture.service")
-    server.wait_for_unit("murosd.service")
-    attic_token = builder.succeed("ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE= atticadm -f ${atticConfig} make-token --sub fixture --validity 1h --push '*' --pull '*' --create-cache '*'").strip()
-    server.succeed("printf %s " + shlex.quote(attic_token) + " > /var/lib/murosd/attic-token; chown murosd:murosd /var/lib/murosd/attic-token; chmod 600 /var/lib/murosd/attic-token")
+    server.wait_for_unit("castd.service")
+    bank_token = builder.succeed("ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE= atticadm -f ${atticConfig} make-token --sub fixture --validity 1h --push '*' --pull '*' --create-cache '*'").strip()
+    server.succeed("printf %s " + shlex.quote(bank_token) + " > /var/lib/castd/bank-token; chown castd:castd /var/lib/castd/bank-token; chmod 600 /var/lib/castd/bank-token")
     for cache in ["first-cache", "second-cache", "packages"]:
         body = json.dumps({"keypair": "Generate", "is_public": True, "store_dir": "/nix/store", "priority": 40, "upstream_cache_key_names": []})
-        builder.succeed(f"curl -fsS -X POST -H 'Authorization: Bearer {attic_token}' -H 'Content-Type: application/json' --data " + shlex.quote(body) + f" http://127.0.0.1:8080/_api/v1/cache-config/{cache}")
-    server.succeed("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n' > /var/lib/murosd/adm.toml""")
-    token = server.succeed("muros admin -f /var/lib/murosd/adm.toml make-token --sub test --admin '*/*'").strip()
+        builder.succeed(f"curl -fsS -X POST -H 'Authorization: Bearer {bank_token}' -H 'Content-Type: application/json' --data " + shlex.quote(body) + f" http://127.0.0.1:8080/_api/v1/cache-config/{cache}")
+    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
 
     def api(method, path, body=None):
         command = f"curl -fsS -X {method} -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json'"
@@ -148,7 +148,7 @@ in pkgs.testers.runNixOSTest {
         return next(run for run in api("GET", "runs") if run["commit"] == commit)
 
     def commit_script(script, message):
-        builder.succeed("printf %s " + shlex.quote(script) + " > /srv/git/project/.muros.lua")
+        builder.succeed("printf %s " + shlex.quote(script) + " > /srv/git/project/.cast.lua")
         builder.succeed("git -C /srv/git/project add . && git -C /srv/git/project commit -m " + shlex.quote(message))
         return builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
 
@@ -178,13 +178,13 @@ in pkgs.testers.runNixOSTest {
         for path in job["outputs"]:
             server.succeed("test -f " + shlex.quote(path))
             builder.succeed("test -f " + shlex.quote(path))
-    server.succeed("muros login fixture http://127.0.0.1:8090 " + shlex.quote(token))
-    shown = json.loads(server.succeed("muros run show " + run["id"]))
+    server.succeed("cast login fixture http://127.0.0.1:8090 " + shlex.quote(token))
+    shown = json.loads(server.succeed("cast run show " + run["id"]))
     assert len(shown["jobs"]) == 2, shown
     server.succeed("curl -fsS http://127.0.0.1:8090/runs/" + run["id"] + " | grep -F 'first::'")
     chosen, other = jobs
     saved_plan = run["config"]
-    server.succeed("sqlite3 /var/lib/murosd/server.db \"UPDATE repo SET default_branch='nonexistent';\"")
+    server.succeed("sqlite3 /var/lib/castd/server.db \"UPDATE repo SET default_branch='nonexistent';\"")
     api("POST", f"jobs/{chosen['id']}/restart")
     completed(initial, "succeeded")
     restarted = api("GET", f"runs/{run['id']}/jobs")
@@ -197,11 +197,11 @@ in pkgs.testers.runNixOSTest {
     replay_jobs = api("GET", f"runs/{run['id']}/jobs")
     assert {job["attr"] for job in replay_jobs} == {job["attr"] for job in jobs}
     assert all(job["cache_status"] == "local" or job["status"] == "cached" for job in replay_jobs), replay_jobs
-    server.succeed("sqlite3 /var/lib/murosd/server.db \"UPDATE repo SET default_branch='main';\"")
-    changed = commit_script("assert(not muros.files.changed('Cargo.toml')); muros.recipe { name = 'first', attribute = 'first' }", "test:changed files")
+    server.succeed("sqlite3 /var/lib/castd/server.db \"UPDATE repo SET default_branch='main';\"")
+    changed = commit_script("assert(not cast.files.changed('Cargo.toml')); cast.recipe { name = 'first', attribute = 'first' }", "test:changed files")
     reduced = completed(changed, "succeeded")
     assert len(api("GET", f"runs/{reduced['id']}/jobs")) == 1
-    empty = commit_script("if muros.files.exists('absent-file') then muros.recipe { name = 'unexpected' } end", "test:empty recipe plan")
+    empty = commit_script("if cast.files.exists('absent-file') then cast.recipe { name = 'unexpected' } end", "test:empty recipe plan")
     no_jobs = completed(empty, "succeeded")
     assert api("GET", f"runs/{no_jobs['id']}/jobs") == []
     def rejected(commit, text):
@@ -220,10 +220,10 @@ in pkgs.testers.runNixOSTest {
     rejected(bad, "recipe-error-proof")
     loop = commit_script("while true do end", "test:recipe fuel limit")
     rejected(loop, "instruction budget")
-    recovery = commit_script("muros.recipe { name = 'recovered', attribute = 'second' }", "test:recipe recovery")
+    recovery = commit_script("cast.recipe { name = 'recovered', attribute = 'second' }", "test:recipe recovery")
     recovered = completed(recovery, "succeeded")
     assert len(api("GET", f"runs/{recovered['id']}/jobs")) == 1
-    broken_script = "muros.recipe { name = 'ok', attribute = 'first' }; muros.recipe { name = 'broken', attribute = 'broken' }"
+    broken_script = "cast.recipe { name = 'ok', attribute = 'first' }; cast.recipe { name = 'broken', attribute = 'broken' }"
     broken = commit_script(broken_script, "test:recipe build failure")
     failed = completed(broken, "failed")
     failed_jobs = api("GET", f"runs/{failed['id']}/jobs")
@@ -242,33 +242,33 @@ in pkgs.testers.runNixOSTest {
     assert next(job for job in retried if job["id"] == bad_job["id"])["attempts"] == 1
     assert next(job for job in retried if job["id"] == sibling["id"])["finished_at"] == sibling["finished_at"]
     server.succeed("curl -fsS http://127.0.0.1:8090/health")
-    server.succeed("systemctl restart murosd")
-    server.wait_for_unit("murosd.service")
+    server.succeed("systemctl restart castd")
+    server.wait_for_unit("castd.service")
     assert api("GET", f"runs/{run['id']}")["config"]["recipes"][0]["name"] == "first"
     with subtest("root flake builds without configuration and ignores obsolete filenames"):
-        builder.succeed("cd /srv/git/project; git mv .muros.lua muros.lua; git commit -m 'test:missing canonical recipe'")
+        builder.succeed("cd /srv/git/project; git mv .cast.lua cast.lua; git commit -m 'test:missing canonical recipe'")
         implicit = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
         inferred = completed(implicit, "succeeded")
         jobs = api("GET", f"runs/{inferred['id']}/jobs")
         assert len(jobs) == 1 and jobs[0]["attr"] == "checks.${pkgs.stdenv.hostPlatform.system}.proof", jobs
         assert jobs[0]["recipe"] is None and jobs[0]["builder"] == "remote", jobs
         assert jobs[0]["publications"][0]["target_cache"] == "packages", jobs
-        builder.succeed("cd /srv/git/project; git rm muros.lua .muros.toml; git commit -m 'test:plain root flake'")
+        builder.succeed("cd /srv/git/project; git rm cast.lua .cast.toml; git commit -m 'test:plain root flake'")
         plain = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
         assert len(api("GET", f"runs/{completed(plain, 'succeeded')['id']}/jobs")) == 1
     with subtest("nested flake requires an explicit Lua override"):
         builder.succeed("cd /srv/git/project; mkdir nested; git mv flake.nix nested/flake.nix; git commit -m 'test:nested flake'")
         nested = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
         failed = completed(nested, "failed")
-        assert "repository needs a root flake.nix or .muros.lua" in failed["error"], failed
+        assert "repository needs a root flake.nix or .cast.lua" in failed["error"], failed
         assert api("GET", f"runs/{failed['id']}/jobs") == [], failed
-        recovery = commit_script("muros.flake_dir = 'nested'; muros.recipe { name = 'subflake', attribute = 'second' }", "test:explicit subflake recipe")
+        recovery = commit_script("cast.flake_dir = 'nested'; cast.recipe { name = 'subflake', attribute = 'second' }", "test:explicit subflake recipe")
         assert len(api("GET", f"runs/{completed(recovery, 'succeeded')['id']}/jobs")) == 1
     with subtest("manual trigger fetches new heads and retries unchanged commits without polling"):
-        server.succeed("sqlite3 /var/lib/murosd/server.db 'UPDATE repo SET poll_interval=86400;'")
+        server.succeed("sqlite3 /var/lib/castd/server.db 'UPDATE repo SET poll_interval=86400;'")
         import time
         time.sleep(2)
-        manual = commit_script("muros.flake_dir = 'nested'; muros.recipe { name = 'manual', attribute = 'checks' }", "test:manual trigger head")
+        manual = commit_script("cast.flake_dir = 'nested'; cast.recipe { name = 'manual', attribute = 'checks' }", "test:manual trigger head")
         triggered = api("POST", "repos/test/lua/trigger")
         assert triggered["action"] == "queued", triggered
         result = completed(manual, "succeeded")
@@ -279,22 +279,22 @@ in pkgs.testers.runNixOSTest {
             retriggered = api("POST", "repos/test/lua/trigger")
             assert retriggered["action"] == "restarted" and retriggered["run_id"] == result["id"], retriggered
             completed(manual, "succeeded")
-    print("MUROS_MANUAL_TRIGGER_PIPELINE_OK")
+    print("CAST_MANUAL_TRIGGER_PIPELINE_OK")
     with subtest("Lua release rules override UI defaults before any build is queued"):
         release = commit_script("""
-          muros.flake_dir = 'nested'
-          muros.trigger = { mode = 'tag', branches = { 'main' }, tags = { 'v*' } }
-          muros.cache = { default = 'first-cache', pin = true, pin_name = 'release-{name}-{system}' }
-          assert(muros.context.event == 'policy' or muros.context.tag ~= nil)
-          muros.recipe { name = 'release', attribute = 'checks' }
+          cast.flake_dir = 'nested'
+          cast.trigger = { mode = 'tag', branches = { 'main' }, tags = { 'v*' } }
+          cast.cache = { default = 'first-cache', pin = true, pin_name = 'release-{name}-{system}' }
+          assert(cast.context.event == 'policy' or cast.context.tag ~= nil)
+          cast.recipe { name = 'release', attribute = 'checks' }
         """, "test:release policy")
         api("PUT", "repos/test/lua/settings", {"trigger": {"mode": "push"}, "cache": {"pin": False}})
-        server.succeed("sqlite3 /var/lib/murosd/server.db 'UPDATE repo SET poll_interval=1;' && systemctl restart murosd")
+        server.succeed("sqlite3 /var/lib/castd/server.db 'UPDATE repo SET poll_interval=1;' && systemctl restart castd")
         server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/health")
         time.sleep(3)
         assert not any(run["commit"] == release for run in api("GET", "runs"))
         settings = api("GET", "repos/test/lua/settings")
-        assert settings["source"] == ".muros.lua" and settings["effective"]["trigger"]["mode"] == "tag", settings
+        assert settings["source"] == ".cast.lua" and settings["effective"]["trigger"]["mode"] == "tag", settings
         builder.succeed("git -C /srv/git/project tag -a v9.0 -m release")
         released = completed(release, "succeeded")
         jobs = api("GET", f"runs/{released['id']}/jobs")
@@ -306,7 +306,7 @@ in pkgs.testers.runNixOSTest {
     with subtest("UI-only release rules build and pin a repository with no Lua file"):
         api("PUT", "repos/test/lua/settings", {"trigger": {"mode": "tag", "branches": ["main"], "tags": ["v*"], "tags_ignore": ["*-rc*"]},
             "cache": {"default": "first-cache", "pin": True, "pin_name": "ui-{name}-{system}"}})
-        builder.succeed("cd /srv/git/project && git rm .muros.lua && git mv nested/flake.nix flake.nix && git commit -m 'test:UI-only release'")
+        builder.succeed("cd /srv/git/project && git rm .cast.lua && git mv nested/flake.nix flake.nix && git commit -m 'test:UI-only release'")
         ui_release = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
         builder.succeed("git -C /srv/git/project tag v9.1-rc1")
         time.sleep(3)
@@ -319,7 +319,7 @@ in pkgs.testers.runNixOSTest {
         assert publication["pin_name"] == "ui-proof-${pkgs.stdenv.hostPlatform.system}" and publication["status"] == "succeeded", jobs
         settings = api("GET", "repos/test/lua/settings")
         assert settings["source"] == "UI" and settings["effective"]["cache"]["pin"], settings
-    print("MUROS_FILE_AND_UI_RELEASE_RULES_OK")
-    print("MUROS_LUA_RECIPES_OK")
+    print("CAST_FILE_AND_UI_RELEASE_RULES_OK")
+    print("CAST_LUA_RECIPES_OK")
   '';
 }

@@ -1,8 +1,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
-use muros::{
+use cast::{
     client::{
         self,
         cli::{
@@ -18,6 +17,7 @@ use muros::{
         serve::{self, Mode},
     },
 };
+use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(version, about = "Remote Nix build server and CLI")]
@@ -32,17 +32,17 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = "Run the muros build daemon")]
+    #[command(about = "Run the cast build daemon")]
     Serve {
         #[arg(long, value_enum, default_value = "monolithic")]
         mode: Mode,
     },
-    #[command(about = "Administer a muros server")]
+    #[command(about = "Administer a cast server")]
     Admin {
         #[command(subcommand)]
         command: AdminCommand,
     },
-    #[command(about = "Connect Gitea and GitHub to muros through triggers and the event feed")]
+    #[command(about = "Connect Gitea and GitHub to cast through triggers and the event feed")]
     Forge,
     #[command(about = "Run the CI step worker protocol over stdio or probe worker capabilities")]
     Step(StepArgs),
@@ -50,7 +50,7 @@ enum Command {
         name: String,
         url: url::Url,
         #[arg(
-            help = "Token, or - to read it from stdin; MUROS_TOKEN is used when omitted. A literal token is visible in shell history and process listings"
+            help = "Token, or - to read it from stdin; CAST_TOKEN is used when omitted. A literal token is visible in shell history and process listings"
         )]
         token: Option<String>,
         #[arg(long, help = "Allow plain HTTP to a host other than loopback")]
@@ -94,7 +94,7 @@ enum Command {
         event: String,
         #[arg(long)]
         tag: Option<String>,
-        #[arg(long = "input", value_parser = client::cli::input_pair, help = "NAME=VALUE for muros.input; repeatable")]
+        #[arg(long = "input", value_parser = client::cli::input_pair, help = "NAME=VALUE for cast.input; repeatable")]
         inputs: Vec<(String, String)>,
         #[arg(long = "secret", value_parser = client::cli::input_pair, help = "NAME=VALUE or NAME=@FILE; repeatable")]
         secrets: Vec<(String, String)>,
@@ -146,7 +146,7 @@ async fn dispatch(args: Args) -> ExitCode {
         Command::Serve { mode } => {
             let config = args
                 .config
-                .unwrap_or_else(|| PathBuf::from("/etc/murosd.toml"));
+                .unwrap_or_else(|| PathBuf::from("/etc/castd.toml"));
             match serve::run(config, mode).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
@@ -158,9 +158,9 @@ async fn dispatch(args: Args) -> ExitCode {
         Command::Admin { command } => {
             let config = args
                 .config
-                .unwrap_or_else(|| PathBuf::from("/etc/murosd.toml"));
+                .unwrap_or_else(|| PathBuf::from("/etc/castd.toml"));
             let result = tokio::select! {
-                result = muros::server::admin::execute(config, command) => result,
+                result = cast::server::admin::execute(config, command) => result,
                 signal = tokio::signal::ctrl_c() => signal.context("handling interrupt").map(|()| 130),
             };
             match result {
@@ -174,7 +174,7 @@ async fn dispatch(args: Args) -> ExitCode {
         Command::Forge => {
             let config = args
                 .config
-                .unwrap_or_else(|| PathBuf::from("/etc/muros-forge/config.toml"));
+                .unwrap_or_else(|| PathBuf::from("/etc/cast-forge/config.toml"));
             forge::run(config).await
         }
         Command::Step(_) => unreachable!(),
@@ -225,7 +225,7 @@ async fn dispatch(args: Args) -> ExitCode {
             };
             let client_config = args
                 .config
-                .or_else(|| std::env::var_os("MUROS_CONFIG").map(PathBuf::from));
+                .or_else(|| std::env::var_os("CAST_CONFIG").map(PathBuf::from));
             let client_args = client::cli::Args {
                 config: client_config,
                 server: args.server,

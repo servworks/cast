@@ -1,19 +1,19 @@
 local make = oslo.make
 
 local function script(path, ...)
-  local shell = assert(os.getenv("MUROS_TEST_SHELL"), "enter the Nix dev shell before running integration recipes")
+  local shell = assert(os.getenv("CAST_TEST_SHELL"), "enter the Nix dev shell before running integration recipes")
   assert(oslo.run { shell, path, ... }.ok,
     "script failed: " .. path)
 end
 
-make.recipe { name = "build", desc = "build muros",
+make.recipe { name = "build", desc = "build cast",
   run = function() sh.cargo("build", "--all-targets") end }
 make.alias("b", "build")
 
-make.recipe { name = "run", desc = "start muros serve with server.toml (copy server.example.toml first)",
+make.recipe { name = "run", desc = "start cast serve with server.toml (copy config/server.example.toml first)",
   run = function()
     assert(oslo.run { "test", "-f", "server.toml" }.ok,
-      "server.toml is missing; copy server.example.toml to server.toml and adjust it")
+      "server.toml is missing; copy config/server.example.toml to server.toml and adjust it")
     sh.cargo("run", "--", "serve", "-f", "server.toml")
   end }
 make.alias("r", "run")
@@ -46,7 +46,7 @@ make.recipe { name = "test-logs", desc = "appends stay fast while readers decode
 make.recipe { name = "test-cli", desc = "CLI parsing, raw log streams, exit codes and executable API workflows",
   run = function() sh.cargo("test", "--locked", "--test", "cli", "--", "--nocapture") end }
 
-make.recipe { name = "test-exec", desc = "muros exec: sandboxed Lua, discovered recipes, needed jobs and printed emits",
+make.recipe { name = "test-exec", desc = "cast exec: sandboxed Lua, discovered recipes, needed jobs and printed emits",
   run = function() sh.cargo("test", "--locked", "--test", "exec", "--", "--ignored", "--nocapture") end }
 
 make.recipe { name = "test-import", desc = "state snapshot validation, atomic import and executable admin workflows",
@@ -58,7 +58,7 @@ make.recipe { name = "test-import-postgres", desc = "atomic state imports, confl
 make.recipe { name = "test-import-vm", desc = "SQLite/PostgreSQL imports, SSH source preservation and actual remote builds",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.import-state", "--no-link") end }
 
-make.recipe { name = "test-forge", desc = "muros forge: signed webhooks to triggers, feed to statuses, release emits, SVG badges",
+make.recipe { name = "test-forge", desc = "cast forge: signed webhooks to triggers, feed to statuses, release emits, SVG badges",
   run = function() sh.cargo("test", "--locked", "--test", "forge", "--test", "badge", "--", "--nocapture") end }
 
 make.recipe { name = "test-forge-postgres", desc = "trigger admission, repository rules and the dispatch window on disposable PostgreSQL",
@@ -101,7 +101,7 @@ make.recipe { name = "test-nix", desc = "isolated Nix unit tests, Clippy and for
 make.recipe { name = "docs", desc = "build the mdBook and check rendered local links",
   run = function()
     sh.mdbook("build", "book")
-    assert(oslo.run { assert(os.getenv("MUROS_TEST_NODE")), "tests/docs.cjs", "target/book" }.ok)
+    assert(oslo.run { assert(os.getenv("CAST_TEST_NODE")), "tests/docs.cjs", "target/book" }.ok)
   end }
 
 make.recipe { name = "test-docs-nix", desc = "build and check the mdBook in an isolated Nix build",
@@ -122,13 +122,13 @@ make.recipe { name = "test-fairness", desc = "three queued repositories rotate t
 make.recipe { name = "test-container", desc = "user-namespaced deployment-style container, sandbox isolation and real SSH build",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.container", "--no-link") end }
 
-make.recipe { name = "test-release", desc = "the v* release block of .muros.lua on an x86 and an emulated aarch64 worker (needs aarch64 emulation on the host)",
+make.recipe { name = "test-release", desc = "the v* release block of .cast.lua on an x86 and an emulated aarch64 worker (needs aarch64 emulation on the host)",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.release", "--no-link") end }
 
-make.recipe { name = "test-selfhost-jobs", desc = "Muros runs its own fmt, Clippy and tests as CI jobs on a worker, offline from vendored crates",
+make.recipe { name = "test-selfhost-jobs", desc = "Cast runs its own fmt, Clippy and tests as CI jobs on a worker, offline from vendored crates",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.selfhost-jobs", "--no-link") end }
 
-make.recipe { name = "test-selfhost", desc = "Muros runs its actual Rust tests, Clippy and fmt remotely and publishes the results",
+make.recipe { name = "test-selfhost", desc = "Cast runs its actual Rust tests, Clippy and fmt remotely and publishes the results",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.selfhost", "--no-link") end }
 
 make.recipe { name = "test-auth", desc = "trusted reverse proxy, CSRF, session restart and logout on SQLite/PostgreSQL",
@@ -148,8 +148,8 @@ make.recipe { name = "test-worker-policy", desc = "per-SSH-session Nix policy, d
 
 make.recipe { name = "build-worker-setup", desc = "build and lint the explicit portable Linux worker preparation tool",
   run = function()
-    script("tests/nix-build.sh", "muros-worker-setup", "--out-link", "target/worker-setup")
-    script("tests/nix-build.sh", "muros-probe", "--out-link", "target/worker-probe")
+    script("tests/nix-build.sh", "cast-worker-setup", "--out-link", "target/worker-setup")
+    script("tests/nix-build.sh", "cast-probe", "--out-link", "target/worker-probe")
   end }
 
 make.recipe { name = "test-worker-portable", desc = "real Debian VM enrollment, root-flake builds, reboot and reversible setup",
@@ -157,7 +157,7 @@ make.recipe { name = "test-worker-portable", desc = "real Debian VM enrollment, 
   run = function() script("tests/worker-portable.sh") end }
 
 make.recipe { name = "build-worker-emulation", desc = "build and lint optional reviewed portable QEMU preparation",
-  run = function() script("tests/nix-build.sh", "muros-worker-emulation", "--out-link", "target/worker-emulation") end }
+  run = function() script("tests/nix-build.sh", "cast-worker-emulation", "--out-link", "target/worker-emulation") end }
 
 make.recipe { name = "test-worker-portable-emulation", desc = "real Debian ARM execution, binfmt conflicts, reboot and rollback",
   deps = { "build", "build-worker-setup", "build-worker-emulation" },
@@ -184,11 +184,11 @@ make.recipe { name = "test-publish-queue", desc = "durable post-build queue, nam
 make.recipe { name = "test-jobs", desc = "Lua CI jobs in DynamicUser units on a real worker VM test",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.jobs", "--no-link") end }
 
-make.recipe { name = "test-publish", desc = "real atticd, deployment pins, HTTP faults and large direct-upload VM test",
+make.recipe { name = "test-publish", desc = "real bankd, deployment pins, HTTP faults and large direct-upload VM test",
   run = function() script("tests/nix-build.sh", "checks.x86_64-linux.publish", "--no-link") end }
 
 make.recipe { name = "build-static", desc = "build the three static Linux binaries",
-  run = function() script("tests/nix-build.sh", "muros-static") end }
+  run = function() script("tests/nix-build.sh", "cast-static") end }
 
 make.recipe { name = "verify-static", desc = "check static ELF metadata and run all three programs", deps = { "build-static" },
   run = function()
@@ -197,7 +197,7 @@ make.recipe { name = "verify-static", desc = "check static ELF metadata and run 
   end }
 
 make.recipe { name = "build-static-aarch64", desc = "build the release AArch64 static package (native or binfmt)",
-  run = function() script("tests/nix-build.sh", "packages.aarch64-linux.muros-static", "--out-link", "result-aarch64") end }
+  run = function() script("tests/nix-build.sh", "packages.aarch64-linux.cast-static", "--out-link", "result-aarch64") end }
 
 make.recipe { name = "verify-static-aarch64", desc = "verify release AArch64 ELF and actual HTTP/import runtime", deps = { "build-static-aarch64" },
   run = function()

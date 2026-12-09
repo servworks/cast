@@ -1,12 +1,12 @@
 const assert = require("node:assert/strict");
 const {execFileSync} = require("node:child_process");
-const {chromium} = require(process.env.MUROS_TEST_PLAYWRIGHT);
+const {chromium} = require(process.env.CAST_TEST_PLAYWRIGHT);
 const fs = require("node:fs/promises");
 
-const base = "https://build.muros.test";
-const idp = "https://id.muros.test";
+const base = "https://build.cast.test";
+const idp = "https://id.cast.test";
 const output = "/tmp/kanidm-captures";
-const password = process.env.MUROS_TEST_USER_PASSWORD;
+const password = process.env.CAST_TEST_USER_PASSWORD;
 const redirects = [];
 
 async function signIn(page, user, consent = true) {
@@ -27,7 +27,7 @@ async function main() {
   try {
     const context = await browser.newContext({viewport: {width: 1280, height: 900}, colorScheme: "dark"});
     const wrongHost = await context.newPage();
-    await assert.rejects(wrongHost.goto("https://wrong.muros.test/"), /ERR_CERT_COMMON_NAME_INVALID/);
+    await assert.rejects(wrongHost.goto("https://wrong.cast.test/"), /ERR_CERT_COMMON_NAME_INVALID/);
     await wrongHost.close();
     const page = active = await context.newPage();
     page.on("request", (request) => {
@@ -35,23 +35,23 @@ async function main() {
       if (url.pathname === "/auth/callback") redirects.push(request.url());
     });
     const landing = await page.goto(base);
-    assert.equal((await landing.securityDetails()).issuer, "Muros Fixture CA");
+    assert.equal((await landing.securityDetails()).issuer, "Cast Fixture CA");
     assert.equal(await page.getByRole("link", {name: "Sign in", exact: true}).count(), 1);
     const request = page.waitForRequest((request) => request.url().startsWith(idp + "/ui/oauth2"));
     const [, authorizationRequest] = await Promise.all([signIn(page, "alice"), request]);
     const authorize = new URL(authorizationRequest.url());
     assert.equal(authorize.searchParams.get("code_challenge_method"), "S256");
-    assert.equal(authorize.searchParams.get("client_id"), "muros");
+    assert.equal(authorize.searchParams.get("client_id"), "cast");
     assert.equal(authorize.searchParams.get("redirect_uri"), base + "/auth/callback");
     assert(authorize.searchParams.get("nonce"));
     const me = await (await page.request.get(base + "/auth/me")).json();
     assert.equal(me.name, "alice");
     assert.equal(me.admin, true);
     assert(me.subject && me.subject !== "alice");
-    const first = (await context.cookies()).find((cookie) => cookie.name === "__Host-muros");
+    const first = (await context.cookies()).find((cookie) => cookie.name === "__Host-cast");
     assert(first && first.secure && first.httpOnly && first.sameSite === "Lax" && first.path === "/");
-    assert.equal(first.domain, "build.muros.test");
-    assert(!(await context.cookies()).some((cookie) => cookie.name === "__Host-muros_login"));
+    assert.equal(first.domain, "build.cast.test");
+    assert(!(await context.cookies()).some((cookie) => cookie.name === "__Host-cast_login"));
     await page.screenshot({path: output + "/admin.png", fullPage: true});
 
     assert.equal((await page.request.get(redirects.at(-1))).status(), 400);
@@ -65,28 +65,28 @@ async function main() {
     await page.getByRole("button", {name: "Enable repository"}).waitFor();
     assert.equal((await page.request.post(base + "/actions/repos/oidc/project/toggle", {form: {csrf: me.csrf, enabled: "true"}, headers: {origin: "https://evil.example"}})).status(), 403);
 
-    execFileSync("systemctl", ["kill", "--kill-whom=main", "--signal=SIGKILL", "murosd"]);
-    execFileSync("sh", ["-c", "for i in $(seq 1 60); do curl -fsS https://build.muros.test/health >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1"]);
+    execFileSync("systemctl", ["kill", "--kill-whom=main", "--signal=SIGKILL", "castd"]);
+    execFileSync("sh", ["-c", "for i in $(seq 1 60); do curl -fsS https://build.cast.test/health >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1"]);
     const restored = await (await page.request.get(base + "/auth/me")).json();
     assert.equal(restored.subject, me.subject);
     assert.equal(restored.csrf, me.csrf);
     assert.equal(restored.admin, true);
     await signIn(page, null, false);
-    const rotated = (await context.cookies()).find((cookie) => cookie.name === "__Host-muros");
+    const rotated = (await context.cookies()).find((cookie) => cookie.name === "__Host-cast");
     assert.notEqual(rotated.value, first.value);
-    assert.equal((await (await page.request.get(base + "/auth/me", {headers: {cookie: `__Host-muros=${first.value}`}})).json()).subject, "");
+    assert.equal((await (await page.request.get(base + "/auth/me", {headers: {cookie: `__Host-cast=${first.value}`}})).json()).subject, "");
 
-    execFileSync("kanidm", ["group", "remove-members", "muros_admins", "alice", "--name", "idm_admin"]);
+    execFileSync("kanidm", ["group", "remove-members", "cast_admins", "alice", "--name", "idm_admin"]);
     assert.equal((await (await page.request.get(base + "/auth/me")).json()).admin, true);
     await signIn(page, null, false);
     assert.equal((await (await page.request.get(base + "/auth/me")).json()).admin, false);
     assert.equal(await page.getByRole("button", {name: "Add repository", exact: true}).count(), 0);
     await page.screenshot({path: output + "/downgraded.png", fullPage: true});
-    const beforeLogout = (await context.cookies()).find((cookie) => cookie.name === "__Host-muros");
+    const beforeLogout = (await context.cookies()).find((cookie) => cookie.name === "__Host-cast");
     await page.getByRole("button", {name: "Sign out", exact: true}).click();
     await page.getByRole("link", {name: "Sign in", exact: true}).waitFor();
-    assert(!(await context.cookies()).some((cookie) => cookie.name === "__Host-muros"));
-    assert.equal((await (await page.request.get(base + "/auth/me", {headers: {cookie: `__Host-muros=${beforeLogout.value}`}})).json()).subject, "");
+    assert(!(await context.cookies()).some((cookie) => cookie.name === "__Host-cast"));
+    assert.equal((await (await page.request.get(base + "/auth/me", {headers: {cookie: `__Host-cast=${beforeLogout.value}`}})).json()).subject, "");
     await context.close();
 
     const reader = await browser.newContext({viewport: {width: 390, height: 844}});
@@ -109,11 +109,11 @@ async function main() {
     await deniedPage.getByLabel("Password", {exact: true}).fill(password);
     await deniedPage.getByRole("button", {name: "Submit", exact: true}).click();
     await deniedPage.getByRole("heading", {name: "Access Denied", exact: true}).waitFor();
-    assert(!(await denied.cookies()).some((cookie) => cookie.name === "__Host-muros"));
+    assert(!(await denied.cookies()).some((cookie) => cookie.name === "__Host-cast"));
     await deniedPage.screenshot({path: output + "/access-denied.png", fullPage: true});
     await denied.close();
     await fs.writeFile(output + "/acceptance.json", JSON.stringify({provider: "Kanidm 1.9.2", tlsVerified: true, pkce: "S256", admin: true, reader: true, denied: true, restart: true, rotation: true, replayRejected: true, roleRefresh: true, logout: true}, null, 2));
-    console.log("MUROS_KANIDM_BROWSER_OK");
+    console.log("CAST_KANIDM_BROWSER_OK");
   } catch (error) {
     if (active && !active.isClosed()) {
       console.error("Failure on", new URL(active.url()).origin + new URL(active.url()).pathname);

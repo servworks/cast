@@ -2,9 +2,9 @@
 let
   keys = import (pkgs.path + "/nixos/tests/ssh-keys.nix") pkgs;
   hostKey = builtins.concatStringsSep " " (pkgs.lib.take 2 (pkgs.lib.splitString " " keys.snakeOilEd25519PublicKey));
-  flake = pkgs.writeText "muros-import-flake.nix" ''
+  flake = pkgs.writeText "cast-import-flake.nix" ''
     { outputs = { self }: { checks.${pkgs.stdenv.hostPlatform.system}.proof = assert self ? rev; builtins.derivation {
-      name = "muros-import-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
+      name = "cast-import-proof"; system = "${pkgs.stdenv.hostPlatform.system}";
       builder = "/bin/sh"; args = [ "-c" "echo imported-remote-build >&2; echo imported > $out" ];
     }; }; }
   '';
@@ -22,20 +22,20 @@ let
   });
   serverNode = postgres: { ... }: {
     imports = [ module ];
-    services.murosd = {
+    services.castd = {
       enable = true; inherit package;
       database.createLocally = postgres;
       credentials = { token-secret = "/var/lib/import-token"; builder-key = "/var/lib/import-key"; };
       settings = {
         listen = "127.0.0.1:8090"; polling.spread = "0s";
         eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
-        build = { max-concurrent = 1; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
-        token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+        build = { max-concurrent = 1; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
+        token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
       };
     };
     systemd.tmpfiles.rules = [
-      "f /var/lib/import-token 0600 murosd murosd - 01234567890123456789012345678901"
-      "C /var/lib/import-key 0600 murosd murosd - ${keys.snakeOilPrivateKey}"
+      "f /var/lib/import-token 0600 castd castd - 01234567890123456789012345678901"
+      "C /var/lib/import-key 0600 castd castd - ${keys.snakeOilPrivateKey}"
     ];
     programs.ssh.extraConfig = ''
       Host builder
@@ -50,7 +50,7 @@ let
     virtualisation.memorySize = 1536;
   };
 in pkgs.testers.runNixOSTest {
-  name = "muros-import-state";
+  name = "cast-import-state";
   nodes = {
     sqlite = serverNode false;
     postgres = serverNode true;
@@ -70,20 +70,20 @@ in pkgs.testers.runNixOSTest {
     start_all()
     builder.wait_for_unit("sshd.service")
     builder.succeed("install -d -o git -g users /home/git/project; cp ${flake} /home/git/project/flake.nix; chown git:users /home/git/project/flake.nix")
-    builder.succeed("printf %s " + shlex.quote('muros.recipe { name = "checks" }') + " > /home/git/project/.muros.lua; chown git:users /home/git/project/.muros.lua")
+    builder.succeed("printf %s " + shlex.quote('cast.recipe { name = "checks" }') + " > /home/git/project/.cast.lua; chown git:users /home/git/project/.cast.lua")
     builder.succeed("sudo -u git git -C /home/git/project init -b main; sudo -u git git -C /home/git/project add .; sudo -u git git -C /home/git/project -c user.name=Fixture -c user.email=fixture@example.test commit -m test:import")
     commit = builder.succeed("sudo -u git git -C /home/git/project rev-parse HEAD").strip()
     builder.succeed("test ! -e /project")
-    for machine, database in [(sqlite, "sqlite:///var/lib/murosd/server.db?mode=rwc"), (postgres, "postgresql:///murosd?host=/run/postgresql&user=murosd")]:
+    for machine, database in [(sqlite, "sqlite:///var/lib/castd/server.db?mode=rwc"), (postgres, "postgresql:///castd?host=/run/postgresql&user=castd")]:
         with subtest(machine.name + " offline import, daemon reconciliation, CLI activation and actual SCP fetch"):
-            machine.wait_for_unit("murosd.service")
-            machine.succeed("systemctl stop murosd; mkdir /tmp/snapshot; cp ${repos} /tmp/snapshot/repos.json; cp ${machines} /tmp/snapshot/builders.json; chmod -R a+rX /tmp/snapshot")
+            machine.wait_for_unit("castd.service")
+            machine.succeed("systemctl stop castd; mkdir /tmp/snapshot; cp ${repos} /tmp/snapshot/repos.json; cp ${machines} /tmp/snapshot/builders.json; chmod -R a+rX /tmp/snapshot")
             before = machine.succeed("sha256sum /tmp/snapshot/*.json")
-            preview = json.loads(machine.succeed("muros admin -f /not-present import-state /tmp/snapshot --dry-run"))
+            preview = json.loads(machine.succeed("cast admin -f /not-present import-state /tmp/snapshot --dry-run"))
             assert preview["repositories"][0]["url"] == "git@builder:project", preview
             config = '[database]\nurl = ' + json.dumps(database) + '\n[token]\nhs256-secret-file = "/var/lib/import-token"\n'
             machine.succeed("printf %s " + shlex.quote(config) + " > /tmp/admin.toml")
-            adm = "sudo -u murosd muros admin -f /tmp/admin.toml"
+            adm = "sudo -u castd cast admin -f /tmp/admin.toml"
             result = json.loads(machine.succeed(adm + " import-state /tmp/snapshot"))
             assert result["inserted"] == {"repositories":1,"builders":2,"systems":1}, result
             assert any("unpinned" in warning for warning in result["warnings"]), result
@@ -91,12 +91,12 @@ in pkgs.testers.runNixOSTest {
             assert repeated["inserted"] == {"repositories":0,"builders":0,"systems":0}, repeated
             assert repeated["unchanged"] == result["inserted"], repeated
             assert machine.succeed("sha256sum /tmp/snapshot/*.json") == before
-            machine.succeed("test ! -s /var/lib/murosd/machines; systemctl start murosd")
-            machine.wait_for_unit("murosd.service")
-            machine.succeed("test ! -s /var/lib/murosd/machines")
-            machine.succeed("grep 'max-jobs = 0' /etc/nix/nix.conf; test $(stat -c %a /run/murosd/builder-key) = 600")
+            machine.succeed("test ! -s /var/lib/castd/machines; systemctl start castd")
+            machine.wait_for_unit("castd.service")
+            machine.succeed("test ! -s /var/lib/castd/machines")
+            machine.succeed("grep 'max-jobs = 0' /etc/nix/nix.conf; test $(stat -c %a /run/castd/builder-key) = 600")
             token = machine.succeed(adm + " make-token --sub import-fixture --admin '*/*'").strip()
-            cli = "MUROS_CONFIG=/tmp/client.toml muros"
+            cli = "CAST_CONFIG=/tmp/client.toml cast"
             machine.succeed(cli + " login fixture http://127.0.0.1:8090 " + shlex.quote(token))
             repositories = json.loads(machine.succeed(cli + " repo list"))
             assert len(repositories) == 1 and repositories[0]["enabled"] is False, repositories
@@ -105,8 +105,8 @@ in pkgs.testers.runNixOSTest {
             assert json.loads(machine.succeed(cli + " builder check remote"))["reachable"] is True
             proof = json.loads(machine.succeed(cli + " builder probe remote --system ${pkgs.stdenv.hostPlatform.system}", timeout=330))
             assert proof["ready"] is True
-            expected = "ssh-ng://nix-ssh@builder?remote-program=muros-worker-v2-build-" + proof["proof"]["profile"]["profile_id"] + " ${pkgs.stdenv.hostPlatform.system}"
-            machine.succeed("grep -F " + shlex.quote(expected) + " /var/lib/murosd/machines; test $(wc -l < /var/lib/murosd/machines) = 1")
+            expected = "ssh-ng://nix-ssh@builder?remote-program=cast-worker-v2-build-" + proof["proof"]["profile"]["profile_id"] + " ${pkgs.stdenv.hostPlatform.system}"
+            machine.succeed("grep -F " + shlex.quote(expected) + " /var/lib/castd/machines; test $(wc -l < /var/lib/castd/machines) = 1")
             machine.succeed(cli + " repo enable legacy/project")
             machine.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/api/v1/runs | jq -e 'length == 1 and .[0].status == \"succeeded\"'", timeout=120)
             runs = json.loads(machine.succeed(cli + " run list --all"))
@@ -120,9 +120,9 @@ in pkgs.testers.runNixOSTest {
             output = outputs[0]
             machine.succeed("grep imported " + shlex.quote(output))
             builder.succeed("nix path-info " + shlex.quote(output))
-            machine.succeed("systemctl restart murosd")
-            machine.wait_for_unit("murosd.service")
+            machine.succeed("systemctl restart castd")
+            machine.wait_for_unit("castd.service")
             assert len(json.loads(machine.succeed(cli + " run list --all"))) == 1
-    print("MUROS_IMPORT_VM_OK")
+    print("CAST_IMPORT_VM_OK")
   '';
 }

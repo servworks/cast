@@ -4,13 +4,13 @@ let
   keys = import (pkgs.path + "/nixos/tests/ssh-keys.nix") pkgs;
   arm = import pkgs.path { system = "aarch64-linux"; };
   hostKey = builtins.concatStringsSep " " (lib.take 2 (lib.splitString " " keys.snakeOilEd25519PublicKey));
-  marker = ''if muros.context.event == "tag" then'';
-  parts = lib.splitString marker (builtins.readFile ../.muros.lua);
+  marker = ''if cast.context.event == "tag" then'';
+  parts = lib.splitString marker (builtins.readFile ../../.cast.lua);
   release = assert builtins.length parts == 2; marker + builtins.elemAt parts 1;
-  config = pkgs.writeText "muros.lua" ''
-    local muros = require("muros")
-    muros.defaults = { timeout = "1h" }
-    muros.trigger = { mode = "tag", branches = { "main" }, tags = { "v*" } }
+  config = pkgs.writeText "cast.lua" ''
+    local cast = require("cast")
+    cast.defaults = { timeout = "1h" }
+    cast.trigger = { mode = "tag", branches = { "main" }, tags = { "v*" } }
     ${release}
   '';
   flake = pkgs.writeText "flake.nix" ''
@@ -20,15 +20,15 @@ let
       inputs.arm64 = { url = "path:${static.aarch64-linux}"; flake = false; };
       outputs = { nixpkgs, amd64, arm64, ... }: let
         copy = system: prebuilt: let pkgs = nixpkgs.legacyPackages.''${system}; in builtins.derivation {
-          name = "muros-static";
+          name = "cast-static";
           inherit system;
           builder = "''${pkgs.bash}/bin/bash";
-          args = [ "-c" "''${pkgs.coreutils}/bin/mkdir -p $out/bin && ''${pkgs.coreutils}/bin/cp ''${prebuilt}/bin/muros $out/bin/ || exit 1" ];
+          args = [ "-c" "''${pkgs.coreutils}/bin/mkdir -p $out/bin && ''${pkgs.coreutils}/bin/cp ''${prebuilt}/bin/cast $out/bin/ || exit 1" ];
         };
         shell = system: import ./release-shell.nix nixpkgs.legacyPackages.''${system};
       in {
-        packages.x86_64-linux.muros-static = copy "x86_64-linux" amd64;
-        packages.x86_64-linux.muros-static-aarch64 = copy "x86_64-linux" arm64;
+        packages.x86_64-linux.cast-static = copy "x86_64-linux" amd64;
+        packages.x86_64-linux.cast-static-aarch64 = copy "x86_64-linux" arm64;
         devShells.x86_64-linux.release = shell "x86_64-linux";
         devShells.aarch64-linux.release = shell "aarch64-linux";
       };
@@ -37,12 +37,12 @@ let
   base = [ "bash" "coreutils" "findutils" "gnugrep" "gnused" "gnutar" "gzip" "git" "curl" ];
   closure = set: [
     set.bash set.coreutils
-    (import ../release-shell.nix set).inputDerivation
+    (import ../../nix/release-shell.nix set).inputDerivation
     (set.mkShell { packages = map (name: set.${name}) (base ++ [ "binutils" "jq" ]); }).inputDerivation
   ];
   worker = { lib, ... }: {
     imports = [ (import ./worker-node.nix { inherit keys; }) ];
-    services.muros-worker.jobs = { enable = true; cacheSize = "100M"; features = [ "userns" ]; };
+    services.cast-worker.jobs = { enable = true; cacheSize = "100M"; features = [ "userns" ]; };
     nix.settings = { experimental-features = [ "nix-command" ]; substituters = lib.mkForce [ ]; };
     services.openssh.hostKeys = [ { type = "ed25519"; path = "/etc/ssh/test_host_key"; } ];
     systemd.tmpfiles.rules = [ "C /etc/ssh/test_host_key 0600 root root - ${keys.snakeOilEd25519PrivateKey}" ];
@@ -50,7 +50,7 @@ let
     virtualisation.writableStoreUseTmpfs = false;
   };
 in pkgs.testers.runNixOSTest {
-  name = "muros-release";
+  name = "cast-release";
   node.pkgsReadOnly = false;
   qemu.package = pkgs.qemu;
   nodes = {
@@ -69,10 +69,10 @@ in pkgs.testers.runNixOSTest {
           git config user.email fixture@example.org
           git config commit.gpgsign false
           cp ${flake} flake.nix
-          cp ${config} .muros.lua
-          cp ${../release-shell.nix} release-shell.nix
-          cp ${../tests/check-static.sh} tests/check-static.sh
-          cp ${../tests/smoke.sh} tests/smoke.sh
+          cp ${config} .cast.lua
+          cp ${../../nix/release-shell.nix} release-shell.nix
+          cp ${../check-static.sh} tests/check-static.sh
+          cp ${../smoke.sh} tests/smoke.sh
           git add .
           git commit -m 'test:release fixture'
           git tag -a v1.0.0 -m release
@@ -93,21 +93,21 @@ in pkgs.testers.runNixOSTest {
     server = { ... }: {
       imports = [ module ];
       nixpkgs.pkgs = pkgs;
-      services.murosd = {
+      services.castd = {
         enable = true; inherit package;
         stepPackages.aarch64-linux = static.aarch64-linux;
-        credentials = { token-secret = "/var/lib/muros-token"; builder-key = "/var/lib/muros-ssh"; };
+        credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 1024; memory-limit = 1536 * 1024 * 1024; };
-          build = { max-concurrent = 2; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
-          token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+          build = { max-concurrent = 2; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
+          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
         };
       };
       system.extraDependencies = [ pkgs.path ] ++ closure pkgs ++ closure arm;
       systemd.tmpfiles.rules = [
-        "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901"
-        "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
       ];
       nix.settings.substituters = lib.mkForce [ ];
       environment.systemPackages = [ package pkgs.jq pkgs.binutils ];
@@ -124,10 +124,10 @@ in pkgs.testers.runNixOSTest {
     builder.wait_for_unit("sshd.service")
     arm.wait_for_unit("sshd.service", timeout=1800)
     assert arm.succeed("uname -m").strip() == "aarch64"
-    server.wait_for_unit("murosd.service")
-    server.succeed("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n' > /var/lib/murosd/adm.toml""")
-    token = server.succeed("muros admin -f /var/lib/murosd/adm.toml make-token --sub test --admin '*/*'").strip()
+    server.wait_for_unit("castd.service")
+    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
 
     def api(method, path, body=None):
         command = f"curl -fsS -X {method} -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json'"
@@ -154,7 +154,7 @@ in pkgs.testers.runNixOSTest {
     enroll("arm", "arm", "aarch64-linux")
     for name in ["remote", "arm"]:
         api("PUT", f"builders/{name}/policy", {"trusted": False, "labels": ["userns"]})
-    api("POST", "repos", {"owner": "self", "name": "muros", "url": "git://builder/project", "poll_interval": 1})
+    api("POST", "repos", {"owner": "self", "name": "cast", "url": "git://builder/project", "poll_interval": 1})
     tagged = builder.succeed("git -C /srv/git/project rev-parse HEAD").strip()
     try:
         server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/api/v1/runs | jq -e "
@@ -180,21 +180,21 @@ in pkgs.testers.runNixOSTest {
         return server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{jobs[name]['id']}/log")
 
     arm_log = job_log("@job::verify-arm64")
-    for line in ["murosd: aarch64 static ELF", "aarch64: isolated upstream Luna worker", "MUROS_SMOKE_OK"]:
+    for line in ["castd: aarch64 static ELF", "aarch64: isolated upstream Luna worker", "CAST_SMOKE_OK"]:
         assert line in arm_log, arm_log
-    assert "murosd: x86_64 static ELF" in job_log("@job::verify-amd64")
+    assert "castd: x86_64 static ELF" in job_log("@job::verify-amd64")
     release = jobs["@job::release"]
     stored = sorted(item["name"] for item in api("GET", f"jobs/{release['id']}/artifacts"))
-    assert stored == ["muros-linux-amd64", "muros-linux-arm64"], stored
-    for name, machine in [("muros-linux-arm64", "AArch64"), ("muros-linux-amd64", "X86-64")]:
+    assert stored == ["cast-linux-amd64", "cast-linux-arm64"], stored
+    for name, machine in [("cast-linux-arm64", "AArch64"), ("cast-linux-amd64", "X86-64")]:
         server.succeed(f"curl -fsS -o /tmp/{name}.tar http://127.0.0.1:8090/api/v1/jobs/{release['id']}/artifacts/{name}")
         server.succeed(f"mkdir -p /tmp/{name} && tar -xf /tmp/{name}.tar -C /tmp/{name}")
-        for binary in ["muros"]:
+        for binary in ["cast"]:
             server.succeed(f"readelf -h /tmp/{name}/{name}/{binary} | grep 'Machine:.*{machine}'")
     emitted = [event for event in api("GET", "feed")["events"] if event["kind"] == "emit"]
     assert len(emitted) == 1 and emitted[0]["event"] == "release", emitted
-    assert emitted[0]["data"] == {"tag": "v1.0.0", "artifacts": ["muros-linux-amd64", "muros-linux-arm64"]}, emitted
+    assert emitted[0]["data"] == {"tag": "v1.0.0", "artifacts": ["cast-linux-amd64", "cast-linux-arm64"]}, emitted
     assert sorted(item["name"] for item in emitted[0]["artifacts"]) == stored, emitted
-    print("MUROS_RELEASE_OK")
+    print("CAST_RELEASE_OK")
   '';
 }

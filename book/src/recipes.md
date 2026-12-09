@@ -1,21 +1,21 @@
 # Lua recipes
 
-Muros embeds [Luna](https://github.com/onix-os/luna), pinned to an upstream Git
+Cast embeds [Luna](https://github.com/onix-os/luna), pinned to an upstream Git
 revision. Lua selects named recipes; Nix still defines and builds derivations.
 Server settings, authentication and credentials remain administrator-controlled.
 
 ## Configuration files
 
-Muros reads the checked-out commit. If the root has a regular `flake.nix`, it
+Cast reads the checked-out commit. If the root has a regular `flake.nix`, it
 automatically discovers `packages` and `checks` with the server's default cache and no pins. No
 configuration file is needed for an ordinary root flake.
 
-An optional root `.muros.lua` overrides that inference for subfolders, different
+An optional root `.cast.lua` overrides that inference for subfolders, different
 attributes, conditions or cache settings. It works without a root `flake.nix`.
 Malformed or symlinked Lua files fail the run rather than falling back. If neither
 file exists, the run fails with a diagnostic; nested flakes need a Lua override.
 TOML and alternate Lua filenames are not configuration inputs. Modules live under
-`.muros/lua/`.
+`.cast/lua/`.
 
 A present Lua configuration starts with **no recipes**. If all conditions are false,
 the run succeeds without jobs and records that explicit empty plan in its log and
@@ -24,17 +24,17 @@ Register at least one recipe to build something.
 The configuration file assigns settings and registers recipes; it returns nothing.
 
 ```lua
-local muros = require("muros")
+local cast = require("cast")
 
-muros.branches = { "release/*" }
-muros.cache = { default = "packages" }
+cast.branches = { "release/*" }
+cast.cache = { default = "packages" }
 
-if muros.files.exists("Cargo.toml") then
-    muros.recipe { name = "rust", attribute = "checks" }
+if cast.files.exists("Cargo.toml") then
+    cast.recipe { name = "rust", attribute = "checks" }
 end
 
-if muros.context.is_default_branch then
-    muros.recipe { name = "packages", attribute = "packages" }
+if cast.context.is_default_branch then
+    cast.recipe { name = "packages", attribute = "packages" }
 end
 ```
 
@@ -46,13 +46,13 @@ Nested data stays in tables. Unknown settings are errors. The reserved API membe
 `recipe`, `files` and `context` cannot be replaced. Ordinary setting assignments
 and recipe declarations validate immediately, with source/line diagnostics.
 
-`muros.recipe { name = "...", ... }` registers a named recipe. It inherits the
+`cast.recipe { name = "...", ... }` registers a named recipe. It inherits the
 final repository settings and may override `flake_dir`, `attribute`, `discovery`, `lock_file`
 and `cache`. Cache overrides merge their named fields with repository defaults.
 `branches` is repository-wide, not a per-recipe option.
 
 With no `attribute`, a recipe discovers both standard roots. For example,
-`muros.recipe { name = "build" }` discovers `packages` and `checks`.
+`cast.recipe { name = "build" }` discovers `packages` and `checks`.
 `discovery = { "hydraJobs", "nixosConfigurations" }` selects those recognized
 roots instead. An explicit `attribute` takes precedence and keeps its old,
 relative job names. See [job discovery](discovery.md) for all supported roots.
@@ -66,9 +66,9 @@ are `recipe::attribute`. The job API also supplies `recipe` and `source_attr`.
 Lua cache rules are **ordered arrays**, not unordered maps:
 
 ```lua
-local muros = require("muros")
+local cast = require("cast")
 
-muros.cache = {
+cast.cache = {
     default = "packages",
     pin = true,
     pin_name = "{recipe}-{name}-{system}",
@@ -78,7 +78,7 @@ muros.cache = {
         { "*", "packages" },
     },
 }
-muros.recipe { name = "release", attribute = "packages" }
+cast.recipe { name = "release", attribute = "packages" }
 ```
 
 The first matching rule wins. Patterns match the original Nix attribute's final
@@ -91,13 +91,13 @@ All paths are relative to the repository root, not `flake_dir`.
 
 | Helper | Result |
 |---|---|
-| `muros.files.exists(path)` | Whether a regular file or directory exists |
-| `muros.files.is_file(path)` | Whether a regular file exists |
-| `muros.files.is_dir(path)` | Whether a directory exists |
-| `muros.files.read(path)` | UTF-8 contents, at most 1 MiB per read |
-| `muros.files.glob(pattern)` | Sorted matching regular-file paths |
-| `muros.files.changed(pattern)` | Whether any changed path matches |
-| `muros.files.hash(pattern, ...)` | SHA-256 hex digest of the matching files, stable across machines |
+| `cast.files.exists(path)` | Whether a regular file or directory exists |
+| `cast.files.is_file(path)` | Whether a regular file exists |
+| `cast.files.is_dir(path)` | Whether a directory exists |
+| `cast.files.read(path)` | UTF-8 contents, at most 1 MiB per read |
+| `cast.files.glob(pattern)` | Sorted matching regular-file paths |
+| `cast.files.changed(pattern)` | Whether any changed path matches |
+| `cast.files.hash(pattern, ...)` | SHA-256 hex digest of the matching files, stable across machines |
 
 Globs use `/` as a literal directory separator; `**` traverses directories.
 Absolute paths, `..`, `.git`, special files and symlinks are not readable.
@@ -106,7 +106,7 @@ operations at 10,000, and each glob at 20,000 visited entries and 64 directory
 levels. Missing reads are errors. `exists`, `is_file` and `is_dir` return false for missing
 paths, symlinks, special files and paths below a file.
 
-`muros.context` is read-only and contains `branch`, `commit`, `default_branch`,
+`cast.context` is read-only and contains `branch`, `commit`, `default_branch`,
 `event`, `tag`, `schedule`, `inputs`, `change` (see [changes](integrations.md#changes-and-trust)),
 `is_default_branch`, `changed_files` and `changed_complete`. Changed paths are compared against the
 commit's **first parent**, including deleted files and both sides of renames.
@@ -114,28 +114,28 @@ A root commit lists every tracked file. This is not a comparison against the las
 successful CI run, and it is the same for every event, including Build now. Git
 fetches include the immediate parents for this purpose. Trigger path filters
 (`paths`, `paths_ignore`) use a different range: every commit since the last
-head muros observed on that branch, so a multi-commit push is judged as a whole.
+head cast observed on that branch, so a multi-commit push is judged as a whole.
 A branch seen for the first time is compared against its head's first parent.
 
 Changed-file lists stop at 20,000 paths or 512 KiB of names. A list cut short
-sets `muros.context.changed_complete` to false, makes `muros.files.changed`
+sets `cast.context.changed_complete` to false, makes `cast.files.changed`
 return true for every pattern, and counts as matching for trigger path filters,
 so an oversized change builds rather than being skipped. The repository's rule
 decision notes when that happened.
 
 ```lua
-local muros = require("muros")
+local cast = require("cast")
 
-if muros.files.changed("src/**") or muros.files.changed("Cargo.lock") then
-    muros.recipe { name = "changed-rust", attribute = "checks" }
+if cast.files.changed("src/**") or cast.files.changed("Cargo.lock") then
+    cast.recipe { name = "changed-rust", attribute = "checks" }
 end
 ```
 
 ## Reusable modules
 
-`require("muros")` returns the same API table as the `muros` global.
-`require("team.rust")` loads `.muros/lua/team/rust.lua`, or
-`.muros/lua/team/rust/init.lua` when the first path is absent. Modules execute once
+`require("cast")` returns the same API table as the `cast` global.
+`require("team.rust")` loads `.cast/lua/team/rust.lua`, or
+`.cast/lua/team/rust/init.lua` when the first path is absent. Modules execute once
 per evaluation and may return helpers. Cyclic imports fail. Modules cannot be
 loaded from the host, downloaded at runtime or supplied as Lua bytecode.
 
@@ -147,10 +147,10 @@ Commit the module alongside the configuration so both are pinned to the run.
 A job runs a shell script on a worker, inside an environment Nix provides:
 
 ```lua
-local muros = require("muros")
-muros.defaults = { timeout = "30m" }
-muros.job { name = "test", shell = ".#ci", run = "cargo test --locked" }
-muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck scripts/*.sh" }
+local cast = require("cast")
+cast.defaults = { timeout = "30m" }
+cast.job { name = "test", shell = ".#ci", run = "cargo test --locked" }
+cast.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck scripts/*.sh" }
 ```
 
 - `name` identifies the job; registering the same name again replaces it.
@@ -167,7 +167,7 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   `packages` add to it, and their tools come first on `PATH`.
 - `system` (default: the server's) and `timeout` (`"90s"`, `"30m"`, `"2h"`;
   default one hour, at most 24 hours).
-- `muros.defaults` is a table every job inherits field by field. A job that
+- `cast.defaults` is a table every job inherits field by field. A job that
   sets `packages` drops an inherited `shell`, and one that sets `shell` drops
   inherited `packages`.
 - `needs = { "build", "static" }` names jobs or recipes that must finish first.
@@ -184,28 +184,28 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   the checkout. After a successful run the matching files are stored on the
   server as an artifact named after the job. A Lua job can add more artifacts
   with [`step.artifact`](#run-functions). Each artifact is a tar archive,
-  listed by `GET /api/v1/jobs/{id}/artifacts` and `muros artifact list JOB_ID`,
-  downloaded from `GET /api/v1/jobs/{id}/artifacts/NAME`, `muros artifact get`
+  listed by `GET /api/v1/jobs/{id}/artifacts` and `cast artifact list JOB_ID`,
+  downloaded from `GET /api/v1/jobs/{id}/artifacts/NAME`, `cast artifact get`
   or the run page. Jobs that `need` this job find its files unpacked under
-  `.muros/needs/JOB/`, and a named artifact under `.muros/needs/JOB/NAME/`.
+  `.cast/needs/JOB/`, and a named artifact under `.cast/needs/JOB/NAME/`.
   Sizes are capped by [`[artifacts]`](administration.md#retention), and
   artifacts are deleted after `retention.artifact-age` (default 30 days).
   Files that only run on a host with Nix are [marked](#portable-artifacts).
 - `secrets = { "DEPLOY_KEY" }` names secrets the job may read. Lua only ever
   sees the names. A granted secret is exported as an environment variable and
-  written to `$MUROS_SECRETS/NAME` (mode 0600). A job with secrets runs only on
+  written to `$CAST_SECRETS/NAME` (mode 0600). A job with secrets runs only on
   a trusted worker. It fails before starting if a secret is missing, or if its
   ref patterns don't match the run's branch or tag. Values are replaced by `***`
   in the job log, including their base64 and URL-encoded forms. That is defence
   in depth, not a guarantee.
 
 - `labels = { "arm-board" }` runs the job only on workers whose policy has all
-  these labels (`muros builder policy NAME --label arm-board`).
+  these labels (`cast builder policy NAME --label arm-board`).
 - `features = { "kvm" }` or `{ "userns" }` relaxes the job sandbox, which
   otherwise blocks new namespaces and devices: `kvm` opens
   `/dev/kvm`, `userns` asks for unprivileged user namespaces. A feature counts
   as a label too, and the worker must also allow it with
-  `services.muros-worker.jobs.features`.
+  `services.cast-worker.jobs.features`.
 - `network = false` gives the job no network at all.
 - `resources = { memory = "4G", cpus = 2 }` sets the job's memory limit
   (at most the worker's `jobs.memoryMax`) and a CPU quota.
@@ -216,9 +216,9 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   stops it. If the server stops or crashes while such a job runs, it ends `interrupted`
   instead of being run again, and its run stays pending until someone checks
   the effects and restarts the job with "Restart job" on the run page or
-  `muros job restart JOB_ID`. Other jobs interrupted by a stop are simply
+  `cast job restart JOB_ID`. Other jobs interrupted by a stop are simply
   queued again.
-- `cache = { key = "cargo-" .. muros.files.hash("Cargo.lock"), paths = { "target", "~/.cargo/registry" } }`
+- `cache = { key = "cargo-" .. cast.files.hash("Cargo.lock"), paths = { "target", "~/.cargo/registry" } }`
   keeps directories between runs on the same worker. Paths are relative to the
   checkout, or to the job's home with `~/`. Before the job, the cache with that
   key is restored from this ref's caches, or else from the default branch's.
@@ -228,12 +228,12 @@ muros.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck script
   caches unused for `jobs.cacheAge` (default 14 days) and the least recently
   used beyond `jobs.cacheSize` (default 50G); see [workers](workers.md). A cache
   deleted while a job restores it is skipped, not fatal.
-  `muros.files.hash(pattern, ...)` gives a digest of the matching files for
+  `cast.files.hash(pattern, ...)` gives a digest of the matching files for
   such keys.
 
 The environment is built like any recipe and is never published; it appears in
 the run as `@env::NAME`, and the job as `@job::NAME`. The job then runs on an
-enrolled worker with `services.muros-worker.jobs.enable` (see
+enrolled worker with `services.cast-worker.jobs.enable` (see
 [worker enrollment](workers.md)), as a fresh systemd `DynamicUser` with a
 private `/tmp`, a read-only system, network access and the worker's memory and
 task limits. The workspace and the user disappear when the job ends. The job's
@@ -245,12 +245,12 @@ once more, preferring another worker. A job's own failure never retries.
 
 A program built with Nix loads its interpreter and libraries from
 `/nix/store`, so it fails with "No such file or directory" on a host without
-those paths. Muros stores artifacts unchanged but checks each one: an ELF file
+those paths. Cast stores artifacts unchanged but checks each one: an ELF file
 whose interpreter, `RUNPATH`, `RPATH` or `NEEDED` libraries point into
 `/nix/store`, or a script whose `#!` line does, is marked `nix-linked`. The
 job log prints a warning, the run page marks the artifact, and the artifact
 listing and `emit` events name up to 100 such files. The mark never blocks an
-upload, and [muros-forge](forges.md#releases) refuses to attach such artifacts
+upload, and [cast-forge](forges.md#releases) refuses to attach such artifacts
 to a release unless the emit asks for it.
 
 | The artifact is for | Build it as |
@@ -263,13 +263,13 @@ to a release unless the emit asks for it.
 ### Run functions
 
 `run` may also be a Lua function. It runs on the worker, inside the same
-sandbox, with a `step` table. `muros.files` reads the commit as it was checked
+sandbox, with a `step` table. `cast.files` reads the commit as it was checked
 out, even after a command has changed the files that commands run in:
 
 ```lua
-local muros = require("muros")
-muros.job { name = "test", shell = ".#ci", run = "cargo test --locked" }
-muros.job {
+local cast = require("cast")
+cast.job { name = "test", shell = ".#ci", run = "cargo test --locked" }
+cast.job {
     name = "release",
     needs = { "test" },
     shell = ".#ci",
@@ -281,7 +281,7 @@ muros.job {
         local version = step.capture("cargo pkgid | cut -d# -f2")
         step.set("version", version)
         step.artifact("dist", { "target/release/app" })
-        step.emit("release", { tag = muros.context.tag, version = version })
+        step.emit("release", { tag = cast.context.tag, version = version })
     end,
 }
 ```
@@ -293,33 +293,33 @@ muros.job {
 | `capture(script, opts)` | Like `sh`, returning stdout with surrounding whitespace removed, at most 1 MiB. |
 | `group(name, fn)` | Marks a section of the log, with its duration. The web log shows it as a section that folds once it ends and stays open if it failed. Names are 1 to 256 characters on one line. |
 | `env` | A table of variables applied to every later command. |
-| `context` | A read-only copy of `muros.context`. |
+| `context` | A read-only copy of `cast.context`. |
 | `workspace` | The checkout's path. |
 | `needs.NAME` | `{ status, outputs, artifacts }` for each entry in `needs`. `artifacts` is the directory where the job's artifacts were unpacked, if it has any. |
 | `inputs.RECIPE` | Output paths of a needed recipe, such as `step.inputs.static.out`, copied to the worker. A recipe with several derivations maps each attribute to its outputs. |
 | `set(key, value)` | Stores a string output, at most 64 KiB in all, that dependents read through `step.needs.NAME.outputs`. |
-| `artifact(name, patterns)` | Stores the matching files as artifact `name`, which dependents find under `.muros/needs/JOB/NAME/`. It is uploaded even if the job fails afterwards, so `when = "failure"` and `"always"` jobs can read it; declared `artifacts` are collected only from a job that succeeds. A job has at most 32 named artifacts. The job's own name is reserved for its declared `artifacts` when it has any; otherwise `step.artifact` may use it, and dependents find it under `.muros/needs/JOB/`. |
+| `artifact(name, patterns)` | Stores the matching files as artifact `name`, which dependents find under `.cast/needs/JOB/NAME/`. It is uploaded even if the job fails afterwards, so `when = "failure"` and `"always"` jobs can read it; declared `artifacts` are collected only from a job that succeeds. A job has at most 32 named artifacts. The job's own name is reserved for its declared `artifacts` when it has any; otherwise `step.artifact` may use it, and dependents find it under `.cast/needs/JOB/`. |
 | `secret(name)`, `secret_file(name)` | A granted secret's value, or the path of its 0600 file. |
 | `emit(event, data)` | Publishes a message to the [event feed](reference.md#event-feed) when the job succeeds. `event` matches `[a-z0-9.-]{1,64}`, `data` is a table of at most 64 KiB, and a job may emit 100 messages. Data containing a granted secret's value is rejected. |
 
-A raise anywhere fails the job, and the error carries the `.muros.lua` line.
+A raise anywhere fails the job, and the error carries the `.cast.lua` line.
 Lua running in the job can start commands only through `step`. The worker
-evaluates `.muros.lua` again with the run's recorded context and checks that it
+evaluates `.cast.lua` again with the run's recorded context and checks that it
 registers the same job as the plan did. A difference fails the job with
 "configuration is not deterministic".
 
 ### Running a job locally
 
 ```sh
-muros exec test
-muros exec release --event tag --tag v1.2.0 --secret SIGNING_KEY=@key.txt
-muros exec lint --only --input level=strict
+cast exec test
+cast exec release --event tag --tag v1.2.0 --secret SIGNING_KEY=@key.txt
+cast exec lint --only --input level=strict
 ```
 
-`muros exec JOB` runs a job of the current checkout the way a worker would. It
+`cast exec JOB` runs a job of the current checkout the way a worker would. It
 needs no server:
 
-1. it evaluates `.muros.lua` in the same isolated Lua worker murosd uses, with
+1. it evaluates `.cast.lua` in the same isolated Lua worker castd uses, with
    the local context: current branch and commit,
    `--event` (default `push`), `--tag` and `--input`;
 2. builds the job environments with local Nix;
@@ -329,29 +329,29 @@ needs no server:
 4. runs needed jobs first, unless `--only` is given (then their results count
    as successful), passing their artifacts
    and outputs on;
-5. runs each job with `muros-step` in a bubblewrap sandbox, as the current user,
+5. runs each job with `cast-step` in a bubblewrap sandbox, as the current user,
    seeing `/nix`, `/etc`, `/bin` and `/usr` read-only like a worker's job unit.
    `--no-sandbox` runs it, and the Lua evaluation, directly.
 
 The checkout includes uncommitted and untracked files that git doesn't
 ignore. `--secret NAME=VALUE` or `NAME=@FILE` supplies a secret. `step.emit`
 messages are printed instead of being published. If the job has artifacts,
-they are saved to `.muros-exec/JOB/NAME.tar`, with a warning for
+they are saved to `.cast-exec/JOB/NAME.tar`, with a warning for
 [nix-linked](#portable-artifacts) files.
 
 ## Schedules and inputs
 
 ```lua
-local muros = require("muros")
+local cast = require("cast")
 
-muros.schedule { name = "nightly", cron = "17 3 * * *" }
-muros.input { name = "seconds", default = "600", description = "fuzzing time" }
+cast.schedule { name = "nightly", cron = "17 3 * * *" }
+cast.input { name = "seconds", default = "600", description = "fuzzing time" }
 
-if muros.context.event == "schedule" then
-    muros.job { name = "fuzz", packages = { "cargo" },
-        run = "cargo fuzz run parser -- -max_total_time=" .. muros.context.inputs.seconds }
+if cast.context.event == "schedule" then
+    cast.job { name = "fuzz", packages = { "cargo" },
+        run = "cargo fuzz run parser -- -max_total_time=" .. cast.context.inputs.seconds }
 else
-    muros.recipe { name = "build" }
+    cast.recipe { name = "build" }
 end
 ```
 
@@ -359,18 +359,18 @@ end
 UTC. Each field can be `*`, a value, a range `a-b`, a list `a,b`, or a step
 `*/n`. As in cron, a day-of-month and a day-of-week restriction match when
 either one does. A due schedule starts one run of the default branch head, with
-`muros.context.event` set to `schedule` and `muros.context.schedule` set to its
+`cast.context.event` set to `schedule` and `cast.context.schedule` set to its
 name. Schedules come from the repository's last resolved rules. A new schedule
 starts counting when the server first sees it, and missed minutes collapse into
 the latest one, so downtime never causes a burst of runs.
 
-`muros.input` declares a value a manual run can give.
-`muros repo run team/project --input seconds=60`, the "Run with inputs" form on
+`cast.input` declares a value a manual run can give.
+`cast repo run team/project --input seconds=60`, the "Run with inputs" form on
 the repository page (or
 `POST /api/v1/repos/{owner}/{name}/dispatch` with `{"inputs":{...}}`) starts a
 run of the default branch. Undeclared names are rejected, an input without a
 default must be given, and values are capped at 4 KiB. Every run sees all
-declared inputs in `muros.context.inputs`, with defaults filled in. Each
+declared inputs in `cast.context.inputs`, with defaults filled in. Each
 distinct set of values is a separate run. Up to 32 schedules and 32 inputs may
 be declared.
 
@@ -401,16 +401,16 @@ replaces only the selected job. New commits produce new configuration evaluation
 ## Repository trigger rules
 
 Use **Repository → Rules** for projects without a configuration file, or assign
-the same settings in `.muros.lua`. The file on the **registered default branch**
+the same settings in `.cast.lua`. The file on the **registered default branch**
 controls scheduling and overrides UI defaults; invalid Lua fails closed rather
 than falling back to UI settings, and queues no build. When the policy cannot be
 loaded for an infrastructure reason, such as a Lua worker timeout, polling keeps
 the last good rules and retries the load on the next poll. The selected build
 commit supplies its own recipes. UI defaults apply to that build only when it
-has no `.muros.lua`.
+has no `.cast.lua`.
 
 ```lua
-muros.trigger = {
+cast.trigger = {
     mode = "tag",
     branches = { "main" },
     branches_ignore = {},
@@ -420,8 +420,8 @@ muros.trigger = {
     paths_ignore = { "docs/**", "*.md" },
     manual = true,
 }
-muros.cache = { pin = true, pin_name = "{name}-{system}" }
-muros.recipe { name = "release" }
+cast.cache = { pin = true, pin_name = "{name}-{system}" }
+cast.recipe { name = "release" }
 ```
 
 The modes are `push`, `tag`, `push_or_tag` and `manual` (no automatic builds).
@@ -434,7 +434,7 @@ be skipped even if other ignored paths also changed. Deleted paths are included.
 
 Both lightweight and annotated tags are supported. A tag can be created before
 its commit is merged; it becomes eligible once that commit is reachable from an
-allowed branch, including through a merge commit. Muros builds the tagged commit,
+allowed branch, including through a merge commit. Cast builds the tagged commit,
 not the later merge commit. On first enabling a tag policy, only the newest
 eligible tag per branch is scheduled, ordered by commit time and tag name for
 ties. Older eligible tags form the baseline. Changing the mode or the tag
@@ -464,8 +464,8 @@ branch; `{name}-{system}` keeps architecture-specific outputs separate. UI chang
 do not rewrite repository files or silently override a checked-in configuration.
 
 Lua is evaluated in the existing isolated worker both for policy discovery and
-for building. `muros.context.event` is `policy`, `push`, `tag`, `manual` or `check`;
-`muros.context.tag` is the selected tag or nil. Recipe conditions should allow
+for building. `cast.context.event` is `policy`, `push`, `tag`, `manual` or `check`;
+`cast.context.tag` is the selected tag or nil. Recipe conditions should allow
 policy inspection when referring to event-specific context. No registered recipes
 still means no jobs; a rules-only file should register the default recipe as in
 the examples above. File/UI errors and the last scheduling decision are visible
@@ -475,7 +475,7 @@ matching tags, and 64 newly queued runs per scan.
 ### Local configuration check
 
 ```sh
-murosadm check-recipes ./repository --branch main --default-branch main
+castadm check-recipes ./repository --branch main --default-branch main
 ```
 
 This reads the current checkout's files and Git HEAD, uses the same isolated Lua

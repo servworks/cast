@@ -1,9 +1,9 @@
 use anyhow::Result;
-use muros::server::core::{
+use cast::server::core::{
     repo_config::RepoConfig,
     triggers::{Mode, TriggerRules},
 };
-use muros::server::{
+use cast::server::{
     AppState,
     config::Config,
     database::{
@@ -15,7 +15,7 @@ use muros::server::{
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
 async fn git(path: &std::path::Path, args: &[&str]) -> Result<String> {
-    let output = muros::server::core::git::Git::default()
+    let output = cast::server::core::git::Git::default()
         .command()
         .arg("-C")
         .arg(path)
@@ -54,7 +54,7 @@ async fn fixture() -> Result<(tempfile::TempDir, std::path::PathBuf, AppState, r
     let mut config = Config::default();
     config.state.path = root.path().join("state");
     config.database.url = "sqlite::memory:".into();
-    if let Ok(base) = std::env::var("MUROS_TEST_FORGE_POSTGRES") {
+    if let Ok(base) = std::env::var("CAST_TEST_FORGE_POSTGRES") {
         use sea_orm::{ConnectionTrait, Database, Statement};
         let db = Database::connect(&base).await?;
         let schema = format!("rules_test_{}", uuid::Uuid::new_v4().simple());
@@ -73,7 +73,7 @@ async fn fixture() -> Result<(tempfile::TempDir, std::path::PathBuf, AppState, r
     let state = AppState::new(config).await?;
     let repository = database::add_repo(
         &state.db,
-        muros::server::core::api::AddRepo {
+        cast::server::core::api::AddRepo {
             url: url::Url::from_directory_path(&source).unwrap().into(),
             owner: "team".into(),
             name: "project".into(),
@@ -278,20 +278,20 @@ async fn push_and_release_events_keep_distinct_history_for_the_same_commit() -> 
 #[tokio::test]
 async fn failed_policy_loads_never_queue_builds_and_keep_the_last_good_rules() -> Result<()> {
     let (_root, source, state, repository) = fixture().await?;
-    commit(&source, ".muros.lua", "this is not a usable policy").await?;
+    commit(&source, ".cast.lua", "this is not a usable policy").await?;
     for _ in 0..2 {
         assert!(rules::poll(&state, &repository).await.is_err());
         assert!(runs(&state).await?.is_empty());
         let record = rules::settings(&state, &repository).await?;
         assert!(record.error.is_some() && record.resolved.is_none());
     }
-    git(&source, &["rm", "-q", ".muros.lua"]).await?;
+    git(&source, &["rm", "-q", ".cast.lua"]).await?;
     git(&source, &["commit", "-qm", "test:remove policy"]).await?;
     rules::poll(&state, &repository).await?;
     assert_eq!(runs(&state).await?.len(), 1);
     let good = rules::settings(&state, &repository).await?;
     assert!(good.error.is_none() && good.resolved.is_some());
-    commit(&source, ".muros.lua", "this is not a usable policy").await?;
+    commit(&source, ".cast.lua", "this is not a usable policy").await?;
     rules::poll(&state, &repository).await?;
     let record = rules::settings(&state, &repository).await?;
     assert_eq!(record.resolved, good.resolved);
@@ -416,11 +416,11 @@ async fn schedules_fire_once_per_matching_minute_after_first_sight() -> Result<(
     let first = runs(&state).await?.len();
     let mut record = rules::settings(&state, &repository).await?;
     let mut config = RepoConfig::from_snapshot(record.resolved.clone().unwrap())?;
-    config.schedules = Some(vec![muros::server::core::schedule::Schedule {
+    config.schedules = Some(vec![cast::server::core::schedule::Schedule {
         name: "hourly".into(),
         cron: "0 * * * *".into(),
     }]);
-    config.inputs = Some(vec![muros::server::core::schedule::Input {
+    config.inputs = Some(vec![cast::server::core::schedule::Input {
         name: "seconds".into(),
         default: Some("600".into()),
         description: String::new(),
@@ -429,19 +429,19 @@ async fn schedules_fire_once_per_matching_minute_after_first_sight() -> Result<(
     rules::save(&state, record).await?;
     let hour = 1_794_844_800_000_i64;
     assert_eq!(
-        muros::server::schedules::tick(&state, &repository, hour - 30 * 60_000).await?,
+        cast::server::schedules::tick(&state, &repository, hour - 30 * 60_000).await?,
         0
     );
     assert_eq!(
-        muros::server::schedules::tick(&state, &repository, hour - 60_000).await?,
+        cast::server::schedules::tick(&state, &repository, hour - 60_000).await?,
         0
     );
     assert_eq!(
-        muros::server::schedules::tick(&state, &repository, hour + 5 * 60_000).await?,
+        cast::server::schedules::tick(&state, &repository, hour + 5 * 60_000).await?,
         1
     );
     assert_eq!(
-        muros::server::schedules::tick(&state, &repository, hour + 6 * 60_000).await?,
+        cast::server::schedules::tick(&state, &repository, hour + 6 * 60_000).await?,
         0
     );
     let all = runs(&state).await?;

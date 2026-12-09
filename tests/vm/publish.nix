@@ -21,25 +21,25 @@ let
       outputs = { nixpkgs, ... }: let
       pkgs = import nixpkgs { system = "${system}"; };
       version = builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile ./version);
-      dep = pkgs.runCommand "muros-publish-dep" {} "echo dependency > $out";
+      dep = pkgs.runCommand "cast-publish-dep" {} "echo dependency > $out";
     in { checks.${system} = {
       upstream = pkgs.hello;
-      custom = pkgs.runCommand ("muros-custom-" + version) {} (
+      custom = pkgs.runCommand ("cast-custom-" + version) {} (
         if version == "broken" then "exit 1"
         else "echo ''${dep} ''${pkgs.hello} > $out"
       );
-      large = pkgs.runCommand "muros-large" {} "dd if=/dev/zero of=$out bs=1000000 count=96 status=none";
+      large = pkgs.runCommand "cast-large" {} "dd if=/dev/zero of=$out bs=1000000 count=96 status=none";
     }; }; }
   '';
-  repoConfig = pkgs.writeText "muros.lua" ''
-    muros.branches = { "feature/*" }
-    muros.cache = {
+  repoConfig = pkgs.writeText "cast.lua" ''
+    cast.branches = { "feature/*" }
+    cast.cache = {
       pin = true,
       pin_name = "{name}-{system}",
       no_pin = { "upstream", "large" },
       rules = { { "custom", "custom" }, { "large", "bulk" }, { "*", "packages" } },
     }
-    muros.recipe { name = "checks" }
+    cast.recipe { name = "checks" }
   '';
   upstreamOnly = pkgs.writeText "upstream-only-flake.nix" ''
     { inputs.nixpkgs.url = "path:${pkgs.path}";
@@ -49,11 +49,11 @@ let
     }
   '';
   upstreamPin = pkgs.writeText "upstream-pin.lua" ''
-    muros.cache = { pin = true, pin_name = "{name}-{system}" }
-    muros.recipe { name = "checks" }
+    cast.cache = { pin = true, pin_name = "{name}-{system}" }
+    cast.recipe { name = "checks" }
   '';
 in pkgs.testers.runNixOSTest {
-  name = "muros-publish";
+  name = "cast-publish";
   nodes = {
     origin = { ... }: {
       imports = [ (import ./worker-node.nix { inherit keys; }) ];
@@ -79,7 +79,7 @@ in pkgs.testers.runNixOSTest {
         preStart = ''
           mkdir -p /srv/git/project; cd /srv/git/project
           git init -b main; git config user.name fixture; git config user.email fixture@example.org
-          cp ${fixture} flake.nix; cp ${repoConfig} .muros.lua; echo one > version
+          cp ${fixture} flake.nix; cp ${repoConfig} .cast.lua; echo one > version
           git add .; nix flake lock; git add flake.lock
           git commit -m 'test:publish fixture'; chmod -R a+rX /srv/git
         '';
@@ -92,26 +92,26 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.murosd = {
+      services.castd = {
         enable = true; inherit package;
         database.createLocally = true;
-        credentials = { token-secret = "/var/lib/muros-token"; builder-key = "/var/lib/muros-ssh"; };
+        credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 512; memory-limit = 1024 * 1024 * 1024; };
-          build = { max-concurrent = 1; timeout = "2m"; max-silent-time = "1m"; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
+          build = { max-concurrent = 1; timeout = "2m"; max-silent-time = "1m"; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
           publish = {
-            attic-endpoint = "http://origin:8081"; direct-endpoint = "http://origin:8082";
+            bank-endpoint = "http://origin:8081"; direct-endpoint = "http://origin:8082";
             upstream = "http://origin:8083"; pin-endpoint = "http://origin:8084";
-            attic-token-file = "/var/lib/murosd/attic-token"; pin-token-file = "/var/lib/murosd/pin-token";
+            bank-token-file = "/var/lib/castd/bank-token"; pin-token-file = "/var/lib/castd/pin-token";
           };
-          token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
         };
       };
       systemd.tmpfiles.rules = [
-        "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901"
-        "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}"
-        "f /var/lib/murosd/pin-token 0600 murosd murosd - fixture-pin-token"
+        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/castd/pin-token 0600 castd castd - fixture-pin-token"
       ];
       nix.settings.substituters = pkgs.lib.mkForce [];
       environment.systemPackages = [ package pkgs.jq pkgs.sqlite ];
@@ -132,17 +132,17 @@ in pkgs.testers.runNixOSTest {
     origin.wait_for_unit("publish-fixture.service")
     origin.wait_for_unit("git-fixture.service")
     origin.wait_for_unit("sshd.service")
-    server.wait_for_unit("murosd.service")
-    attic_token = origin.succeed("ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE= atticadm -f ${atticConfig} make-token --sub fixture --validity 1h --push '*' --pull '*' --create-cache '*' --configure-cache '*'").strip()
-    server.succeed("printf %s " + shlex.quote(attic_token) + " > /var/lib/murosd/attic-token; chown murosd:murosd /var/lib/murosd/attic-token; chmod 600 /var/lib/murosd/attic-token")
+    server.wait_for_unit("castd.service")
+    bank_token = origin.succeed("ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE= atticadm -f ${atticConfig} make-token --sub fixture --validity 1h --push '*' --pull '*' --create-cache '*' --configure-cache '*'").strip()
+    server.succeed("printf %s " + shlex.quote(bank_token) + " > /var/lib/castd/bank-token; chown castd:castd /var/lib/castd/bank-token; chmod 600 /var/lib/castd/bank-token")
     cache_keys = {}
     for cache in ["custom", "bulk", "packages"]:
         body = json.dumps({"keypair":"Generate", "is_public":True, "store_dir":"/nix/store", "priority":40, "upstream_cache_key_names":[]})
-        origin.succeed(f"curl -fsS -X POST -H 'Authorization: Bearer {attic_token}' -H 'Content-Type: application/json' --data " + shlex.quote(body) + f" http://127.0.0.1:8080/_api/v1/cache-config/{cache}")
-        cache_keys[cache] = json.loads(origin.succeed(f"curl -fsS -H 'Authorization: Bearer {attic_token}' http://127.0.0.1:8080/_api/v1/cache-config/{cache}"))["public_key"]
-    server.succeed("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n[database]\\nurl = "postgresql:///murosd?host=/run/postgresql&user=murosd"\\n' > /var/lib/murosd/adm.toml""")
-    token = server.succeed("sudo -u murosd muros admin -f /var/lib/murosd/adm.toml make-token --sub test --admin '*/*'").strip()
+        origin.succeed(f"curl -fsS -X POST -H 'Authorization: Bearer {bank_token}' -H 'Content-Type: application/json' --data " + shlex.quote(body) + f" http://127.0.0.1:8080/_api/v1/cache-config/{cache}")
+        cache_keys[cache] = json.loads(origin.succeed(f"curl -fsS -H 'Authorization: Bearer {bank_token}' http://127.0.0.1:8080/_api/v1/cache-config/{cache}"))["public_key"]
+    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n[database]\\nurl = "postgresql:///castd?host=/run/postgresql&user=castd"\\n' > /var/lib/castd/adm.toml""")
+    token = server.succeed("sudo -u castd cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
 
     def api(method, path, body=None):
         server.succeed("printf %s " + shlex.quote(json.dumps(body)) + " > /tmp/request.json")
@@ -215,8 +215,8 @@ in pkgs.testers.runNixOSTest {
     server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{pending['id']}/jobs | jq -e 'length == 3 and all(.[]; (.publications | length) == 1)'", timeout=90)
     assert pins()[pin_name]["storePath"] == original_pin
     assert len([e for e in events() if e["kind"] == "upload"]) == 3
-    server.succeed("systemctl kill --kill-whom=all --signal=KILL murosd.service")
-    server.wait_until_succeeds("systemctl is-active murosd.service", timeout=30)
+    server.succeed("systemctl kill --kill-whom=all --signal=KILL castd.service")
+    server.wait_until_succeeds("systemctl is-active castd.service", timeout=30)
     server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/health", timeout=15)
     origin.succeed("touch /var/lib/publish-fixture/fail-after-upload; rm /var/lib/publish-fixture/fail-upstream")
     parent, jobs = wait_run(revision)
@@ -274,7 +274,7 @@ in pkgs.testers.runNixOSTest {
     consumer.succeed("test $(stat -c %s " + shlex.quote(by_name["large"]["outputs"][0]) + ") = 96000000")
 
     upload_count = len([e for e in events() if e["kind"] == "upload"])
-    origin.succeed("cd /srv/git/project; cp ${upstreamOnly} flake.nix; cp ${upstreamPin} .muros.lua; git add .; git commit -m 'test:upstream-only pin'")
+    origin.succeed("cd /srv/git/project; cp ${upstreamOnly} flake.nix; cp ${upstreamPin} .cast.lua; git add .; git commit -m 'test:upstream-only pin'")
     revision = origin.succeed("git -C /srv/git/project rev-parse HEAD").strip()
     _, jobs = wait_run(revision, "failed")
     publications = [item for job in jobs for item in job["publications"]]
@@ -282,7 +282,7 @@ in pkgs.testers.runNixOSTest {
     assert all(job["error"].startswith("publication failed:") for job in jobs if job["publications"]), jobs
     assert len([e for e in events() if e["kind"] == "upload"]) == upload_count
     assert set(pins()) == {pin_name} and pins()[pin_name]["storePath"] == final_pin
-    server.wait_until_succeeds("test -z \"$(find /nix/var/nix/gcroots/per-user/muros/publish -type l)\"")
-    print("MUROS_PUBLISH_OK")
+    server.wait_until_succeeds("test -z \"$(find /nix/var/nix/gcroots/per-user/cast/publish -type l)\"")
+    print("CAST_PUBLISH_OK")
   '';
 }

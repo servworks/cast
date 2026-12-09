@@ -15,7 +15,7 @@ pub async fn run(config_path: PathBuf, mode: Mode) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "muros=info".into()),
+                .unwrap_or_else(|_| "cast=info".into()),
         )
         .init();
     let config = Config::load(&config_path)?;

@@ -5,8 +5,8 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use muros::server::token::{Access, Permissions};
-use muros::server::{AppState, api::router, config::Config, database::entities::token};
+use cast::server::token::{Access, Permissions};
+use cast::server::{AppState, api::router, config::Config, database::entities::token};
 use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -28,7 +28,7 @@ async fn app_on(
     std::fs::write(&secret, [42; 32])?;
     let mut config = Config::default();
     config.database.url = database(root.path());
-    if let Ok(base) = std::env::var("MUROS_TEST_FORGE_POSTGRES") {
+    if let Ok(base) = std::env::var("CAST_TEST_FORGE_POSTGRES") {
         use sea_orm::{ConnectionTrait, Database, Statement};
         let db = Database::connect(&base).await?;
         let schema = format!("api_test_{}", uuid::Uuid::new_v4().simple());
@@ -94,7 +94,7 @@ fn new_repo() -> Value {
 #[tokio::test]
 async fn repository_rules_require_scoped_admin_and_validate_all_fields() -> Result<()> {
     let (_root, state) = app().await?;
-    muros::server::database::add_repo(&state.db, serde_json::from_value(new_repo())?, "fixture")
+    cast::server::database::add_repo(&state.db, serde_json::from_value(new_repo())?, "fixture")
         .await?;
     let (admin, _) = issue(
         &state,
@@ -193,7 +193,7 @@ async fn commit_trigger_source(path: &std::path::Path, initialize: bool) -> Resu
         ]]
     };
     for args in commands {
-        let status = muros::server::core::git::Git::default()
+        let status = cast::server::core::git::Git::default()
             .command()
             .arg("-C")
             .arg(path)
@@ -210,12 +210,12 @@ async fn commit_trigger_source(path: &std::path::Path, initialize: bool) -> Resu
             .await?;
         anyhow::ensure!(status.success(), "trigger Git fixture failed");
     }
-    muros::server::core::git::Git::default().head(path).await
+    cast::server::core::git::Git::default().head(path).await
 }
 
 #[tokio::test]
 async fn manual_trigger_resolves_head_deduplicates_and_restarts_terminal_runs() -> Result<()> {
-    use muros::server::database::{
+    use cast::server::database::{
         self,
         entities::{repo, run, run_policy},
     };
@@ -312,7 +312,7 @@ async fn manual_trigger_resolves_head_deduplicates_and_restarts_terminal_runs() 
 
 #[tokio::test]
 async fn manual_trigger_rejects_wrong_scope_missing_branch_and_failed_fetch() -> Result<()> {
-    use muros::server::database::{
+    use cast::server::database::{
         self,
         entities::{repo, run},
     };
@@ -394,7 +394,7 @@ async fn manual_trigger_rejects_wrong_scope_missing_branch_and_failed_fetch() ->
 
 #[tokio::test]
 async fn scoped_run_control_and_framed_log_endpoints() -> Result<()> {
-    use muros::server::database::{
+    use cast::server::database::{
         self,
         entities::{job, job_restart, job_reuse, job_runtime, log, run, run_policy},
     };
@@ -402,7 +402,7 @@ async fn scoped_run_control_and_framed_log_endpoints() -> Result<()> {
     let (root, state) = app().await?;
     let repository =
         database::add_repo(&state.db, serde_json::from_value(new_repo())?, "test").await?;
-    let run_id = muros::server::pipeline::enqueue(&state, &repository.id, "main", &"a".repeat(40))
+    let run_id = cast::server::pipeline::enqueue(&state, &repository.id, "main", &"a".repeat(40))
         .await?
         .unwrap();
     run::Entity::update_many()
@@ -927,7 +927,7 @@ async fn builders_are_admin_only_and_machine_state_is_reconciled() -> Result<()>
         StatusCode::NO_CONTENT
     );
     std::fs::write(&path, "stale machines data")?;
-    muros::server::builders::reconcile(&state).await?;
+    cast::server::builders::reconcile(&state).await?;
     let repaired = std::fs::read_to_string(&path)?;
     assert!(repaired.is_empty());
     let response = router
@@ -943,7 +943,7 @@ async fn builders_are_admin_only_and_machine_state_is_reconciled() -> Result<()>
     std::sync::Arc::make_mut(&mut private.config)
         .ui
         .public_infrastructure = false;
-    let private = muros::server::api::router(private);
+    let private = cast::server::api::router(private);
     for token in [None, Some(admin.as_str())] {
         let response = private
             .clone()
@@ -1001,7 +1001,7 @@ async fn explicit_probe_api_enqueues_and_cancels_without_enabling_a_worker() -> 
         },
     )
     .await?;
-    muros::server::builders::save(&state, serde_json::from_value(json!({
+    cast::server::builders::save(&state, serde_json::from_value(json!({
         "name":"fixture", "address":"uncontacted.invalid", "systems":["x86_64-linux"],
         "host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
     }))?).await?;
@@ -1060,7 +1060,7 @@ async fn explicit_probe_api_enqueues_and_cancels_without_enabling_a_worker() -> 
     assert_eq!(capabilities[0]["status"], "cancelled");
     assert_eq!(capabilities[0]["ready"], false);
     assert!(
-        !muros::server::builders::get(&state, "fixture")
+        !cast::server::builders::get(&state, "fixture")
             .await?
             .unwrap()
             .enabled
@@ -1275,7 +1275,7 @@ async fn invalid_paths_and_payload_limits() -> Result<()> {
 
 #[tokio::test]
 async fn dispatch_validates_inputs_and_starts_one_run_per_input_set() -> Result<()> {
-    use muros::server::database::{self, entities::run};
+    use cast::server::database::{self, entities::run};
     use sea_orm::PaginatorTrait;
     let (root, state) = app().await?;
     let source = root.path().join("source");
@@ -1305,17 +1305,17 @@ async fn dispatch_validates_inputs_and_starts_one_run_per_input_set() -> Result<
         .await?;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(run::Entity::find().count(&state.db).await?, 0);
-    let mut record = muros::server::rules::settings(&state, &repository).await?;
-    let mut config = muros::server::core::repo_config::RepoConfig::from_snapshot(
+    let mut record = cast::server::rules::settings(&state, &repository).await?;
+    let mut config = cast::server::core::repo_config::RepoConfig::from_snapshot(
         record.resolved.clone().unwrap(),
     )?;
-    config.inputs = Some(vec![muros::server::core::schedule::Input {
+    config.inputs = Some(vec![cast::server::core::schedule::Input {
         name: "seconds".into(),
         default: Some("600".into()),
         description: String::new(),
     }]);
     record.resolved = Some(config.snapshot()?);
-    muros::server::rules::save(&state, record).await?;
+    cast::server::rules::save(&state, record).await?;
     for seconds in ["60", "120"] {
         let response = app
             .clone()
@@ -1332,7 +1332,7 @@ async fn dispatch_validates_inputs_and_starts_one_run_per_input_set() -> Result<
     assert_eq!(runs.len(), 2);
     let mut given = Vec::new();
     for current in runs {
-        let event = muros::server::rules::event(&state, &current.id)
+        let event = cast::server::rules::event(&state, &current.id)
             .await?
             .unwrap();
         given.push(event.inputs["seconds"].clone());
@@ -1344,7 +1344,7 @@ async fn dispatch_validates_inputs_and_starts_one_run_per_input_set() -> Result<
 
 #[tokio::test]
 async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()> {
-    use muros::server::database::{self, entities::run};
+    use cast::server::database::{self, entities::run};
     let (_root, state) = app().await?;
     let mut parents = Vec::new();
     for owner in ["team", "other"] {
@@ -1354,7 +1354,7 @@ async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()
             "fixture",
         )
         .await?;
-        let id = muros::server::pipeline::enqueue(&state, &repository.id, "main", &"a".repeat(40))
+        let id = cast::server::pipeline::enqueue(&state, &repository.id, "main", &"a".repeat(40))
             .await?
             .unwrap();
         parents.push(run::Entity::find_by_id(&id).one(&state.db).await?.unwrap());
@@ -1384,7 +1384,7 @@ async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()
     for parent in &parents {
         let mut data = serde_json::Map::new();
         data.insert("job".into(), json!("deploy"));
-        muros::server::feed::append(&state, parent, "emit", data).await?;
+        cast::server::feed::append(&state, parent, "emit", data).await?;
     }
     let (status, page) = get("/api/v1/feed".into(), Some(token.clone())).await?;
     assert_eq!(status, StatusCode::OK);
@@ -1408,7 +1408,7 @@ async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()
     ));
     tokio::time::sleep(Duration::from_millis(200)).await;
     let started = std::time::Instant::now();
-    muros::server::feed::append(&state, &parents[0], "job.finished", Default::default()).await?;
+    cast::server::feed::append(&state, &parents[0], "job.finished", Default::default()).await?;
     let (_, page) = waiting.await??;
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(page["events"][0]["kind"], "job.finished");
@@ -1416,12 +1416,9 @@ async fn feed_pages_by_cursor_scopes_by_repository_and_long_polls() -> Result<()
     let (_, page) = get("/api/v1/feed?after=5".into(), Some(token.clone())).await?;
     assert!(page["events"].as_array().unwrap().is_empty());
     assert_eq!(page["cursor"], 5);
-    muros::server::feed::append(&state, &parents[0], "run.finished", Default::default()).await?;
+    cast::server::feed::append(&state, &parents[0], "run.finished", Default::default()).await?;
     tokio::time::sleep(Duration::from_millis(5)).await;
-    assert_eq!(
-        muros::server::feed::expire(&state, Duration::ZERO).await?,
-        5
-    );
+    assert_eq!(cast::server::feed::expire(&state, Duration::ZERO).await?, 5);
     assert_eq!(
         get("/api/v1/feed?after=1".into(), Some(token.clone()))
             .await?
@@ -1500,7 +1497,7 @@ async fn slow_trigger_bodies_time_out_and_are_bounded_before_reading() -> Result
 }
 
 async fn database_repo(state: &AppState) -> Result<()> {
-    muros::server::database::add_repo(
+    cast::server::database::add_repo(
         &state.db,
         serde_json::from_value(
             json!({"url":"https://example.org/team/project", "owner":"team", "name":"project"}),
@@ -1548,11 +1545,11 @@ async fn integration_scopes_register_and_trigger_without_control() -> Result<()>
         StatusCode::FORBIDDEN,
         "only server administrators attach server credentials"
     );
-    let id = muros::server::database::find_repo(&state.db, "team", "project")
+    let id = cast::server::database::find_repo(&state.db, "team", "project")
         .await?
         .unwrap()
         .id;
-    let run = muros::server::pipeline::enqueue(&state, &id, "main", &"a".repeat(40))
+    let run = cast::server::pipeline::enqueue(&state, &id, "main", &"a".repeat(40))
         .await?
         .unwrap();
     assert_eq!(
@@ -1569,7 +1566,7 @@ async fn integration_scopes_register_and_trigger_without_control() -> Result<()>
 
 #[tokio::test]
 async fn cancelling_announces_every_job_and_recipe_once_with_page_urls() -> Result<()> {
-    use muros::server::database::{
+    use cast::server::database::{
         self,
         entities::{job, run},
     };
@@ -1582,7 +1579,7 @@ async fn cancelling_announces_every_job_and_recipe_once_with_page_urls() -> Resu
         "fixture",
     )
     .await?;
-    let id = muros::server::pipeline::enqueue(&state, &repository.id, "main", &"a".repeat(40))
+    let id = cast::server::pipeline::enqueue(&state, &repository.id, "main", &"a".repeat(40))
         .await?
         .unwrap();
     let mut parent = run::Entity::find_by_id(&id)
@@ -1617,11 +1614,11 @@ async fn cancelling_announces_every_job_and_recipe_once_with_page_urls() -> Resu
         .insert(&state.db)
         .await?;
     }
-    muros::server::feed::append_job(&state, "job-b", "job.finished", Default::default()).await?;
+    cast::server::feed::append_job(&state, "job-b", "job.finished", Default::default()).await?;
     let mut emit = serde_json::Map::new();
     emit.insert("job_id".into(), json!("job-b"));
     emit.insert("artifacts".into(), json!([{"name": "dist", "size": 1}]));
-    muros::server::feed::append(&state, &parent, "emit", emit).await?;
+    cast::server::feed::append(&state, &parent, "emit", emit).await?;
     let (control, _) = issue(
         &state,
         "team/*",
@@ -1642,7 +1639,7 @@ async fn cancelling_announces_every_job_and_recipe_once_with_page_urls() -> Resu
         ))
         .await?;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    muros::server::feed::append_finished(&state, &id).await?;
+    cast::server::feed::append_finished(&state, &id).await?;
     let response = app
         .oneshot(request("GET", "/api/v1/feed", Some(&control), json!({})))
         .await?;
@@ -1687,7 +1684,7 @@ async fn cancelling_announces_every_job_and_recipe_once_with_page_urls() -> Resu
 
 #[tokio::test]
 async fn triggers_are_hints_verified_against_the_repository() -> Result<()> {
-    use muros::server::database::{
+    use cast::server::database::{
         self,
         entities::{run, trigger_delivery},
     };
@@ -1739,7 +1736,7 @@ async fn triggers_are_hints_verified_against_the_repository() -> Result<()> {
     assert_eq!(send(token.clone(), stale).await?.1["queued"], true);
     let ignored = json!({"kind": "push", "ref": "refs/heads/feature", "commit": head});
     assert_eq!(send(token, ignored).await?.1["ignored"], true);
-    while muros::server::triggers::process_one(&state).await? {}
+    while cast::server::triggers::process_one(&state).await? {}
     let deliveries = trigger_delivery::Entity::find().all(&state.db).await?;
     let mut statuses: Vec<_> = deliveries.iter().map(|row| row.status.as_str()).collect();
     statuses.sort();
@@ -1754,7 +1751,7 @@ async fn triggers_are_hints_verified_against_the_repository() -> Result<()> {
 }
 
 async fn git_in(path: &std::path::Path, args: &[&str]) -> Result<String> {
-    let output = muros::server::core::git::Git::default()
+    let output = cast::server::core::git::Git::default()
         .command()
         .arg("-C")
         .arg(path)
@@ -1775,7 +1772,7 @@ async fn git_in(path: &std::path::Path, args: &[&str]) -> Result<String> {
 
 #[tokio::test]
 async fn change_triggers_decide_trust_from_the_repository() -> Result<()> {
-    use muros::server::database::{
+    use cast::server::database::{
         self,
         entities::{feed, run},
     };
@@ -1849,7 +1846,7 @@ async fn change_triggers_decide_trust_from_the_repository() -> Result<()> {
         .await?
         .unwrap();
     assert_eq!(trusted.branch, "feature");
-    let event = muros::server::rules::event(&state, &trusted.id)
+    let event = cast::server::rules::event(&state, &trusted.id)
         .await?
         .unwrap();
     assert!(event.trusted());
@@ -1864,7 +1861,7 @@ async fn change_triggers_decide_trust_from_the_repository() -> Result<()> {
         .await?
         .unwrap();
     assert_eq!(untrusted.branch, "refs/pull/2/head");
-    assert!(!muros::server::rules::trusted(&state, &untrusted.id).await?);
+    assert!(!cast::server::rules::trusted(&state, &untrusted.id).await?);
     let released = json!({"kind": "change", "ref": "refs/pull/4/head", "commit": tagged,
         "change": {"id": "4", "base_ref": "refs/heads/main"}});
     let (_, body) = send(released).await?;
@@ -1876,7 +1873,7 @@ async fn change_triggers_decide_trust_from_the_repository() -> Result<()> {
         released.branch, "v9",
         "a tagged commit is trusted under its tag"
     );
-    let event = muros::server::rules::event(&state, &released.id)
+    let event = cast::server::rules::event(&state, &released.id)
         .await?
         .unwrap();
     assert!(event.trusted());
@@ -1886,7 +1883,7 @@ async fn change_triggers_decide_trust_from_the_repository() -> Result<()> {
     );
     let mirror = root.path().join("sources").join(&untrusted.repo_id);
     assert_eq!(
-        git_in(&mirror, &["rev-parse", "refs/muros/changes/2"]).await?,
+        git_in(&mirror, &["rev-parse", "refs/cast/changes/2"]).await?,
         fork
     );
     let stale = json!({"kind": "change", "ref": "refs/pull/2/head", "commit": main,
@@ -1949,8 +1946,8 @@ async fn push_trigger(
 async fn trigger_repository(
     state: &AppState,
     source: &std::path::Path,
-) -> Result<(muros::server::database::entities::repo::Model, String)> {
-    let repository = muros::server::database::add_repo(&state.db, serde_json::from_value(json!({
+) -> Result<(cast::server::database::entities::repo::Model, String)> {
+    let repository = cast::server::database::add_repo(&state.db, serde_json::from_value(json!({
         "url": url::Url::from_directory_path(source).unwrap().as_str(), "owner": "team", "name": "project"
     }))?, "fixture").await?;
     let trigger = Permissions {
@@ -1963,7 +1960,7 @@ async fn trigger_repository(
 
 #[tokio::test]
 async fn trigger_admission_limits_are_atomic_and_retention_keeps_pending_work() -> Result<()> {
-    use muros::server::database::{self, entities::trigger_delivery};
+    use cast::server::database::{self, entities::trigger_delivery};
     use sea_orm::{ConnectionTrait, PaginatorTrait, Statement, sea_query::Expr};
     let (_root, state) = shared_app().await?;
     database_repo(&state).await?;
@@ -2058,7 +2055,7 @@ async fn trigger_admission_limits_are_atomic_and_retention_keeps_pending_work() 
 
 #[tokio::test]
 async fn stale_trigger_hints_never_replace_newer_work_and_failed_fetches_retry() -> Result<()> {
-    use muros::server::{
+    use cast::server::{
         database::{
             self,
             entities::{run, trigger_delivery},
@@ -2076,7 +2073,7 @@ async fn stale_trigger_hints_never_replace_newer_work_and_failed_fetches_retry()
         true
     );
     let second = commit_trigger_source(&source, false).await?;
-    muros::server::pipeline::enqueue(&state, &repository.id, "main", &second)
+    cast::server::pipeline::enqueue(&state, &repository.id, "main", &second)
         .await?
         .unwrap();
     assert!(process_one(&state).await?);
@@ -2139,7 +2136,7 @@ async fn stale_trigger_hints_never_replace_newer_work_and_failed_fetches_retry()
 #[tokio::test]
 async fn trigger_dispatch_rechecks_registration_and_loaded_branch_policy_without_fetching()
 -> Result<()> {
-    use muros::server::{
+    use cast::server::{
         database::entities::{run, trigger_delivery},
         pipeline, rules,
         triggers::process_one,
@@ -2203,7 +2200,7 @@ async fn trigger_dispatch_rechecks_registration_and_loaded_branch_policy_without
                 registration.update(&state.db).await?;
             }
             "deleted" => {
-                assert!(muros::server::roots::delete_repo(&state, &repository.id).await?);
+                assert!(cast::server::roots::delete_repo(&state, &repository.id).await?);
             }
             _ => unreachable!(),
         }
@@ -2236,7 +2233,7 @@ async fn trigger_dispatch_rechecks_registration_and_loaded_branch_policy_without
 
 #[tokio::test]
 async fn reprocessed_triggers_and_concurrent_enqueues_start_one_run() -> Result<()> {
-    use muros::server::{
+    use cast::server::{
         database::entities::{run, trigger_delivery},
         triggers::process_one,
     };
@@ -2269,7 +2266,7 @@ async fn reprocessed_triggers_and_concurrent_enqueues_start_one_run() -> Result<
     for _ in 0..12 {
         let (state, id, commit) = (reopened.clone(), repository.id.clone(), next.clone());
         enqueues.spawn(async move {
-            muros::server::pipeline::enqueue(&state, &id, "main", &commit).await
+            cast::server::pipeline::enqueue(&state, &id, "main", &commit).await
         });
     }
     let mut inserted = 0;

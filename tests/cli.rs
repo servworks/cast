@@ -6,8 +6,8 @@ use std::{
 };
 
 use anyhow::Result;
-use muros::server::token::{Access, Permissions};
-use muros::server::{
+use cast::server::token::{Access, Permissions};
+use cast::server::{
     AppState, api,
     config::Config,
     database::{
@@ -105,12 +105,13 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_muros"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cast"));
         command
             .args(args)
-            .env("MUROS_CONFIG", self.root.path().join("client.toml"))
+            .env("CAST_CONFIG", self.root.path().join("client.toml"))
             .env_remove("XDG_CONFIG_HOME")
             .current_dir(self.root.path())
+            .stdin(Stdio::null())
             .kill_on_drop(true);
         command
     }
@@ -221,8 +222,8 @@ impl Fixture {
 
 #[tokio::test]
 async fn attempt_history_observations_pagination_and_recovery_use_the_real_cli() -> Result<()> {
-    use muros::server::core::build::observation::{Kind, Observation};
-    use muros::server::{
+    use cast::server::core::build::observation::{Kind, Observation};
+    use cast::server::{
         attempts,
         database::entities::{build_attempt, build_observation},
     };
@@ -664,7 +665,7 @@ async fn logs_stream_raw_bytes_until_done_and_replay_retained_logs() -> Result<(
     assert!(child.try_wait()?.is_none());
     live.append(vec![0xe2, 0x82]).await?;
     live.append(vec![0xac, 0, 0xff, b'\n']).await?;
-    muros::server::logs::finish(&f.state, "stream", &live).await?;
+    cast::server::logs::finish(&f.state, "stream", &live).await?;
     let mut suffix = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), stdout.read_to_end(&mut suffix)).await??;
     assert_eq!(suffix, b"\xe2\x82\xac\0\xff\n");
@@ -674,7 +675,7 @@ async fn logs_stream_raw_bytes_until_done_and_replay_retained_logs() -> Result<(
     assert_eq!(f.ok(&["log", "stream", "--eval"]).await?, expected);
     let truncated = f.seed("truncated", "failed", "main").await?;
     truncated.append(vec![b'x'; 4096]).await?;
-    muros::server::logs::finish(&f.state, "truncated", &truncated).await?;
+    cast::server::logs::finish(&f.state, "truncated", &truncated).await?;
     let stored = f.ok(&["log", "truncated"]).await?;
     assert!(stored.len() < 1200);
     assert_eq!(f.ok(&["log", "truncated", "--follow"]).await?, stored);
@@ -743,7 +744,7 @@ async fn redirects_broken_streams_unknown_states_and_invalid_config_fail_closed(
 
 #[tokio::test]
 async fn job_artifacts_list_and_download_to_a_file_or_stdout() -> Result<()> {
-    use muros::server::database::entities::job;
+    use cast::server::database::entities::job;
     use sea_orm::{ActiveModelTrait, IntoActiveModel};
     let f = Fixture::new().await?;
     let _live = f.seed("packaged", "succeeded", "main").await?;
@@ -754,7 +755,7 @@ async fn job_artifacts_list_and_download_to_a_file_or_stdout() -> Result<()> {
         .into_active_model();
     row.attr = sea_orm::Set("@job::package".into());
     row.update(&f.state.db).await?;
-    let archive = muros::server::ci::artifact_file(&f.state, "packaged", "package", "dist");
+    let archive = cast::server::ci::artifact_file(&f.state, "packaged", "package", "dist");
     std::fs::create_dir_all(archive.parent().unwrap())?;
     std::fs::write(&archive, b"\0archive-bytes\xff")?;
     std::fs::write(

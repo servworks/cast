@@ -8,7 +8,7 @@ use glob::{MatchOptions, Pattern};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 
-pub const CLAIM_NAMESPACE: &str = "https://jwt.muros.dev/v1";
+pub const CLAIM_NAMESPACE: &str = "https://jwt.cast.dev/v1";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,7 +42,7 @@ pub struct Claims {
     pub iss: String,
     pub aud: String,
     pub jti: String,
-    #[serde(rename = "https://jwt.muros.dev/v1")]
+    #[serde(rename = "https://jwt.cast.dev/v1")]
     pub access: Access,
 }
 
@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn rejects_expired_and_future_tokens() -> Result<()> {
-        let key = TokenKey::new(&[42; 32], "muros")?;
+        let key = TokenKey::new(&[42; 32], "cast")?;
         let (_, mut claims) = key.issue("ci".into(), Duration::from_secs(60), Access::default())?;
         claims.exp = 1;
         let token = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &key.encoding)?;

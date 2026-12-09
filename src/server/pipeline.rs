@@ -172,7 +172,7 @@ async fn sweep_temporary(state: &AppState) {
     let stale = state.config.build.timeout + Duration::from_secs(3600);
     for (directory, prefix, age) in [
         (state.config.state.path.as_path(), ".tmp", None),
-        (Path::new("/tmp"), "muros-events-", Some(stale)),
+        (Path::new("/tmp"), "cast-events-", Some(stale)),
     ] {
         let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
             continue;
@@ -725,10 +725,10 @@ async fn evaluate_inner(
     let mut group = None;
     let result = async {
     let config = recipe_plan::load(state, run, repository, worktree, stopped, &capture).await?;
-    if state.config.publish.attic_endpoint.is_some() {
+    if state.config.publish.bank_endpoint.is_some() {
         for cache in crate::server::publishing::disallowed_caches(state, &repository.id, &config).await? {
             capture
-                .append(format!("[muros: cache {cache} is not allowed for this repository; its publications will fail]\n").into_bytes())
+                .append(format!("[cast: cache {cache} is not allowed for this repository; its publications will fail]\n").into_bytes())
                 .await?;
         }
     }
@@ -757,7 +757,7 @@ async fn evaluate_inner(
     group = if settings.sandbox {
         Some(
             cgroups
-                .context("evaluation requires the delegated murosd.service memory cgroup")?
+                .context("evaluation requires the delegated castd.service memory cgroup")?
                 .create(&run.id, state.config.eval.memory_limit)?,
         )
     } else {
@@ -816,7 +816,7 @@ async fn evaluate_inner(
         stream_result?;
         ensure!(job_count > 0 || config.recipes.as_ref().is_some_and(Vec::is_empty), "selection contains no buildable derivations");
         if job_count == 0 {
-            capture.append(b"[muros: Lua configuration registered no recipes; no build requested]\n".to_vec()).await?;
+            capture.append(b"[cast: Lua configuration registered no recipes; no build requested]\n".to_vec()).await?;
         }
         ensure!(errors == 0, "{errors} attribute(s) failed evaluation");
         ensure!(selected.as_ref().is_none_or(HashMap::is_empty), "requested attribute missing from restarted evaluation");
@@ -825,14 +825,14 @@ async fn evaluate_inner(
         ensure!(updated.rows_affected == 1, "evaluation cancelled before job handoff");
         if let Err(error) = crate::server::feed::append_run(state, &run.id).await {
             tracing::warn!(run = %run.id, %error, "recording the planned run in the feed");
-            let _ = capture.append(format!("[muros: warning: the event feed missed this run's plan: {error:#}]\n").into_bytes()).await;
+            let _ = capture.append(format!("[cast: warning: the event feed missed this run's plan: {error:#}]\n").into_bytes()).await;
         }
         state.dispatch.notify_one();
         Ok(())
     }.await;
     if let Err(error) = &result {
         let _ = capture
-            .append(format!("\n[muros: {error:#}]\n").into_bytes())
+            .append(format!("\n[cast: {error:#}]\n").into_bytes())
             .await;
     }
     let group_result = if let Some(group) = group {
@@ -856,7 +856,7 @@ async fn close_evaluation(
     if let (Ok(()), Err(error)) = (&result, &group_result) {
         let _ = capture
             .append(
-                format!("[muros: warning: cleaning up the evaluation cgroup failed: {error:#}]\n")
+                format!("[cast: warning: cleaning up the evaluation cgroup failed: {error:#}]\n")
                     .into_bytes(),
             )
             .await;
@@ -913,7 +913,7 @@ async fn store_job_at(
             end -= 1;
         }
         error.truncate(end);
-        error.push_str("\n[muros: evaluation error truncated]");
+        error.push_str("\n[cast: evaluation error truncated]");
     }
     let transaction = state.db.begin().await?;
     let status = if evaluated.error.is_some() {
@@ -1453,8 +1453,7 @@ mod tests {
         let job = job::Entity::find().one(&state.db).await?.unwrap();
         let error = job.error.unwrap();
         assert!(
-            error.len() < ERROR_BYTES + 64
-                && error.ends_with("[muros: evaluation error truncated]")
+            error.len() < ERROR_BYTES + 64 && error.ends_with("[cast: evaluation error truncated]")
         );
         let raw = job_eval::Entity::find_by_id(&job.id)
             .one(&state.db)

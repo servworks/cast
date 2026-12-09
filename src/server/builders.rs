@@ -106,7 +106,7 @@ pub(crate) async fn prepare_key(state: &AppState) -> Result<Option<std::path::Pa
 
 pub async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("file has no parent directory")?;
-    let temporary = parent.join(format!(".muros-{}", uuid::Uuid::new_v4()));
+    let temporary = parent.join(format!(".cast-{}", uuid::Uuid::new_v4()));
     let result = async {
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
@@ -248,7 +248,7 @@ pub(crate) async fn ssh_command(
     let known_hosts = directory.join("known_hosts");
     atomic_write(
         &known_hosts,
-        format!("muros-worker {}\n", input.host_key).as_bytes(),
+        format!("cast-worker {}\n", input.host_key).as_bytes(),
     )
     .await?;
     let url = input.url()?;
@@ -266,7 +266,7 @@ pub(crate) async fn ssh_command(
             "-oBatchMode=yes",
             "-oStrictHostKeyChecking=yes",
             "-oIdentitiesOnly=yes",
-            "-oHostKeyAlias=muros-worker",
+            "-oHostKeyAlias=cast-worker",
             "-oGlobalKnownHostsFile=/dev/null",
             "-oConnectTimeout=10",
             "-oServerAliveInterval=10",

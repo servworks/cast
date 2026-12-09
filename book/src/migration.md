@@ -1,6 +1,6 @@
 # Importing state
 
-`murosadm import-state` imports the deployment wrapper's `repos.json` and
+`castadm import-state` imports the deployment wrapper's `repos.json` and
 `builders.json`, not the previous service's build database. The format is grounded in
 the pinned [deployment wrapper](https://github.com/bresilla/nixos/blob/53a704a75e49e4b17eb5c3c8419609872f31da59/shared/services/server/ci/ui.py).
 It does not migrate build history, logs, tokens, private keys, sessions, caches,
@@ -68,8 +68,8 @@ other assignments must name a builder in the same snapshot.
 ## Preview and apply
 
 ```sh
-murosadm import-state /secure/ci-snapshot --dry-run
-murosadm -f /secure/admin.toml import-state /secure/ci-snapshot
+castadm import-state /secure/ci-snapshot --dry-run
+castadm -f /secure/admin.toml import-state /secure/ci-snapshot
 ```
 
 Dry run only validates and prints the normalized source and warnings. It does
@@ -98,20 +98,20 @@ Limits are 10,000 repositories, 1,000 builders and 10,000 system entries.
 Imported repositories are **disabled** and `plain` forge registrations. The old
 JSON omits runtime repository enable/disable state, so enabling everything would
 be an unsafe guess. Configure fetch credentials and forge bindings separately.
-Provision the builder private key; restart/start `murosd` to regenerate its
+Provision the builder private key; restart/start `castd` to regenerate its
 machines file. The importer does not write daemon runtime files or start jobs.
 
 Check the UI/API and builder connectivity, then enable selected repositories:
 
 ```sh
-muros builder list
-muros builder check remote
-muros builder probe remote --system x86_64-linux
-muros repo list
-muros repo enable team/project
+cast builder list
+cast builder check remote
+cast builder probe remote --system x86_64-linux
+cast repo list
+cast repo enable team/project
 ```
 
-Do not point Muros and the old service at the same production publication target
+Do not point Cast and the old service at the same production publication target
 during comparison. Use a separate port and test cache, compare actual runs, and
 retain rollback state. Changing Caddy, stopping the previous service and removing deployment
 patches require explicit operator coordination. An import test is not evidence

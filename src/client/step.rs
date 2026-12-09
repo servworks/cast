@@ -8,7 +8,7 @@ pub struct StepArgs {
     pub stdio: bool,
     #[arg(long)]
     pub probe: bool,
-    #[arg(long, default_value = "/var/tmp/muros-workspace")]
+    #[arg(long, default_value = "/var/tmp/cast-workspace")]
     pub workspace: PathBuf,
 }
 
@@ -17,7 +17,7 @@ pub fn run(args: StepArgs) -> ExitCode {
         return probe();
     }
     if !args.stdio {
-        eprintln!("usage: muros step --stdio [--workspace DIR] | --probe");
+        eprintln!("usage: cast step --stdio [--workspace DIR] | --probe");
         return ExitCode::from(2);
     }
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -26,7 +26,7 @@ pub fn run(args: StepArgs) -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("muros step: {error}");
+            eprintln!("cast step: {error}");
             return ExitCode::from(2);
         }
     };
@@ -44,7 +44,7 @@ pub fn run(args: StepArgs) -> ExitCode {
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("muros step: {error:#}");
+            eprintln!("cast step: {error:#}");
             ExitCode::from(2)
         }
     }

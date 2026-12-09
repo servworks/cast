@@ -49,7 +49,7 @@ pub(super) async fn load(
     let load = async {
         if parent.config.get("recipes").is_some() {
             capture
-                .append(b"[muros: replaying persisted recipe plan]\n".to_vec())
+                .append(b"[cast: replaying persisted recipe plan]\n".to_vec())
                 .await?;
             return RepoConfig::from_snapshot(parent.config.clone());
         }
@@ -69,7 +69,7 @@ pub(super) async fn load(
                     .context("checking out the change's base branch")?;
                 capture
                     .append(
-                        format!("[muros: untrusted change; .muros.lua comes from the base branch at {commit}]\n")
+                        format!("[cast: untrusted change; .cast.lua comes from the base branch at {commit}]\n")
                             .into_bytes(),
                     )
                     .await?;
@@ -216,7 +216,7 @@ pub(super) async fn evaluate(
             sender
                 .send(Event::Diagnostic(
                     format!(
-                        "\n[muros recipe {name}: {}#{}]\n",
+                        "\n[cast recipe {name}: {}#{}]\n",
                         plan.flake_dir.display(),
                         plan.selection()
                     )
@@ -339,11 +339,11 @@ mod tests {
         assert_eq!(context.changed_files, ["README"]);
         assert_eq!(context.event, "manual");
         std::fs::write(
-            tree.join(".muros.lua"),
-            "local muros = require('muros')\n\
-             assert(muros.files.changed('README'), 'README changed in this commit')\n\
-             assert(not muros.files.changed('src/**'), 'src only changed in the trigger range')\n\
-             muros.recipe { name = 'docs', attribute = 'checks' }\n",
+            tree.join(".cast.lua"),
+            "local cast = require('cast')\n\
+             assert(cast.files.changed('README'), 'README changed in this commit')\n\
+             assert(not cast.files.changed('src/**'), 'src only changed in the trigger range')\n\
+             cast.recipe { name = 'docs', attribute = 'checks' }\n",
         )?;
         let report = crate::server::core::recipes::evaluate(
             tree,

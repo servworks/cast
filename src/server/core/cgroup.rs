@@ -15,8 +15,8 @@ impl CgroupRoot {
             .find_map(|line| line.strip_prefix("0::"))
             .context("cgroup v2 is required")?;
         ensure!(
-            relative.ends_with("/murosd.service"),
-            "run evaluation in the delegated murosd.service unit"
+            relative.ends_with("/castd.service"),
+            "run evaluation in the delegated castd.service unit"
         );
         let root = Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/'));
         ensure!(

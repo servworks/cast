@@ -6,14 +6,14 @@ let
     { outputs = _: let
       owner = builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile ./owner);
       job = index: builtins.derivation {
-        name = "muros-fairness-''${owner}-''${index}"; system = "${system}";
+        name = "cast-fairness-''${owner}-''${index}"; system = "${system}";
         builder = "/bin/sh";
         args = [ "-c" "echo fairness-start-''${owner}-''${index} >&2; while [ ! -e /run/fairness/''${owner}-''${index} ]; do ${pkgs.busybox}/bin/sleep 0.1; done; echo ''${owner}-''${index} > $out" ];
       };
     in { checks.${system} = { one = job "one"; two = job "two"; three = job "three"; }; }; }
   '';
 in pkgs.testers.runNixOSTest {
-  name = "muros-scheduler-fairness";
+  name = "cast-scheduler-fairness";
   nodes = {
     builder = { ... }: {
       environment.systemPackages = [ pkgs.bash ];
@@ -45,19 +45,19 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.murosd = {
+      services.castd = {
         enable = true; inherit package;
-        credentials = { token-secret = "/var/lib/muros-token"; builder-key = "/var/lib/muros-ssh"; };
+        credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
-          build = { max-concurrent = 1; timeout = "3m"; max-silent-time = "2m"; ssh-key-file = "/run/credentials/murosd.service/builder-key"; };
-          token.hs256-secret-file = "/run/credentials/murosd.service/token-secret";
+          build = { max-concurrent = 1; timeout = "3m"; max-silent-time = "2m"; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
+          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
         };
       };
       systemd.tmpfiles.rules = [
-        "f /var/lib/muros-token 0600 murosd murosd - 01234567890123456789012345678901"
-        "C /var/lib/muros-ssh 0600 murosd murosd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
       ];
       nix.settings.substituters = pkgs.lib.mkForce [];
       environment.systemPackages = [ package pkgs.jq ];
@@ -70,10 +70,10 @@ in pkgs.testers.runNixOSTest {
     start_all()
     builder.wait_for_unit("sshd.service")
     builder.wait_for_unit("git-fixture.service")
-    server.wait_for_unit("murosd.service")
-    server.succeed("install -o murosd -g murosd -m 600 /var/lib/muros-token /var/lib/murosd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/murosd/test-key"\\n' > /var/lib/murosd/adm.toml""")
-    token = server.succeed("muros admin -f /var/lib/murosd/adm.toml make-token --sub fairness --admin '*/*'").strip()
+    server.wait_for_unit("castd.service")
+    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub fairness --admin '*/*'").strip()
 
     def api(method, path, body=None):
         command = f"curl -fsS -X {method} -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json' "
@@ -117,6 +117,6 @@ in pkgs.testers.runNixOSTest {
     server.wait_until_succeeds("""curl -fsS http://127.0.0.1:8090/api/v1/runs | jq -e 'length == 3 and all(.[]; .status == "succeeded")'""", timeout=30)
     server.succeed("printf %s " + shlex.quote(json.dumps(sequence, indent=2)) + " > /tmp/fairness-report.json")
     server.copy_from_vm("/tmp/fairness-report.json")
-    print("MUROS_FAIRNESS_OK", json.dumps(sequence))
+    print("CAST_FAIRNESS_OK", json.dumps(sequence))
   '';
 }

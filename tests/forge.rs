@@ -18,21 +18,21 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
-use hmac::{Hmac, Mac};
-use muros::server::forge::{
+use cast::server::forge::{
+    castd::Castd,
     config::{Config, Instance, Kind},
     hooks::{Hooks, router},
-    murosd::Murosd,
     status::Follower,
 };
-use muros::server::token::{Access, Permissions};
-use muros::server::{
+use cast::server::token::{Access, Permissions};
+use cast::server::{
     AppState,
     database::{
         self,
         entities::{job, repo, run, token, trigger_delivery},
     },
 };
+use hmac::{Hmac, Mac};
 use sea_orm::{ActiveModelTrait, EntityTrait, PaginatorTrait, Set};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
@@ -169,7 +169,7 @@ async fn asset(
 }
 
 async fn git(directory: &FsPath, args: &[&str]) -> Result<String> {
-    let output = muros::server::core::git::Git::default()
+    let output = cast::server::core::git::Git::default()
         .command()
         .arg("-C")
         .arg(directory)
@@ -211,7 +211,7 @@ struct Fixture {
     state: AppState,
     forge: Recorded,
     config: Arc<Config>,
-    murosd: Murosd,
+    castd: Castd,
     head: String,
     feature: String,
     fork: String,
@@ -229,7 +229,7 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn hooks(&self) -> Router {
-        router(Hooks::new(self.config.clone(), self.murosd.clone()))
+        router(Hooks::new(self.config.clone(), self.castd.clone()))
     }
 
     fn payload(&self, reference: &str, commit: &str) -> Value {
@@ -249,7 +249,7 @@ impl Fixture {
     }
 
     fn follower(&self) -> Result<Follower> {
-        Ok(Follower::new(self.config.clone(), self.murosd.clone())?
+        Ok(Follower::new(self.config.clone(), self.castd.clone())?
             .with_retry_cap(Duration::from_millis(20)))
     }
 
@@ -259,7 +259,7 @@ impl Fixture {
 
     async fn enqueue(&self, branch: &str) -> Result<run::Model> {
         let repository = self.repository().await?;
-        let id = muros::server::pipeline::enqueue(&self.state, &repository, branch, &self.head)
+        let id = cast::server::pipeline::enqueue(&self.state, &repository, branch, &self.head)
             .await?
             .unwrap();
         Ok(run::Entity::find_by_id(&id)
@@ -275,7 +275,7 @@ impl Fixture {
             .header("host", "localhost")
             .header("authorization", format!("Bearer {token}"))
             .body(Body::empty())?;
-        let app = muros::server::api::router(self.state.clone());
+        let app = cast::server::api::router(self.state.clone());
         Ok(app.oneshot(request).await?.status())
     }
 
@@ -356,12 +356,12 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
     let origin = format!("http://{forge_address}/");
     let token_secret = root.path().join("token-secret");
     std::fs::write(&token_secret, [42; 32])?;
-    let mut config = muros::server::config::Config::default();
+    let mut config = cast::server::config::Config::default();
     config.state.path = root.path().join("state");
     config.build.gc_roots = root.path().join("roots");
     config.database.url = format!(
         "sqlite://{}?mode=rwc",
-        root.path().join("murosd.db").display()
+        root.path().join("castd.db").display()
     );
     config.token.hs256_secret_file = Some(token_secret);
     let state = AppState::connect(config).await?;
@@ -385,11 +385,11 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
     std::fs::write(&forge_token, "forge-token-value-123")?;
     let hook_secret = root.path().join("hook-secret");
     std::fs::write(&hook_secret, SECRET)?;
-    let (murosd_address, murosd_task) = serve(muros::server::api::router(state.clone())).await?;
-    let murosd_url: url::Url = format!("http://{murosd_address}/").parse()?;
+    let (castd_address, castd_task) = serve(cast::server::api::router(state.clone())).await?;
+    let castd_url: url::Url = format!("http://{castd_address}/").parse()?;
     let config = Arc::new(Config {
         listen: "127.0.0.1:0".parse()?,
-        murosd: murosd_url.clone(),
+        castd: castd_url.clone(),
         public_url: Some("https://ci.example/".parse()?),
         token_file: token_file.clone(),
         state_directory: root.path().join("forge-state"),
@@ -401,13 +401,13 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
                 api_endpoint: format!("{origin}api/v1/").parse()?,
                 webhook_secret_file: Some(hook_secret),
                 token_file: Some(forge_token),
-                status_context: "muros".into(),
+                status_context: "cast".into(),
                 job_statuses: true,
             },
         )]),
     });
     Ok(Fixture {
-        murosd: Murosd::new(murosd_url, token_file)?,
+        castd: Castd::new(castd_url, token_file)?,
         _root: root,
         state,
         forge,
@@ -416,7 +416,7 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
         feature,
         fork,
         origin,
-        tasks: vec![forge_task, murosd_task],
+        tasks: vec![forge_task, castd_task],
     })
 }
 
@@ -474,7 +474,7 @@ fn signed(kind: Kind, id: &str, event: &str, body: &[u8], secret: &[u8]) -> Requ
 }
 
 #[tokio::test]
-async fn signed_pushes_become_triggers_that_murosd_verifies() -> Result<()> {
+async fn signed_pushes_become_triggers_that_castd_verifies() -> Result<()> {
     for kind in [Kind::Github, Kind::Gitea] {
         let f = fixture(kind).await?;
         let payload = f.payload("refs/heads/main", &f.head);
@@ -536,7 +536,7 @@ async fn signed_pushes_become_triggers_that_murosd_verifies() -> Result<()> {
             f.push(kind, "nine", "push", &deleted).await?.1["ignored"],
             true
         );
-        while muros::server::triggers::process_one(&f.state).await? {}
+        while cast::server::triggers::process_one(&f.state).await? {}
         assert!(run::Entity::find().count(&f.state.db).await? >= 1);
         let runs = run::Entity::find().all(&f.state.db).await?;
         assert!(runs.iter().all(|run| run.commit == f.head), "{runs:?}");
@@ -556,13 +556,13 @@ async fn feed_events_become_aggregate_and_per_job_statuses() -> Result<()> {
     follower.step(Duration::ZERO).await?;
     assert_eq!(
         f.statuses(),
-        [("muros".into(), "pending".into(), "Build is queued".into())]
+        [("cast".into(), "pending".into(), "Build is queued".into())]
     );
     let append = |parent: &run::Model, kind: &str, fields: Value| {
         let state = f.state.clone();
         let parent = parent.clone();
         let kind = kind.to_owned();
-        async move { muros::server::feed::append(&state, &parent, &kind, data(fields)).await }
+        async move { cast::server::feed::append(&state, &parent, &kind, data(fields)).await }
     };
     append(
         &first,
@@ -606,7 +606,7 @@ async fn feed_events_become_aggregate_and_per_job_statuses() -> Result<()> {
         json!({"job": "deploy", "status": "cancelled", "result": "cancelled", "error": "run cancelled"}),
     )
     .await?;
-    let second = muros::server::database::entities::run::ActiveModel {
+    let second = cast::server::database::entities::run::ActiveModel {
         id: Set("second".into()),
         ..first.clone().into()
     }
@@ -620,31 +620,27 @@ async fn feed_events_become_aggregate_and_per_job_statuses() -> Result<()> {
     assert_eq!(
         statuses[1..],
         [
-            ("muros".into(), "pending".into(), "Build is running".into()),
-            ("muros/test".into(), "pending".into(), "Waiting".into()),
-            ("muros/lint".into(), "pending".into(), "Waiting".into()),
-            ("muros/checks".into(), "pending".into(), "Waiting".into()),
-            ("muros/checks".into(), "pending".into(), "Running".into()),
-            ("muros/checks".into(), "success".into(), "Succeeded".into()),
+            ("cast".into(), "pending".into(), "Build is running".into()),
+            ("cast/test".into(), "pending".into(), "Waiting".into()),
+            ("cast/lint".into(), "pending".into(), "Waiting".into()),
+            ("cast/checks".into(), "pending".into(), "Waiting".into()),
+            ("cast/checks".into(), "pending".into(), "Running".into()),
+            ("cast/checks".into(), "success".into(), "Succeeded".into()),
             (
-                "muros/test".into(),
+                "cast/test".into(),
                 "pending".into(),
                 "Running on remote".into()
             ),
-            ("muros/test".into(), "success".into(), "Succeeded".into()),
+            ("cast/test".into(), "success".into(), "Succeeded".into()),
             (
-                "muros/lint".into(),
+                "cast/lint".into(),
                 "failure".into(),
                 "job exited with code 3".into()
             ),
+            ("cast/deploy".into(), "error".into(), "run cancelled".into()),
+            ("cast".into(), "pending".into(), "Build is queued".into()),
             (
-                "muros/deploy".into(),
-                "error".into(),
-                "run cancelled".into()
-            ),
-            ("muros".into(), "pending".into(), "Build is queued".into()),
-            (
-                "muros".into(),
+                "cast".into(),
                 "success".into(),
                 "All jobs succeeded or were cached".into()
             ),
@@ -674,19 +670,19 @@ async fn an_expired_cursor_resyncs_from_the_runs_and_resumes_at_the_newest_event
     while follower.step(Duration::ZERO).await? > 0 {}
     let before = f.statuses().len();
     for _ in 0..3 {
-        muros::server::feed::append(&f.state, &first, "job.started", Map::new()).await?;
+        cast::server::feed::append(&f.state, &first, "job.started", Map::new()).await?;
     }
     let mut finished = sea_orm::IntoActiveModel::into_active_model(first.clone());
     finished.status = Set("succeeded".into());
     finished.update(&f.state.db).await?;
     tokio::time::sleep(Duration::from_millis(5)).await;
-    muros::server::feed::expire(&f.state, Duration::ZERO).await?;
+    cast::server::feed::expire(&f.state, Duration::ZERO).await?;
     assert_eq!(follower.step(Duration::ZERO).await?, 0);
     let statuses = f.statuses();
     assert_eq!(
         statuses[before..],
         [(
-            "muros".into(),
+            "cast".into(),
             "success".into(),
             "All jobs succeeded or were cached".into()
         )],
@@ -710,14 +706,14 @@ async fn deliveries_retry_server_errors_and_skip_rejected_statuses() -> Result<(
     assert_eq!(f.statuses().len(), 1);
     f.forge.failure.store(422, Ordering::SeqCst);
     f.forge.failures.store(1, Ordering::SeqCst);
-    muros::server::feed::append(
+    cast::server::feed::append(
         &f.state,
         &parent,
         "run.finished",
         data(json!({"status": "cancelled"})),
     )
     .await?;
-    muros::server::feed::append(
+    cast::server::feed::append(
         &f.state,
         &parent,
         "run.finished",
@@ -727,7 +723,7 @@ async fn deliveries_retry_server_errors_and_skip_rejected_statuses() -> Result<(
     follower.step(Duration::ZERO).await?;
     assert_eq!(
         f.statuses()[1..],
-        [("muros".into(), "failure".into(), "Build failed".into())]
+        [("cast".into(), "failure".into(), "Build failed".into())]
     );
     Ok(())
 }
@@ -756,22 +752,21 @@ async fn release_emits_create_releases_and_upload_job_artifacts() -> Result<()> 
     .await?;
     let mut stored = Vec::new();
     for name in ["publish", "dist", "linked"] {
-        let archive = muros::server::ci::artifact_file(&f.state, &parent.id, "publish", name);
+        let archive = cast::server::ci::artifact_file(&f.state, &parent.id, "publish", name);
         std::fs::create_dir_all(archive.parent().unwrap())?;
         std::fs::write(&archive, vec![7u8; 4096])?;
         stored.push(json!({"name": name, "size": 4096}));
     }
     stored[2]["nix_linked"] = json!(["./bin/app"]);
-    let index =
-        muros::server::ci::job_artifacts(&f.state, &parent.id, "publish").join("index.json");
+    let index = cast::server::ci::job_artifacts(&f.state, &parent.id, "publish").join("index.json");
     std::fs::write(index, serde_json::to_vec(&stored)?)?;
     let with_linked = stored.clone();
     stored.pop();
     let mut later = sea_orm::IntoActiveModel::into_active_model(parent.clone());
     later.id = Set("later-run-on-the-same-commit".into());
     let later = later.insert(&f.state.db).await?;
-    muros::server::feed::append(&f.state, &later, "run.created", Map::new()).await?;
-    let emit = |fields: Value| muros::server::feed::append(&f.state, &parent, "emit", data(fields));
+    cast::server::feed::append(&f.state, &later, "run.created", Map::new()).await?;
+    let emit = |fields: Value| cast::server::feed::append(&f.state, &parent, "emit", data(fields));
     emit(
         json!({"job": "publish", "job_id": row.id, "event": "release", "artifacts": stored,
         "data": {"tag": "v1", "body": "notes", "artifacts": true}}),
@@ -804,7 +799,7 @@ async fn release_emits_create_releases_and_upload_job_artifacts() -> Result<()> 
         .one(&f.state.db)
         .await?
         .unwrap();
-    muros::server::feed::append(
+    cast::server::feed::append(
         &f.state,
         &untrusted,
         "emit",
@@ -850,7 +845,7 @@ fn pull_request(f: &Fixture, action: &str, number: u64, head: (&str, &str, &str)
 }
 
 #[tokio::test]
-async fn pull_requests_become_changes_whose_trust_murosd_decides() -> Result<()> {
+async fn pull_requests_become_changes_whose_trust_castd_decides() -> Result<()> {
     for kind in [Kind::Gitea, Kind::Github] {
         let f = fixture(kind).await?;
         let fork = f.fork.clone();
@@ -858,8 +853,8 @@ async fn pull_requests_become_changes_whose_trust_murosd_decides() -> Result<()>
         let (status, body) = f.push(kind, "pr-one", "pull_request", &opened).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         let untrusted = body["run_id"].as_str().unwrap().to_owned();
-        assert!(!muros::server::rules::trusted(&f.state, &untrusted).await?);
-        let event = muros::server::rules::event(&f.state, &untrusted)
+        assert!(!cast::server::rules::trusted(&f.state, &untrusted).await?);
+        let event = cast::server::rules::event(&f.state, &untrusted)
             .await?
             .unwrap();
         let change = event.change.unwrap();
@@ -870,7 +865,7 @@ async fn pull_requests_become_changes_whose_trust_murosd_decides() -> Result<()>
         let same = pull_request(&f, "synchronize", 6, ("feature", &feature, "team"));
         let (_, body) = f.push(kind, "pr-two", "pull_request", &same).await?;
         let trusted = body["run_id"].as_str().unwrap().to_owned();
-        assert!(muros::server::rules::trusted(&f.state, &trusted).await?);
+        assert!(cast::server::rules::trusted(&f.state, &trusted).await?);
         let labelled = pull_request(&f, "labeled", 5, ("patch", &fork, "someone"));
         assert_eq!(
             f.push(kind, "pr-three", "pull_request", &labelled).await?.1["ignored"],
@@ -888,7 +883,7 @@ async fn pull_requests_become_changes_whose_trust_murosd_decides() -> Result<()>
             .one(&f.state.db)
             .await?
             .unwrap();
-        muros::server::feed::append(
+        cast::server::feed::append(
             &f.state,
             &parent,
             "emit",
@@ -996,7 +991,7 @@ async fn hmac_is_checked_on_the_raw_body_before_parsing_and_payload_urls_are_nev
         assert_eq!(queued.repo_url, format!("{}team/project.git", f.origin));
         assert_eq!(run::Entity::find().count(&f.state.db).await?, 0);
         assert_eq!(f.forge.hits.load(Ordering::SeqCst), 0);
-        assert!(muros::server::triggers::process_one(&f.state).await?);
+        assert!(cast::server::triggers::process_one(&f.state).await?);
         assert!(f.forge.hits.load(Ordering::SeqCst) > 0);
         let runs = run::Entity::find().all(&f.state.db).await?;
         assert_eq!(runs.len(), 1);
@@ -1041,8 +1036,8 @@ async fn concurrent_and_repeated_deliveries_of_one_push_queue_one_trigger() -> R
     let (_, redelivered) = f.push(Kind::Github, "redelivery", "push", &payload).await?;
     assert_eq!(redelivered["duplicate"], true);
     assert_eq!(deliveries(&f.state).await?, 1);
-    assert!(muros::server::triggers::process_one(&f.state).await?);
-    assert!(!muros::server::triggers::process_one(&f.state).await?);
+    assert!(cast::server::triggers::process_one(&f.state).await?);
+    assert!(!cast::server::triggers::process_one(&f.state).await?);
     assert_eq!(run::Entity::find().count(&f.state.db).await?, 1);
     Ok(())
 }
@@ -1120,8 +1115,8 @@ async fn body_and_receiver_bounds_apply_before_reading_and_release_after_cancell
             held.push(socket);
         }
     });
-    let murosd = Murosd::new(silent, f.config.token_file.clone())?;
-    let app = router(Hooks::new(f.config.clone(), murosd));
+    let castd = Castd::new(silent, f.config.token_file.clone())?;
+    let app = router(Hooks::new(f.config.clone(), castd));
     for index in 0..8 {
         let app = app.clone();
         let request = push(&format!("held-{index}"), &f.head);
@@ -1156,9 +1151,9 @@ async fn tag_pushes_are_verified_against_remote_tags_under_the_tag_policy() -> R
     let repository = database::find_repo(&f.state.db, "alias", "local-name")
         .await?
         .unwrap();
-    let mut settings = muros::server::rules::settings(&f.state, &repository).await?;
+    let mut settings = cast::server::rules::settings(&f.state, &repository).await?;
     settings.config = json!({"trigger": {"mode": "tag", "branches": ["main"], "tags": ["v*"]}});
-    muros::server::rules::save(&f.state, settings).await?;
+    cast::server::rules::save(&f.state, settings).await?;
     let tag = f.payload("refs/tags/v1", &f.head);
     assert_eq!(f.push(kind, "tag", "push", &tag).await?.1["queued"], true);
     let missing = f.payload("refs/tags/v2", &f.head);
@@ -1166,7 +1161,7 @@ async fn tag_pushes_are_verified_against_remote_tags_under_the_tag_policy() -> R
         f.push(kind, "missing", "push", &missing).await?.1["queued"],
         true
     );
-    while muros::server::triggers::process_one(&f.state).await? {}
+    while cast::server::triggers::process_one(&f.state).await? {}
     let rows = trigger_delivery::Entity::find().all(&f.state.db).await?;
     let mut statuses: Vec<_> = rows
         .iter()
@@ -1180,7 +1175,7 @@ async fn tag_pushes_are_verified_against_remote_tags_under_the_tag_policy() -> R
     let runs = run::Entity::find().all(&f.state.db).await?;
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].commit, f.head);
-    let event = muros::server::rules::event(&f.state, &runs[0].id)
+    let event = cast::server::rules::event(&f.state, &runs[0].id)
         .await?
         .unwrap();
     assert_eq!(event.tag.as_deref(), Some("v1"));
@@ -1194,7 +1189,7 @@ async fn tag_pushes_are_verified_against_remote_tags_under_the_tag_policy() -> R
         true,
         "while it is pending, a repeat is a duplicate"
     );
-    while muros::server::triggers::process_one(&f.state).await? {}
+    while cast::server::triggers::process_one(&f.state).await? {}
     assert_eq!(
         run::Entity::find().count(&f.state.db).await?,
         1,
@@ -1204,7 +1199,7 @@ async fn tag_pushes_are_verified_against_remote_tags_under_the_tag_policy() -> R
 }
 
 #[tokio::test]
-async fn pushes_reach_murosd_only_for_one_enabled_registration_and_a_wanted_ref() -> Result<()> {
+async fn pushes_reach_castd_only_for_one_enabled_registration_and_a_wanted_ref() -> Result<()> {
     let kind = Kind::Github;
     let f = fixture(kind).await?;
     for case in ["unknown", "deleted", "zero", "branch", "notes"] {
@@ -1256,12 +1251,12 @@ async fn pushes_reach_murosd_only_for_one_enabled_registration_and_a_wanted_ref(
 }
 
 fn aggregate(state: &str, description: &str) -> (String, String, String) {
-    ("muros".into(), state.into(), description.into())
+    ("cast".into(), state.into(), description.into())
 }
 
 async fn finish(f: &Fixture, parent: &run::Model, status: &str) -> Result<()> {
     let fields = data(json!({ "status": status }));
-    muros::server::feed::append(&f.state, parent, "run.finished", fields).await?;
+    cast::server::feed::append(&f.state, parent, "run.finished", fields).await?;
     Ok(())
 }
 
@@ -1299,7 +1294,7 @@ async fn statuses_reach_the_configured_api_with_each_forge_credential_scheme() -
             "token"
         };
         for headers in f.forge.headers.lock().unwrap().iter() {
-            assert!(headers["user-agent"].to_str()?.starts_with("muros-forge/"));
+            assert!(headers["user-agent"].to_str()?.starts_with("cast-forge/"));
             assert_eq!(
                 headers["authorization"],
                 format!("{scheme} forge-token-value-123")
@@ -1402,7 +1397,7 @@ async fn rate_limits_pause_delivery_until_the_forge_allows_it() -> Result<()> {
         let f = fixture(kind).await?;
         let parent = f.run().await?;
         finish(&f, &parent, "succeeded").await?;
-        let mut follower = Follower::new(f.config.clone(), f.murosd.clone())?
+        let mut follower = Follower::new(f.config.clone(), f.castd.clone())?
             .with_retry_cap(Duration::from_secs(10));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         let answer = match kind {
@@ -1443,7 +1438,7 @@ async fn a_rate_limit_pause_survives_a_follower_restart() -> Result<()> {
         .push_back(Answer::Code(429, vec![("retry-after", "3".into())]));
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let first =
-        Follower::new(f.config.clone(), f.murosd.clone())?.with_retry_cap(Duration::from_secs(10));
+        Follower::new(f.config.clone(), f.castd.clone())?.with_retry_cap(Duration::from_secs(10));
     let running = tokio::spawn(first.run(stopped));
     tokio::time::timeout(Duration::from_secs(5), async {
         while f.arrivals().is_empty() {
@@ -1455,7 +1450,7 @@ async fn a_rate_limit_pause_survives_a_follower_restart() -> Result<()> {
     stop.send(true)?;
     tokio::time::timeout(Duration::from_secs(2), running).await??;
     let mut second =
-        Follower::new(f.config.clone(), f.murosd.clone())?.with_retry_cap(Duration::from_secs(10));
+        Follower::new(f.config.clone(), f.castd.clone())?.with_retry_cap(Duration::from_secs(10));
     drain(&mut second).await?;
     let arrivals = f.arrivals();
     assert_eq!(arrivals.len(), 2, "one refused and one accepted request");
@@ -1478,7 +1473,7 @@ async fn a_newly_configured_forge_gets_the_current_statuses_once() -> Result<()>
     row.update(&f.state.db).await?;
     let mut unconfigured = (*f.config).clone();
     unconfigured.forges.clear();
-    let mut before = Follower::new(Arc::new(unconfigured), f.murosd.clone())?;
+    let mut before = Follower::new(Arc::new(unconfigured), f.castd.clone())?;
     drain(&mut before).await?;
     assert!(before.cursor() > 0 && f.statuses().is_empty());
     drop(before);
@@ -1527,7 +1522,7 @@ async fn an_expired_cursor_backfills_only_the_newest_run_of_each_commit_once() -
     let mut follower = f.follower()?;
     drain(&mut follower).await?;
     let newer = f.enqueue("release").await?;
-    muros::server::feed::append(&f.state, &newer, "job.started", Map::new()).await?;
+    cast::server::feed::append(&f.state, &newer, "job.started", Map::new()).await?;
     for (parent, created, status) in [(&older, 100, "failed"), (&newer, 200, "succeeded")] {
         let mut row = sea_orm::IntoActiveModel::into_active_model(parent.clone());
         row.created_at = Set(created);
@@ -1535,7 +1530,7 @@ async fn an_expired_cursor_backfills_only_the_newest_run_of_each_commit_once() -
         row.update(&f.state.db).await?;
     }
     tokio::time::sleep(Duration::from_millis(5)).await;
-    muros::server::feed::expire(&f.state, Duration::ZERO).await?;
+    cast::server::feed::expire(&f.state, Duration::ZERO).await?;
     assert_eq!(follower.step(Duration::ZERO).await?, 0);
     assert_eq!(
         f.statuses()[1..],
@@ -1562,7 +1557,7 @@ async fn statuses_follow_the_current_registration_of_a_repository() -> Result<()
         async move { database::add_repo(&state.db, serde_json::from_value(input)?, "test").await }
     };
     let neighbour = register("neighbour", "neighbour").await?;
-    muros::server::pipeline::enqueue(&f.state, &neighbour.id, "main", &f.head).await?;
+    cast::server::pipeline::enqueue(&f.state, &neighbour.id, "main", &f.head).await?;
     let first = f.run().await?;
     let mut follower = f.follower()?;
     drain(&mut follower).await?;
@@ -1587,7 +1582,7 @@ async fn statuses_follow_the_current_registration_of_a_repository() -> Result<()
     assert_eq!(paths().len(), 3, "disabled repositories still report");
     enable(true).await?;
     f.enqueue("release").await?;
-    assert!(muros::server::roots::delete_repo(&f.state, &registered.id).await?);
+    assert!(cast::server::roots::delete_repo(&f.state, &registered.id).await?);
     drain(&mut follower).await?;
     assert_eq!(paths().len(), 3, "deleted repositories do not report");
     register("local-name", "other").await?;
@@ -1604,7 +1599,7 @@ async fn statuses_follow_the_current_registration_of_a_repository() -> Result<()
     let mut unrelated = (*f.config).clone();
     unrelated.state_directory = f.config.state_directory.with_file_name("unrelated-state");
     unrelated.forges.get_mut("local").unwrap().origin = "https://elsewhere.example/".parse()?;
-    let mut unrelated = Follower::new(Arc::new(unrelated), f.murosd.clone())?;
+    let mut unrelated = Follower::new(Arc::new(unrelated), f.castd.clone())?;
     drain(&mut unrelated).await?;
     assert!(unrelated.cursor() > 0);
     assert_eq!(paths().len(), 4, "unmatched remotes are not reported");

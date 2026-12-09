@@ -207,7 +207,7 @@ pub async fn replay_log(
     capture
         .append(
             format!(
-                "[muros: reusing failed result from job {} in run {}]\n",
+                "[cast: reusing failed result from job {} in run {}]\n",
                 source.source_job_id, source.source_run_id
             )
             .into_bytes(),
@@ -232,14 +232,14 @@ pub async fn replay_log(
         Ok(Some(bytes)) => capture.append(bytes).await?,
         _ => {
             capture
-                .append(b"[muros: source log unavailable]\n".to_vec())
+                .append(b"[cast: source log unavailable]\n".to_vec())
                 .await?
         }
     }
     capture
         .append(
             format!(
-                "\n[muros: reused failure: {}]\n",
+                "\n[cast: reused failure: {}]\n",
                 source
                     .source_error
                     .as_deref()

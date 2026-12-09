@@ -158,7 +158,7 @@ impl Cursor {
                     "log was replaced during follow"
                 );
                 if reset.truncated {
-                    eprintln!("muros: stored log is truncated");
+                    eprintln!("cast: stored log is truncated");
                 }
                 self.initialized = true;
                 self.snapshot = Some(Snapshot {

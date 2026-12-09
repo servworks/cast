@@ -407,7 +407,7 @@ pub fn run(job: Job, step: Step, host: Rc<dyn Host>) -> Result<()> {
             logger.group(&name, phase, millis);
             Ok(CallbackReturn::Return)
         });
-        let prelude = Closure::load(ctx, Some("muros step"), PRELUDE.as_bytes())?;
+        let prelude = Closure::load(ctx, Some("cast step"), PRELUDE.as_bytes())?;
         let function = ctx.fetch(&function);
         Ok(ctx.stash(Executor::start(
             ctx,

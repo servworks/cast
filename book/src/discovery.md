@@ -7,13 +7,13 @@ derivations, evaluation fails rather than reporting a successful build.
 Existing saved `attribute` selections are explicit: `attribute = "checks"`
 continues to select only checks with the same relative attribute names. To use
 automatic discovery in repository settings, omit `attribute` or set it to `null`.
-`.muros.lua` still takes precedence over server/UI repository settings. A Lua file
+`.cast.lua` still takes precedence over server/UI repository settings. A Lua file
 starts with no recipes; register a recipe to opt into discovery there.
 
 ```lua
-local muros = require("muros")
-muros.discovery = { "packages", "checks", "hydraJobs" }
-muros.recipe { name = "build" }
+local cast = require("cast")
+cast.discovery = { "packages", "checks", "hydraJobs" }
+cast.recipe { name = "build" }
 ```
 
 `discovery` is a nonempty list of distinct recognized roots:
@@ -54,7 +54,7 @@ enabled for that test; cross-compilation does not require an emulated ARM worker
 ## Evaluation history
 
 ```sh
-muros run manifests RUN_ID
+cast run manifests RUN_ID
 ```
 
 `GET /api/v1/runs/RUN_ID/manifests` returns evaluation snapshots, newest first.
@@ -69,7 +69,7 @@ alias identities and execution-verified builder candidates with blocking reasons
 Required feature labels remain operator declarations. Lock
 contents are not exposed: digests identify committed input locks without leaking
 credential-bearing URLs. Missing locks are recorded as null. When the repository
-commits no lock, or its lock misses inputs, muros locks those inputs to the newest
+commits no lock, or its lock misses inputs, cast locks those inputs to the newest
 revision their `flake.nix` URL names while planning the run, without writing to
 the repository. That lock is stored with the run, so every evaluation of the run
 and every restart use the same revisions, and the manifest records only its

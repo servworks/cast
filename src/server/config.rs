@@ -36,8 +36,8 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Jobs {
-    /// `muros-step` executables for worker systems other than murosd's own.
-    pub muros_step: std::collections::BTreeMap<String, PathBuf>,
+    /// `cast-step` executables for worker systems other than castd's own.
+    pub cast_step: std::collections::BTreeMap<String, PathBuf>,
 }
 
 impl Default for Config {
@@ -180,7 +180,7 @@ pub struct Database {
 impl Default for Database {
     fn default() -> Self {
         Self {
-            url: "sqlite:///var/lib/murosd/server.db?mode=rwc".into(),
+            url: "sqlite:///var/lib/castd/server.db?mode=rwc".into(),
         }
     }
 }
@@ -193,7 +193,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            path: "/var/lib/murosd".into(),
+            path: "/var/lib/castd".into(),
         }
     }
 }
@@ -251,14 +251,14 @@ pub struct Build {
 impl Default for Build {
     fn default() -> Self {
         Self {
-            gc_roots: "/nix/var/nix/gcroots/per-user/muros".into(),
+            gc_roots: "/nix/var/nix/gcroots/per-user/cast".into(),
             max_concurrent: 8,
             timeout: Duration::from_secs(10800),
             max_silent_time: Duration::from_secs(1200),
             log_cap: "64MiB".into(),
             cancel_running: false,
             ssh_key_file: None,
-            ssh_key_runtime_dir: "/run/murosd".into(),
+            ssh_key_runtime_dir: "/run/castd".into(),
             extra_substituters: vec![],
             probe_expression: None,
             probe_timeout: Duration::from_secs(300),
@@ -289,12 +289,12 @@ impl Default for Polling {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Publish {
-    pub attic_endpoint: Option<Url>,
+    pub bank_endpoint: Option<Url>,
     pub direct_endpoint: Option<Url>,
     pub pin_endpoint: Option<Url>,
     pub upstream: Url,
     pub default_cache: String,
-    pub attic_token_file: Option<PathBuf>,
+    pub bank_token_file: Option<PathBuf>,
     pub pin_token_file: Option<PathBuf>,
     pub max_attempts: i32,
     pub concurrency: usize,
@@ -302,12 +302,12 @@ pub struct Publish {
 impl Default for Publish {
     fn default() -> Self {
         Self {
-            attic_endpoint: None,
+            bank_endpoint: None,
             direct_endpoint: None,
             pin_endpoint: None,
             upstream: Url::parse("https://cache.nixos.org/").unwrap(),
             default_cache: "packages".into(),
-            attic_token_file: None,
+            bank_token_file: None,
             pin_token_file: None,
             max_attempts: 10,
             concurrency: 4,
@@ -386,14 +386,14 @@ impl Config {
             self.retention.interval >= Duration::from_secs(60),
             "retention.interval must be at least one minute"
         );
-        if self.publish.attic_endpoint.is_some() && self.publish.direct_endpoint.is_none() {
+        if self.publish.bank_endpoint.is_some() && self.publish.direct_endpoint.is_none() {
             tracing::warn!(
-                "publish.attic-endpoint is set without publish.direct-endpoint; NARs over 95 MB will fail to publish"
+                "publish.bank-endpoint is set without publish.direct-endpoint; NARs over 95 MB will fail to publish"
             );
         }
         ensure!(
             self.forges.is_none(),
-            "[forges.*] moved to muros-forge; configure webhooks and statuses there"
+            "[forges.*] moved to cast-forge; configure webhooks and statuses there"
         );
         ensure!(self.state.path.is_absolute(), "state.path must be absolute");
         ensure!(
@@ -541,7 +541,7 @@ impl Config {
         crate::server::core::publish::validate_cache_name(&self.publish.default_cache)?;
         for url in [&self.api_endpoint, &self.publish.upstream]
             .into_iter()
-            .chain(self.publish.attic_endpoint.iter())
+            .chain(self.publish.bank_endpoint.iter())
             .chain(self.publish.direct_endpoint.iter())
             .chain(self.publish.pin_endpoint.iter())
         {
@@ -562,7 +562,7 @@ impl Config {
             .token
             .hs256_secret_file
             .iter()
-            .chain(self.publish.attic_token_file.iter())
+            .chain(self.publish.bank_token_file.iter())
             .chain(self.publish.pin_token_file.iter())
             .chain(self.auth.oidc.iter().map(|oidc| &oidc.client_secret_file))
             .chain(self.build.ssh_key_file.iter())
@@ -577,12 +577,11 @@ impl Config {
             self.artifacts.max_bytes()? >= 1024 && self.artifacts.max_run_bytes()? >= 1024,
             "artifact limits must be at least 1 KiB"
         );
-        for (system, path) in &self.jobs.muros_step {
-            crate::server::core::builder::validate_word(system)
-                .context("jobs.muros-step system")?;
+        for (system, path) in &self.jobs.cast_step {
+            crate::server::core::builder::validate_word(system).context("jobs.cast-step system")?;
             ensure!(
-                path.starts_with("/nix/store/") && path.ends_with("bin/muros"),
-                "jobs.muros-step.{system} must be a Nix store path ending in bin/muros"
+                path.starts_with("/nix/store/") && path.ends_with("bin/cast"),
+                "jobs.cast-step.{system} must be a Nix store path ending in bin/cast"
             );
         }
         Ok(())
@@ -665,15 +664,15 @@ mod tests {
     #[test]
     fn job_step_paths_name_a_system_and_a_store_executable() -> Result<()> {
         let config: Config = toml::from_str(
-            "[jobs.muros-step]\naarch64-linux = '/nix/store/abc-muros-static/bin/muros'",
+            "[jobs.cast-step]\naarch64-linux = '/nix/store/abc-cast-static/bin/cast'",
         )?;
         config.validate()?;
         for bad in [
-            "aarch64-linux = '/usr/bin/muros'",
-            "aarch64-linux = '/nix/store/abc-muros/bin/murosd'",
-            "'bad system' = '/nix/store/abc-muros/bin/muros'",
+            "aarch64-linux = '/usr/bin/cast'",
+            "aarch64-linux = '/nix/store/abc-cast/bin/castd'",
+            "'bad system' = '/nix/store/abc-cast/bin/cast'",
         ] {
-            let config: Config = toml::from_str(&format!("[jobs.muros-step]\n{bad}"))?;
+            let config: Config = toml::from_str(&format!("[jobs.cast-step]\n{bad}"))?;
             assert!(config.validate().is_err(), "{bad}");
         }
         Ok(())
@@ -730,7 +729,7 @@ mod tests {
         let mut config = Config::default();
         config.auth.oidc = Some(Oidc {
             issuer: "https://id.example".into(),
-            client_id: "muros".into(),
+            client_id: "cast".into(),
             client_secret_file: "/run/secret".into(),
             admin_claim: "build_role".into(),
             admin_value: "admin".into(),

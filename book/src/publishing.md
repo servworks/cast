@@ -1,22 +1,22 @@
 # Publishing and retention
 
-Set `publish.attic-endpoint` and `publish.attic-token-file` to enable uploads.
+Set `publish.bank-endpoint` and `publish.bank-token-file` to enable uploads.
 Large NAR uploads use `publish.direct-endpoint` to bypass restrictive proxies.
 Tokens must authorize the intended caches. Pins use a separate runtime token
-and the deployment's companion pin service, not an upstream atticd feature.
+and the deployment's companion pin service, not an upstream bankd feature.
 
 ```toml
 [publish]
-attic-endpoint = "https://cache.example.org/"
+bank-endpoint = "https://cache.example.org/"
 direct-endpoint = "https://cache-direct.example.org/"
 pin-endpoint = "https://cache.example.org/"
-attic-token-file = "/run/credentials/murosd.service/attic-token"
-pin-token-file = "/run/credentials/murosd.service/pin-token"
+bank-token-file = "/run/credentials/castd.service/bank-token"
+pin-token-file = "/run/credentials/castd.service/pin-token"
 upstream = "https://cache.nixos.org"
 default-cache = "packages"
 ```
 
-Repository overrides come from the evaluated commit's optional root `.muros.lua`.
+Repository overrides come from the evaluated commit's optional root `.cast.lua`.
 It is bounded and cannot be a symlink. Without it, a root `flake.nix` builds
 `packages` and `checks`, uses the server's default cache and does not pin outputs.
 See [configuration](configuration.md) for an override example.
@@ -24,9 +24,9 @@ Cache rules and pin exclusions match the final attribute name; rules preserve
 array order and stop at the first match. Default-branch outputs alone are eligible
 for pins. Pin names and exclusions are selected from the repository config.
 
-Muros streams closure metadata/NARs and uploads only what the upstream cache
-lacks. Consumers need both attic and the upstream substituter. Upstream-only
-outputs cannot be pinned by a pin service that requires attic-local paths;
+Cast streams closure metadata/NARs and uploads only what the upstream cache
+lacks. Consumers need both bank and the upstream substituter. Upstream-only
+outputs cannot be pinned by a pin service that requires bank-local paths;
 exclude them with `cache.no_pin`, rather than uploading the upstream closure
 solely to satisfy a pin request.
 
@@ -57,14 +57,14 @@ publications for the same job, or for the same pin name, never run together.
 
 A pin belongs to the first repository that publishes it. A publication from any
 other repository fails permanently with `pin NAME is owned by OWNER/REPO`, so
-one repository's `.muros.lua` or admin cannot repoint another's deployment pin.
+one repository's `.cast.lua` or admin cannot repoint another's deployment pin.
 Ownership is seeded from existing pins at startup. Global administrators manage
-it with `murosadm pin list`, `murosadm pin release NAME` and
-`murosadm pin transfer NAME OWNER/REPO`, or through `GET /api/v1/pins`,
+it with `castadm pin list`, `castadm pin release NAME` and
+`castadm pin transfer NAME OWNER/REPO`, or through `GET /api/v1/pins`,
 `DELETE /api/v1/pins/{key}` and `POST /api/v1/pins/{key}/transfer`.
 
 A repository may publish only to `publish.default-cache` until a global
-administrator allows more with `muros repo caches OWNER/NAME CACHE…` or
+administrator allows more with `cast repo caches OWNER/NAME CACHE…` or
 `PUT /api/v1/repos/{owner}/{name}/caches`. Evaluation logs warn about
 configured caches outside the list, and publishing to one fails permanently.
 `GET` on the same path reports the caches and whether they are the default.

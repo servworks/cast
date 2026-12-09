@@ -162,7 +162,7 @@ pub async fn record(
     } else {
         None
     };
-    let disallowed = if state.config.publish.attic_endpoint.is_some() {
+    let disallowed = if state.config.publish.bank_endpoint.is_some() {
         crate::server::publishing::disallowed_caches(state, &parent.repo_id, config).await?
     } else {
         Vec::new()

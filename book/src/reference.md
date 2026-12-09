@@ -2,58 +2,58 @@
 
 ## CLI
 
-`muros --help` and subcommand `--help` describe current arguments. Configuration
-defaults to `$XDG_CONFIG_HOME/muros/config.toml`, falling back to
-`~/.config/muros/config.toml`. Use `--config`/`MUROS_CONFIG` to select another file
+`cast --help` and subcommand `--help` describe current arguments. Configuration
+defaults to `$XDG_CONFIG_HOME/cast/config.toml`, falling back to
+`~/.config/cast/config.toml`. Use `--config`/`CAST_CONFIG` to select another file
 or `--server NAME` to override the default server. Credential writes are atomic
 and mode 0600. Login without a token permits anonymous reads.
 
 ```text
-muros login NAME URL [TOKEN|-] [--insecure-http]   # no token: MUROS_TOKEN, else a hidden prompt
-muros use NAME
-muros health
-muros repo add URL [--owner OWNER] [--name NAME] [--branch main]
+cast login NAME URL [TOKEN|-] [--insecure-http]   # no token: CAST_TOKEN, else a hidden prompt
+cast use NAME
+cast health
+cast repo add URL [--owner OWNER] [--name NAME] [--branch main]
   [--interval 60s] [--credentials-ref NAME]
-muros repo list|enable OWNER/NAME|disable OWNER/NAME|remove OWNER/NAME
-muros repo run OWNER/NAME [--input NAME=VALUE]...
-muros repo caches OWNER/NAME [CACHE...]
-muros exec JOB [--event push|tag|manual|schedule] [--tag TAG]
+cast repo list|enable OWNER/NAME|disable OWNER/NAME|remove OWNER/NAME
+cast repo run OWNER/NAME [--input NAME=VALUE]...
+cast repo caches OWNER/NAME [CACHE...]
+cast exec JOB [--event push|tag|manual|schedule] [--tag TAG]
   [--input NAME=VALUE]... [--secret NAME=VALUE|NAME=@FILE]... [--only] [--no-sandbox]
-muros secret set NAME [--repo OWNER/NAME] [--ref PATTERN]...   (value on stdin)
-muros secret list|rm NAME [--repo OWNER/NAME]
-muros builder policy NAME [--trusted] [--label LABEL]... [--slots N]
-muros builder probe-jobs NAME
-muros run list [OWNER/NAME] [--branch BRANCH] [--all]
-muros run show|watch|restart|cancel RUN_ID
-muros run manifests RUN_ID
-muros artifact list JOB_ID
-muros artifact get JOB_ID NAME [--output FILE]
-muros job restart JOB_ID
-muros job attempts JOB_ID
-muros job observations ATTEMPT_ID [--after SEQUENCE] [--limit 1000]
-muros log JOB_ID [--follow]
-muros log RUN_ID --eval [--follow]
-muros builder list|check NAME|hostkey NAME|remove NAME
-muros builder inspect NAME
-muros builder capabilities NAME
-muros builder probe NAME --system SYSTEM [--emulated-on NATIVE_SYSTEM] [--no-wait]
-muros builder cancel-probe NAME --system SYSTEM
-muros builder add NAME --address HOST[:PORT] [--user nix-ssh] [--jobs 4]
+cast secret set NAME [--repo OWNER/NAME] [--ref PATTERN]...   (value on stdin)
+cast secret list|rm NAME [--repo OWNER/NAME]
+cast builder policy NAME [--trusted] [--label LABEL]... [--slots N]
+cast builder probe-jobs NAME
+cast run list [OWNER/NAME] [--branch BRANCH] [--all]
+cast run show|watch|restart|cancel RUN_ID
+cast run manifests RUN_ID
+cast artifact list JOB_ID
+cast artifact get JOB_ID NAME [--output FILE]
+cast job restart JOB_ID
+cast job attempts JOB_ID
+cast job observations ATTEMPT_ID [--after SEQUENCE] [--limit 1000]
+cast log JOB_ID [--follow]
+cast log RUN_ID --eval [--follow]
+cast builder list|check NAME|hostkey NAME|remove NAME
+cast builder inspect NAME
+cast builder capabilities NAME
+cast builder probe NAME --system SYSTEM [--emulated-on NATIVE_SYSTEM] [--no-wait]
+cast builder cancel-probe NAME --system SYSTEM
+cast builder add NAME --address HOST[:PORT] [--user nix-ssh] [--jobs 4]
   [--speed 1] [--systems SYSTEM,...] [--features FEATURE,...]
   [--host-key 'ALGORITHM BASE64'] [--enabled]
-muros system list
-muros system set SYSTEM BUILDER
-murosadm -f CONFIG make-token --sub SUBJECT [--validity 1y] [--name NAME]
+cast system list
+cast system set SYSTEM BUILDER
+castadm -f CONFIG make-token --sub SUBJECT [--validity 1y] [--name NAME]
   [--read PATTERN] [--control PATTERN] [--admin PATTERN]
-murosadm -f CONFIG integration add NAME --repos PATTERN... [--scope trigger,feed,register]
-murosadm -f CONFIG secret set NAME [--repo OWNER/NAME] [--ref PATTERN]... < VALUE
-murosadm -f CONFIG secret list [--repo OWNER/NAME]
-murosadm -f CONFIG secret rm NAME [--repo OWNER/NAME]
-murosadm -f CONFIG gc [--dry-run]
-murosadm -f CONFIG db migrate
-murosadm -f CONFIG check-builders
-murosadm -f CONFIG check-recipes [WORKTREE] [--branch B] [--default-branch B] [--repo OWNER/NAME]
-murosadm -f CONFIG import-state STATE_DIR [--dry-run]
+castadm -f CONFIG integration add NAME --repos PATTERN... [--scope trigger,feed,register]
+castadm -f CONFIG secret set NAME [--repo OWNER/NAME] [--ref PATTERN]... < VALUE
+castadm -f CONFIG secret list [--repo OWNER/NAME]
+castadm -f CONFIG secret rm NAME [--repo OWNER/NAME]
+castadm -f CONFIG gc [--dry-run]
+castadm -f CONFIG db migrate
+castadm -f CONFIG check-builders
+castadm -f CONFIG check-recipes [WORKTREE] [--branch B] [--default-branch B] [--repo OWNER/NAME]
+castadm -f CONFIG import-state STATE_DIR [--dry-run]
 ```
 
 These are compact synopsis alternatives, not literal pipe-separated commands.
@@ -106,7 +106,7 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/jobs/{id}/log/stream`, `/runs/{id}/log/stream` | GET SSE build/evaluation logs |
 | `/jobs/{id}/artifacts` | GET a CI job's artifacts: `name`, `size`, `files` and `nix_linked` paths |
 | `/jobs/{id}/artifacts/{name}` | GET one artifact as a tar archive |
-| `/repos/{owner}/{name}/dispatch` | POST start a default-branch run with `muros.input` values (control) |
+| `/repos/{owner}/{name}/dispatch` | POST start a default-branch run with `cast.input` values (control) |
 | `/repos/{owner}/{name}/triggers` | POST a push or tag hint from an [integration](integrations.md) (control) |
 | `/repos/{owner}/{name}/caches` | GET, PUT the caches a repository may publish to (default: `publish.default-cache`); DELETE resets to the default (admin) |
 | `/pins`, `/pins/{key}`, `/pins/{key}/transfer` | GET pin owners, DELETE, POST transfer (admin) |
@@ -190,7 +190,7 @@ hook capacity. Do not interpret HTTP health as a successful remote build.
   reason is in `error`) or `interrupted`; `status` is the stored state, such as
   `succeeded`, `unneeded` or `cached`. A cancelled or superseded run announces
   each job and recipe it stopped, CI jobs as `cancelled`.
-- `emit` events come from [`step.emit`](recipes.md#run-functions). Muros
+- `emit` events come from [`step.emit`](recipes.md#run-functions). Cast
   doesn't interpret them; an integration acts on the kinds it knows.
   `artifacts` lists the job's stored artifacts (`name`, `size`, `files`,
   `nix_linked`, and `url`, which downloads it with a token that can read the

@@ -36,7 +36,7 @@ pub struct Instance {
 }
 
 fn context() -> String {
-    "muros".into()
+    "cast".into()
 }
 
 fn enabled() -> bool {
@@ -47,7 +47,7 @@ fn enabled() -> bool {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
-    pub murosd: Url,
+    pub castd: Url,
     pub public_url: Option<Url>,
     pub token_file: PathBuf,
     pub state_directory: PathBuf,
@@ -144,13 +144,13 @@ impl Config {
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let config: Self = toml::from_str(&text).context("invalid muros-forge configuration")?;
+        let config: Self = toml::from_str(&text).context("invalid cast-forge configuration")?;
         config.validate()?;
         Ok(config)
     }
 
     pub fn validate(&self) -> Result<()> {
-        validate_endpoint(&self.murosd)?;
+        validate_endpoint(&self.castd)?;
         if let Some(url) = &self.public_url {
             validate_endpoint(url)?;
         }
@@ -172,7 +172,7 @@ impl Config {
     }
 
     pub fn public_url(&self) -> &Url {
-        self.public_url.as_ref().unwrap_or(&self.murosd)
+        self.public_url.as_ref().unwrap_or(&self.castd)
     }
 }
 
