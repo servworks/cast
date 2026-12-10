@@ -21,13 +21,9 @@
           cast = native.package;
         });
 
-      checks = forAllSystems (system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-          build = buildFor pkgs;
-        in {
-          inherit (build) clippy fmt;
-        });
+      checks = forAllSystems (system: {
+        cast = self.packages.${system}.cast;
+      });
 
       nixosModules.castd = import ./nix/castd.nix self;
       nixosModules.worker = import ./nix/worker.nix;

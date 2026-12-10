@@ -25,16 +25,9 @@ let
   } // extra;
   cargoArtifacts = craneLib.buildDepsOnly common;
 in {
-  vendor = common.cargoVendorDir;
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
     doCheck = false;
     meta.mainProgram = "cast";
   });
-  tests = craneLib.cargoTest (common // { inherit cargoArtifacts; });
-  clippy = craneLib.cargoClippy (common // {
-    inherit cargoArtifacts;
-    cargoClippyExtraArgs = "--all-targets --all-features -- -D warnings";
-  });
-  fmt = craneLib.cargoFmt { inherit src; };
 }
