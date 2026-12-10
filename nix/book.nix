@@ -1,7 +1,7 @@
 { pkgs, root ? ./.. }:
 pkgs.stdenvNoCC.mkDerivation {
   pname = "cast-book";
-  version = "0.1.5";
+  version = "0.1.6";
   src = pkgs.lib.fileset.toSource {
     inherit root;
     fileset = pkgs.lib.fileset.unions [
