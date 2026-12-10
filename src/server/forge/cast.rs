@@ -29,7 +29,7 @@ pub enum Page {
 }
 
 #[derive(Clone)]
-pub struct Castd {
+pub struct Cast {
     base: Url,
     token_file: PathBuf,
     client: reqwest::Client,
@@ -47,7 +47,7 @@ pub async fn bounded(mut response: reqwest::Response, limit: usize) -> Result<Ve
     Ok(body)
 }
 
-impl Castd {
+impl Cast {
     pub fn new(base: Url, token_file: PathBuf) -> Result<Self> {
         Ok(Self {
             base,
@@ -80,13 +80,13 @@ impl Castd {
     }
 
     async fn json(&self, request: reqwest::RequestBuilder) -> Result<(u16, Value)> {
-        let response = request.send().await.context("contacting castd")?;
+        let response = request.send().await.context("contacting cast")?;
         let status = response.status().as_u16();
         let body = bounded(response, BODY_LIMIT).await?;
         let value = if body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(&body).context("castd returned invalid JSON")?
+            serde_json::from_slice(&body).context("cast returned invalid JSON")?
         };
         Ok((status, value))
     }

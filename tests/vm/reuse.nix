@@ -51,17 +51,17 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.castd = {
+      services.cast = {
         enable = true; inherit package; database.createLocally = true;
         credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
-          build = { max-concurrent = 1; max-silent-time = "5s"; log-cap = "4KiB"; ssh-key-file = "/run/credentials/castd.service/builder-key"; post-build = [ [ "${record}" ] ]; };
-          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
+          build = { max-concurrent = 1; max-silent-time = "5s"; log-cap = "4KiB"; ssh-key-file = "/run/credentials/cast.service/builder-key"; post-build = [ [ "${record}" ] ]; };
+          token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
         };
       };
-      systemd.tmpfiles.rules = [ "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901" "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}" ];
+      systemd.tmpfiles.rules = [ "f /var/lib/cast-token 0600 cast cast - 01234567890123456789012345678901" "C /var/lib/cast-ssh 0600 cast cast - ${keys.snakeOilPrivateKey}" ];
       nix.settings.substituters = pkgs.lib.mkForce [ ];
       environment.systemPackages = [ package pkgs.jq ];
       virtualisation.memorySize = 1536;
@@ -73,10 +73,10 @@ in pkgs.testers.runNixOSTest {
     start_all()
     builder.wait_for_unit("git-fixture.service")
     builder.wait_for_unit("sshd.service")
-    server.wait_for_unit("castd.service")
-    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n[database]\\nurl = "postgresql:///castd?host=/run/postgresql&user=castd"\\n' > /var/lib/castd/adm.toml""")
-    token = server.succeed("sudo -u castd cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
+    server.wait_for_unit("cast.service")
+    server.succeed("install -o cast -g cast -m 600 /var/lib/cast-token /var/lib/cast/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/cast/test-key"\\n[database]\\nurl = "postgresql:///cast?host=/run/postgresql&user=cast"\\n' > /var/lib/cast/adm.toml""")
+    token = server.succeed("sudo -u cast cast admin -f /var/lib/cast/adm.toml make-token --sub test --admin '*/*'").strip()
 
     def api(method, path, body=None):
         server.succeed("printf %s " + shlex.quote(json.dumps(body)) + " > /tmp/request.json")
@@ -121,9 +121,9 @@ in pkgs.testers.runNixOSTest {
         server.succeed(f"curl -fsSN --max-time 10 http://127.0.0.1:8090/api/v1/jobs/{replay['id']}/log/stream | grep 'event: done'")
         reused.append((parent, cached, replay))
     assert server.succeed("find /nix/var/nix/gcroots/per-user/cast/latest -type l -printf '%l\\n'") == original_roots
-    server.succeed("! grep zfail /var/lib/castd/post-builds")
-    server.succeed("systemctl kill --kill-whom=all --signal=KILL castd.service")
-    server.wait_until_succeeds("systemctl is-active castd.service", timeout=30)
+    server.succeed("! grep zfail /var/lib/cast/post-builds")
+    server.succeed("systemctl kill --kill-whom=all --signal=KILL cast.service")
+    server.wait_until_succeeds("systemctl is-active cast.service", timeout=30)
     server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/health", timeout=15)
     parent, sibling, replay = reused[0]
     assert next(j for j in api("GET", f"runs/{parent['id']}/jobs") if j["id"] == replay["id"]) == replay
@@ -134,7 +134,7 @@ in pkgs.testers.runNixOSTest {
     assert retried["attempts"] == 1 and retried["reused_from"] is None, retried
     assert "reusing failed result" not in captured(retried)
     assert "deterministic-failure-body" in captured(retried)
-    server.succeed(f"sudo -u postgres psql -tA castd -c \"SELECT reuse_failures FROM run_policy WHERE id='{parent['id']}'\" | grep '^f$'")
+    server.succeed(f"sudo -u postgres psql -tA cast -c \"SELECT reuse_failures FROM run_policy WHERE id='{parent['id']}'\" | grep '^f$'")
     api("POST", f"runs/{main['id']}/restart")
     _, _, restarted = completed("main")
     assert restarted["id"] != failed["id"] and restarted["attempts"] == 1 and restarted["reused_from"] is None, restarted
@@ -147,7 +147,7 @@ in pkgs.testers.runNixOSTest {
     revision, _, changed = completed("feature/revision")
     assert revision["tree_hash"] == main["tree_hash"] and changed["drv_path"] != failed["drv_path"], (revision, changed)
     assert changed["attempts"] == 1 and changed["reused_from"] is None, changed
-    server.succeed("! grep zfail /var/lib/castd/post-builds")
+    server.succeed("! grep zfail /var/lib/cast/post-builds")
     server.succeed("printf 'recovered\\n' > /tmp/cast-reuse-fail")
     imported = server.succeed("nix-store --add-fixed sha256 /tmp/cast-reuse-fail").strip()
     assert imported == failed["outputs"]["out"], (imported, failed)
@@ -157,8 +157,8 @@ in pkgs.testers.runNixOSTest {
     _, _, available = completed("feature/available", "succeeded")
     assert available["status"] == "cached" and available["reused_from"] is None and available["builder"] is None, available
     assert available["outputs"] == [imported] and len(available["publications"]) == 1, available
-    server.succeed("grep zfail /var/lib/castd/post-builds; test ! -s /var/lib/castd/machines")
-    server.succeed("test -z \"$(find /var/lib/castd/gcroots /nix/var/nix/gcroots/per-user/cast/runs /nix/var/nix/gcroots/per-user/cast/publish -type l)\"")
+    server.succeed("grep zfail /var/lib/cast/post-builds; test ! -s /var/lib/cast/machines")
+    server.succeed("test -z \"$(find /var/lib/cast/gcroots /nix/var/nix/gcroots/per-user/cast/runs /nix/var/nix/gcroots/per-user/cast/publish -type l)\"")
 
     machine["enabled"] = True
     api("POST", "builders", machine)

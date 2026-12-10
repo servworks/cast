@@ -83,7 +83,7 @@ in pkgs.testers.runNixOSTest {
         };
       };
     };
-    services.castd = {
+    services.cast = {
       enable = true;
       inherit package;
       database.createLocally = true;
@@ -95,13 +95,13 @@ in pkgs.testers.runNixOSTest {
         auth.oidc = {
           issuer = "https://id.cast.test/oauth2/openid/cast";
           client-id = "cast";
-          client-secret-file = "/run/credentials/castd.service/oidc";
+          client-secret-file = "/run/credentials/cast.service/oidc";
           admin-claim = "build_role";
           admin-value = "admin";
         };
       };
     };
-    systemd.services.castd.environment.SSL_CERT_FILE = "${certs}/ca.pem";
+    systemd.services.cast.environment.SSL_CERT_FILE = "${certs}/ca.pem";
     systemd.tmpfiles.rules = [ "C /run/cast-test-client-secret 0400 root root - ${clientSecret}" ];
     services.nginx = {
       enable = true;
@@ -124,7 +124,7 @@ in pkgs.testers.runNixOSTest {
     in ''
       start_all()
       server.wait_for_unit("kanidm.service")
-      server.wait_for_unit("castd.service")
+      server.wait_for_unit("cast.service")
       server.wait_for_unit("nginx.service")
       server.wait_until_succeeds("curl -fsS https://id.cast.test/oauth2/openid/cast/.well-known/openid-configuration")
       server.succeed("curl -fsS https://build.cast.test/health")
@@ -132,11 +132,11 @@ in pkgs.testers.runNixOSTest {
       server.fail("curl -fsS https://wrong.cast.test/")
 
       with subtest("Cast rejects an untrusted issuer certificate"):
-          server.succeed("mkdir -p /run/systemd/system/castd.service.d /tmp/empty-ca")
-          server.succeed("printf '[Service]\\nEnvironment=SSL_CERT_FILE=${certs}/unrelated.pem\\nEnvironment=SSL_CERT_DIR=/tmp/empty-ca\\n' > /run/systemd/system/castd.service.d/ca-test.conf")
-          server.succeed("systemctl daemon-reload; systemctl restart castd")
+          server.succeed("mkdir -p /run/systemd/system/cast.service.d /tmp/empty-ca")
+          server.succeed("printf '[Service]\\nEnvironment=SSL_CERT_FILE=${certs}/unrelated.pem\\nEnvironment=SSL_CERT_DIR=/tmp/empty-ca\\n' > /run/systemd/system/cast.service.d/ca-test.conf")
+          server.succeed("systemctl daemon-reload; systemctl restart cast")
           server.succeed("test $(curl -sS -o /tmp/untrusted-body -w '%{http_code}' https://build.cast.test/auth/login) = 503")
-          server.succeed("rm /run/systemd/system/castd.service.d/ca-test.conf; systemctl daemon-reload; systemctl restart castd")
+          server.succeed("rm /run/systemd/system/cast.service.d/ca-test.conf; systemctl daemon-reload; systemctl restart cast")
           server.succeed("test $(curl -sS -o /dev/null -w '%{http_code}' https://build.cast.test/auth/login) = 303")
 
       for person in ["alice", "bob", "denied"]:
@@ -148,7 +148,7 @@ in pkgs.testers.runNixOSTest {
           server.succeed("${browser}", timeout=240)
       finally:
           server.copy_from_machine("/tmp/kanidm-captures")
-      server.succeed("sudo -u postgres psql castd -tAc 'SELECT count(*) FROM web_session' | grep '^0$'")
+      server.succeed("sudo -u postgres psql cast -tAc 'SELECT count(*) FROM web_session' | grep '^0$'")
       print("CAST_KANIDM_OIDC_OK")
     '';
 }

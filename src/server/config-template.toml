@@ -4,10 +4,10 @@ allowed-hosts = ["build.bresilla.com"]
 
 [database]
 # SQLite or PostgreSQL connection URL.
-url = "sqlite:///var/lib/castd/server.db?mode=rwc"
+url = "sqlite:///var/lib/cast/server.db?mode=rwc"
 
 [state]
-path = "/var/lib/castd"
+path = "/var/lib/cast"
 
 [eval]
 workers = 4
@@ -33,8 +33,8 @@ timeout = "3h"
 max-silent-time = "20m"
 log-cap = "64MiB"
 cancel-running = false
-# ssh-key-file = "/run/credentials/castd.service/builder-key"
-ssh-key-runtime-dir = "/run/castd" # private copy for the Nix daemon's SSH client
+# ssh-key-file = "/run/credentials/cast.service/builder-key"
+ssh-key-runtime-dir = "/run/cast" # private copy for the Nix daemon's SSH client
 extra-substituters = []
 post-build = [] # argv arrays, executed after publishing
 # shutdown-grace = "0s" # wait this long for running builds before stopping; keep below TimeoutStopSec
@@ -53,12 +53,12 @@ post-build = [] # argv arrays, executed after publishing
 # max-run-size = "10GiB" # all artifacts of one run
 
 [jobs.cast-step]
-# CI jobs run only on workers whose native system has a cast-step; castd's own
-# system uses the one installed next to castd. Build others from the same cast.
+# CI jobs run only on workers whose native system has a cast-step; cast's own
+# system uses the one installed next to cast. Build others from the same cast.
 # aarch64-linux = "/nix/store/...-cast-static/bin/cast"
 
 [secrets]
-# key-file = "/run/credentials/castd.service/secrets-key" # 32 bytes, hex or base64; enables job secrets
+# key-file = "/run/credentials/cast.service/secrets-key" # 32 bytes, hex or base64; enables job secrets
 
 [ui]
 # public-infrastructure = true # false hides builder addresses, users, errors and repository credentials refs from anonymous users
@@ -77,15 +77,15 @@ direct-endpoint = "http://10.231.1.2:8080"
 # pin-endpoint = "https://cache.example.org" # companion /-/pins API; defaults to bank-endpoint
 upstream = "https://cache.nixos.org"
 default-cache = "packages"
-# bank-token-file = "/run/credentials/castd.service/bank-token"
-# pin-token-file = "/run/credentials/castd.service/pin-token"
+# bank-token-file = "/run/credentials/cast.service/bank-token"
+# pin-token-file = "/run/credentials/cast.service/pin-token"
 # max-attempts = 10 # transient failures retry with backoff; then the job fails
 # concurrency = 4   # publications that upload or run post-build commands at once
 
 [auth.oidc]
 issuer = "https://id.bresilla.com/oauth2/openid/build"
 client-id = "build"
-client-secret-file = "/run/credentials/castd.service/oidc-secret"
+client-secret-file = "/run/credentials/cast.service/oidc-secret"
 admin-claim = "build_role"
 admin-value = "admin"
 # trusted-proxies = ["127.0.0.1"] # proxies whose X-Forwarded-For names the browser for login limits
@@ -98,4 +98,4 @@ admin-value = "admin"
 # admin-group = "admin"
 
 [token]
-hs256-secret-file = "/run/credentials/castd.service/token-secret"
+hs256-secret-file = "/run/credentials/cast.service/token-secret"

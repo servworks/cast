@@ -3,13 +3,13 @@
 Cast evaluates Nix flakes, schedules builds on remote SSH builders, and publishes
 outputs to bank. The coordinator never builds derivations locally.
 
-The three programs are:
+The three commands are:
 
-| Program | Purpose |
+| Command | Purpose |
 | --- | --- |
-| `castd` | HTTP API, web interface, polling, evaluation, scheduling and publishing |
+| `cast serve` | HTTP API, web interface, polling, evaluation, scheduling and publishing |
 | `cast` | User CLI for repositories, builds, logs and builders |
-| `castadm` | Local administration, token issuance, database migrations and imports |
+| `cast admin` | Local administration, token issuance, database migrations and imports |
 
 The daemon is monolithic. SQLite is the default; PostgreSQL uses the same schema.
 Anonymous reads are public, including build logs and sanitized delivery errors.

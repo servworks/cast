@@ -21,18 +21,18 @@ in pkgs.testers.runNixOSTest {
     };
     controller = { lib, ... }: {
       imports = [ module ];
-      services.castd = {
+      services.cast = {
         enable = true; inherit package;
         credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090";
-          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
-          build.ssh-key-file = "/run/credentials/castd.service/builder-key";
+          token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
+          build.ssh-key-file = "/run/credentials/cast.service/builder-key";
         };
       };
       systemd.tmpfiles.rules = [
-        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
-        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast-token 0600 cast cast - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 cast cast - ${keys.snakeOilPrivateKey}"
       ];
       nix.settings.substituters = lib.mkForce [];
       environment.systemPackages = [ package pkgs.jq ];
@@ -45,7 +45,7 @@ in pkgs.testers.runNixOSTest {
     controller.start()
     worker.wait_for_unit("sshd.service")
     worker.wait_for_unit("systemd-binfmt.service")
-    controller.wait_for_unit("castd.service")
+    controller.wait_for_unit("cast.service")
     controller.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/cast-token"\\n' > /tmp/adm.toml""")
     token = controller.succeed("cast admin -f /tmp/adm.toml make-token --sub fixture --admin '*/*' --validity 1h").strip()
     controller.succeed("cast login fixture http://127.0.0.1:8090 " + token)

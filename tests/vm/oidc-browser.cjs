@@ -65,7 +65,7 @@ async function main() {
     await page.getByRole("button", {name: "Enable repository"}).waitFor();
     assert.equal((await page.request.post(base + "/actions/repos/oidc/project/toggle", {form: {csrf: me.csrf, enabled: "true"}, headers: {origin: "https://evil.example"}})).status(), 403);
 
-    execFileSync("systemctl", ["kill", "--kill-whom=main", "--signal=SIGKILL", "castd"]);
+    execFileSync("systemctl", ["kill", "--kill-whom=main", "--signal=SIGKILL", "cast"]);
     execFileSync("sh", ["-c", "for i in $(seq 1 60); do curl -fsS https://build.cast.test/health >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1"]);
     const restored = await (await page.request.get(base + "/auth/me")).json();
     assert.equal(restored.subject, me.subject);

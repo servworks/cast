@@ -68,7 +68,7 @@ another system need a `cast-step` built from the same cast for that system,
 such as the static package:
 
 ```nix
-services.castd.stepPackages.aarch64-linux = cast.packages.aarch64-linux.cast-static;
+services.cast.stepPackages.aarch64-linux = cast.packages.aarch64-linux.cast-static;
 ```
 
 This sets `jobs.cast-step.aarch64-linux` in the server's TOML. The job probe
@@ -153,7 +153,7 @@ Other installations must supply the same expression explicitly; an arbitrary
 user-provided expression is not an equivalent execution test. Builds reach
 workers through the coordinator's nix-daemon, so on a coordinator outside NixOS
 set `NIX_SSHOPTS` (batch mode, strict host keys, only the given identity) on the
-nix-daemon service rather than on castd; the NixOS module does this for you.
+nix-daemon service rather than on cast; the NixOS module does this for you.
 
 ```sh
 cast builder add remote --address builder.example.org \

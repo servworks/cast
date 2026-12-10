@@ -44,19 +44,19 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ common module ];
-      services.castd = {
+      services.cast = {
         enable = true; inherit package;
         credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 1024; memory-limit = 2048 * 1024 * 1024; timeout = "5m"; };
-          build = { max-concurrent = 1; timeout = "30m"; max-silent-time = "20m"; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
-          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
+          build = { max-concurrent = 1; timeout = "30m"; max-silent-time = "20m"; ssh-key-file = "/run/credentials/cast.service/builder-key"; };
+          token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
         };
       };
       systemd.tmpfiles.rules = [
-        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
-        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast-token 0600 cast cast - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 cast cast - ${keys.snakeOilPrivateKey}"
       ];
       environment.systemPackages = [ package pkgs.jq ];
       virtualisation.memorySize = 4096;
@@ -69,11 +69,11 @@ in pkgs.testers.runNixOSTest {
     start_all()
     builder.wait_for_unit("git-fixture.service")
     builder.wait_for_unit("sshd.service")
-    server.wait_for_unit("castd.service")
+    server.wait_for_unit("cast.service")
     revision = builder.succeed("git -C /srv/git/cast rev-parse HEAD").strip()
-    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
-    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub selfhost --admin '*/*'").strip()
+    server.succeed("install -o cast -g cast -m 600 /var/lib/cast-token /var/lib/cast/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/cast/test-key"\\n' > /var/lib/cast/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/cast/adm.toml make-token --sub selfhost --admin '*/*'").strip()
 
     def api(method, path, body=None):
         command = f"curl -fsS -X {method} -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json' "

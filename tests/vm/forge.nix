@@ -86,7 +86,7 @@ in pkgs.testers.runNixOSTest {
           webhook.ALLOWED_HOST_LIST = "127.0.0.1,localhost";
         };
       };
-      services.castd = {
+      services.cast = {
         enable = true; inherit package;
         database.createLocally = true;
         secretsKeyFile = "/run/cast-fixture-secrets";
@@ -98,8 +98,8 @@ in pkgs.testers.runNixOSTest {
           listen = "127.0.0.1:8090";
           polling.spread = "24h";
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
-          build = { max-concurrent = 1; timeout = "60s"; max-silent-time = "45s"; cancel-running = true; ssh-key-file = "/run/credentials/castd.service/builder-key"; default-nixpkgs = "path:${pkgs.path}"; };
-          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
+          build = { max-concurrent = 1; timeout = "60s"; max-silent-time = "45s"; cancel-running = true; ssh-key-file = "/run/credentials/cast.service/builder-key"; default-nixpkgs = "path:${pkgs.path}"; };
+          token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
         };
       };
       services.cast-forge = {
@@ -111,7 +111,7 @@ in pkgs.testers.runNixOSTest {
         };
         settings = {
           listen = "127.0.0.1:8091";
-          castd = "http://127.0.0.1:8090/";
+          cast = "http://127.0.0.1:8090/";
           token-file = "/run/credentials/cast-forge.service/integration";
           forges.local = {
             kind = "gitea"; origin = "http://127.0.0.1:3000/"; api-endpoint = "http://127.0.0.1:3000/api/v1/";
@@ -140,7 +140,7 @@ in pkgs.testers.runNixOSTest {
     start_all()
     builder.wait_for_unit("sshd.service")
     server.wait_for_unit("gitea.service")
-    server.wait_for_unit("castd.service")
+    server.wait_for_unit("cast.service")
     server.succeed("su -l gitea -c 'GITEA_WORK_DIR=/var/lib/gitea gitea admin user create --username fixture --password FixturePassword123 --email fixture@example.test --must-change-password=false'")
 
     def request(base, method, path, body=None, auth=None):
@@ -161,10 +161,10 @@ in pkgs.testers.runNixOSTest {
     repo = request(base, "POST", "user/repos", {"name":"project", "private":False, "auto_init":False, "default_branch":"main"}, "token " + provision)
     hook = request(base, "POST", "repos/fixture/project/hooks", {"type":"gitea", "active":True, "events":["push"], "config":{"url":"http://127.0.0.1:8091/hooks/gitea", "content_type":"json", "secret":"${hookSecret}"}}, "token " + provision)
     assert hook["active"]
-    server.succeed("install -o castd -g castd -m 600 /run/cast-fixture-token /var/lib/castd/test-key")
-    server.succeed("""printf '[database]\\nurl = "postgresql:///castd?host=/run/postgresql&user=castd"\\n[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
-    admin = server.succeed("sudo -u castd cast admin -f /var/lib/castd/adm.toml make-token --sub fixture --admin '*/*'").strip()
-    integration = server.succeed("sudo -u castd cast admin -f /var/lib/castd/adm.toml integration add forge --repos 'alias/*'").strip()
+    server.succeed("install -o cast -g cast -m 600 /run/cast-fixture-token /var/lib/cast/test-key")
+    server.succeed("""printf '[database]\\nurl = "postgresql:///cast?host=/run/postgresql&user=cast"\\n[token]\\nhs256-secret-file = "/var/lib/cast/test-key"\\n' > /var/lib/cast/adm.toml""")
+    admin = server.succeed("sudo -u cast cast admin -f /var/lib/cast/adm.toml make-token --sub fixture --admin '*/*'").strip()
+    integration = server.succeed("sudo -u cast cast admin -f /var/lib/cast/adm.toml integration add forge --repos 'alias/*'").strip()
     server.succeed("printf %s " + shlex.quote(integration) + " > /run/cast-fixture-integration; chmod 0400 /run/cast-fixture-integration; systemctl restart cast-forge")
     server.wait_until_succeeds("curl -fsS http://127.0.0.1:8091/health", timeout=30)
     server.fail("curl -fsS http://127.0.0.1:8090/api/v1/hooks/gitea -X POST")
@@ -211,7 +211,7 @@ in pkgs.testers.runNixOSTest {
         assert len(jobs) == 1 and jobs[0]["status"] == "succeeded" and jobs[0]["builder"] == "remote", jobs
         assert jobs[0]["recipe"] == "ci" and jobs[0]["attr"] == "ci::" + jobs[0]["source_attr"], jobs
         server.succeed("nix config show --json | jq -e '.\"max-jobs\".value == 0'")
-        server.succeed("sudo -u postgres psql castd -tAc \"SELECT count(*) FROM trigger_delivery WHERE status = 'processed' AND provider = 'trigger:integration:forge'\" | grep -E '^[1-9][0-9]*$'")
+        server.succeed("sudo -u postgres psql cast -tAc \"SELECT count(*) FROM trigger_delivery WHERE status = 'processed' AND provider = 'trigger:integration:forge'\" | grep -E '^[1-9][0-9]*$'")
         feed = api("GET", "feed")["events"]
         assert any(event["kind"] == "run.finished" and event["run"] == run["id"] for event in feed), feed
 
@@ -250,7 +250,7 @@ in pkgs.testers.runNixOSTest {
         server.succeed("systemctl stop gitea")
         wait_run(commit, "succeeded")
         server.succeed("systemctl kill --kill-whom=main --signal=SIGKILL cast-forge")
-        server.succeed("systemctl kill --kill-whom=main --signal=SIGKILL castd")
+        server.succeed("systemctl kill --kill-whom=main --signal=SIGKILL cast")
         server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/health", timeout=30)
         server.wait_until_succeeds("curl -fsS http://127.0.0.1:8091/health", timeout=30)
         server.succeed("systemctl start gitea")
@@ -261,7 +261,7 @@ in pkgs.testers.runNixOSTest {
     with subtest("A pushed tag runs a release job with a secret and becomes a Gitea release"):
         secret = "fixture-signing-secret-value"
         api("PUT", "repos/alias/project/secrets/SIGNING_KEY", {"value": secret, "refs": ["v*"]})
-        listed = server.succeed("sudo -u castd cast admin -f /var/lib/castd/adm.toml secret list --repo alias/project")
+        listed = server.succeed("sudo -u cast cast admin -f /var/lib/cast/adm.toml secret list --repo alias/project")
         assert listed.startswith("SIGNING_KEY\trepository\tv*"), listed
         api("PUT", "builders/remote/policy", {"trusted": True, "labels": []})
         server.succeed("cp ${releaseConfig} /tmp/repo/.cast.lua")

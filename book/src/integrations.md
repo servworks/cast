@@ -15,7 +15,7 @@ A service of your own can replace it or grow out of it.
 ## Tokens
 
 ```sh
-castadm integration add my-service --repos 'team/*' 'tools/cli' --scope trigger,feed
+cast admin integration add my-service --repos 'team/*' 'tools/cli' --scope trigger,feed
 ```
 
 This prints a bearer token for the subject `integration:my-service`, valid for

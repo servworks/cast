@@ -1,6 +1,6 @@
 # Server configuration
 
-`castd -f PATH` reads strict TOML; unknown fields are errors. Defaults are defined
+`cast serve -f PATH` reads strict TOML; unknown fields are errors. Defaults are defined
 in `src/server/config.rs`. The template below contains deployment-oriented
 examples, not a ready-to-run configuration: replace hosts, select authentication,
 and provision runtime secrets before enabling those integrations.
@@ -72,7 +72,7 @@ directories and a managed remote-only Nix configuration. Non-NixOS installations
 must arrange those facilities themselves; starting the executable alone is not
 equivalent to the tested module.
 
-The unit caps itself with `services.castd.memoryMax` (default `16G`, which must
+The unit caps itself with `services.cast.memoryMax` (default `16G`, which must
 exceed `eval.memory-limit`), optional `memoryHigh` and `tasksMax` (default
 8192). `eval.concurrency` (default 1) evaluates that many runs at once, at most
 one per repository, and each evaluation gets its own `eval.memory-limit` cgroup,
@@ -87,10 +87,10 @@ overmounts part of `/proc`, and Linux then refuses ("mount too revealing") the
 fresh procfs that the bwrap evaluation sandbox mounts. Nor does it set `ProtectControlGroups`, which conflicts with
 `Delegate=memory`, or `RestrictNamespaces`, since bwrap needs user namespaces.
 
-`castd` is a Nix trusted user because it passes a per-build `--builders` file
+`cast` is a Nix trusted user because it passes a per-build `--builders` file
 to the daemon, which Nix only accepts from trusted users. Running evaluation as
 a separate unprivileged user is possible future work. Controllers outside NixOS
-must set `NIX_SSHOPTS` on the nix-daemon service, not on castd, because builds
+must set `NIX_SSHOPTS` on the nix-daemon service, not on cast, because builds
 reach workers through the daemon.
 
 ## Repository configuration

@@ -2,14 +2,14 @@
 
 ## Service and database
 
-Use `services.castd.settings` for TOML values and `services.castd.credentials`
+Use `services.cast.settings` for TOML values and `services.cast.credentials`
 for runtime `LoadCredential` sources. `database.createLocally = true` provisions
-a local PostgreSQL database and owner named `castd`, authenticated over its Unix
+a local PostgreSQL database and owner named `cast`, authenticated over its Unix
 socket. Otherwise the module uses SQLite under the state directory, in WAL mode
 with one writing connection and four read-only ones for pages and listings, so
 heavy browsing does not hold up the scheduler.
 
-The service runs as `castd`, with a private runtime directory, restricted writes,
+The service runs as `cast`, with a private runtime directory, restricted writes,
 private temporary files, no capabilities and delegated memory control. It needs
 Nix, Git, bubblewrap, `nix-eval-jobs` and OpenSSH. Static executables do not bundle
 those external programs or a Nix daemon.
@@ -22,7 +22,7 @@ Startup applies pending schema migrations transactionally, reconciles builders,
 recovers interrupted work and resumes durable queues. You can migrate separately:
 
 ```sh
-castadm -f /secure/admin.toml db migrate
+cast admin -f /secure/admin.toml db migrate
 ```
 
 Back up the database, state and configuration before upgrading. Use SQLite's
@@ -34,7 +34,7 @@ automatic migration path.
 
 ## Builders and credentials
 
-`cast builder check NAME` checks one builder; `castadm check-builders` checks
+`cast builder check NAME` checks one builder; `cast admin check-builders` checks
 all registered builders and returns nonzero when any check fails. Admin checks
 use a temporary credential copy and do not rewrite the daemon's machines file.
 Host-key candidates are never saved automatically. Verify replacements separately.
@@ -86,8 +86,8 @@ their durable queues independently.
 
 ## Job secrets
 
-On NixOS set `services.castd.secretsKeyFile` to a runtime file holding 32
-random bytes as hex or base64; the module passes it to castd as the systemd
+On NixOS set `services.cast.secretsKeyFile` to a runtime file holding 32
+random bytes as hex or base64; the module passes it to cast as the systemd
 credential `secrets-key` and points `secrets.key-file` at it. Elsewhere set
 `secrets.key-file` to such a file yourself. Secrets are
 encrypted with ChaCha20-Poly1305, bound to their name and scope, and never
@@ -105,7 +105,7 @@ tags that may use it (a tag build matches its tag, not the branch it is on);
 with none, nothing may. Only workers marked `--trusted`
 receive secrets. Administrators can also set and delete global secrets on the
 Settings page and repository secrets on a repository's Rules page, or on the
-server with `castadm secret set|list|rm`, which reads the value from standard
+server with `cast admin secret set|list|rm`, which reads the value from standard
 input.
 
 A repository publishes only to the server's `publish.default-cache` until a
@@ -138,11 +138,11 @@ An hourly pass deletes history so the database and `state/logs` stay bounded.
 and `max-run-size` (default `10GiB`) for all artifacts of one run. A job that
 exceeds either fails.
 
-`castadm gc --dry-run` prints what a pass would delete; `castadm gc` runs one.
+`cast admin gc --dry-run` prints what a pass would delete; `cast admin gc` runs one.
 
 ## Diagnostics
 
-Inspect `journalctl -u castd`, `/health`, the run/job API and web log pages.
+Inspect `journalctl -u cast`, `/health`, the run/job API and web log pages.
 `/health` checks database reachability, not remote-builder or cache readiness.
 Use builder checks and an actual test build for those. Build/evaluation logs
 are public; repositories must not print secrets into them.

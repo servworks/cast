@@ -319,7 +319,7 @@ cast exec lint --only --input level=strict
 `cast exec JOB` runs a job of the current checkout the way a worker would. It
 needs no server:
 
-1. it evaluates `.cast.lua` in the same isolated Lua worker castd uses, with
+1. it evaluates `.cast.lua` in the same isolated Lua worker cast uses, with
    the local context: current branch and commit,
    `--event` (default `push`), `--tag` and `--input`;
 2. builds the job environments with local Nix;
@@ -475,7 +475,7 @@ matching tags, and 64 newly queued runs per scan.
 ### Local configuration check
 
 ```sh
-castadm check-recipes ./repository --branch main --default-branch main
+cast admin check-recipes ./repository --branch main --default-branch main
 ```
 
 This reads the current checkout's files and Git HEAD, uses the same isolated Lua

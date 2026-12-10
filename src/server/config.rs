@@ -36,7 +36,7 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Jobs {
-    /// `cast-step` executables for worker systems other than castd's own.
+    /// `cast-step` executables for worker systems other than cast's own.
     pub cast_step: std::collections::BTreeMap<String, PathBuf>,
 }
 
@@ -180,7 +180,7 @@ pub struct Database {
 impl Default for Database {
     fn default() -> Self {
         Self {
-            url: "sqlite:///var/lib/castd/server.db?mode=rwc".into(),
+            url: "sqlite:///var/lib/cast/server.db?mode=rwc".into(),
         }
     }
 }
@@ -193,7 +193,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            path: "/var/lib/castd".into(),
+            path: "/var/lib/cast".into(),
         }
     }
 }
@@ -258,7 +258,7 @@ impl Default for Build {
             log_cap: "64MiB".into(),
             cancel_running: false,
             ssh_key_file: None,
-            ssh_key_runtime_dir: "/run/castd".into(),
+            ssh_key_runtime_dir: "/run/cast".into(),
             extra_substituters: vec![],
             probe_expression: None,
             probe_timeout: Duration::from_secs(300),
@@ -669,7 +669,7 @@ mod tests {
         config.validate()?;
         for bad in [
             "aarch64-linux = '/usr/bin/cast'",
-            "aarch64-linux = '/nix/store/abc-cast/bin/castd'",
+            "aarch64-linux = '/nix/store/abc-cast/bin/not-cast'",
             "'bad system' = '/nix/store/abc-cast/bin/cast'",
         ] {
             let config: Config = toml::from_str(&format!("[jobs.cast-step]\n{bad}"))?;

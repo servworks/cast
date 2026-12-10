@@ -2,7 +2,7 @@
 let
   server = postgres: { ... }: {
     imports = [ module ];
-    services.castd = {
+    services.cast = {
       enable = true;
       inherit package;
       database.createLocally = postgres;
@@ -56,7 +56,7 @@ in pkgs.testers.runNixOSTest {
 
     start_all()
     for machine in [sqlite, postgres]:
-        machine.wait_for_unit("castd.service")
+        machine.wait_for_unit("cast.service")
         machine.wait_for_unit("nginx.service")
         client.wait_until_succeeds(f"curl -fsS -H 'Host: localhost' http://{machine.name}:8091/health")
         jar = f"/tmp/{machine.name}.cookies"
@@ -107,9 +107,9 @@ in pkgs.testers.runNixOSTest {
             assert send("PATCH", path, {"enabled": False}, csrf=token, origin=origin)[0] == expected
         assert send("PATCH", path, {"enabled": False}, csrf=csrf, direct=True, extra=forged)[0] == 401
         assert send("PATCH", "/reader" + path, {"enabled": False}, csrf=csrf)[0] == 403
-        machine.succeed("systemctl kill --kill-whom=main --signal=SIGKILL castd")
-        machine.wait_until_succeeds("test $(systemctl show castd -p NRestarts --value) -ge 1")
-        machine.wait_until_succeeds("systemctl is-active castd")
+        machine.succeed("systemctl kill --kill-whom=main --signal=SIGKILL cast")
+        machine.wait_until_succeeds("test $(systemctl show cast -p NRestarts --value) -ge 1")
+        machine.wait_until_succeeds("systemctl is-active cast")
         client.wait_until_succeeds(f"curl -fsS -H 'Host: localhost' http://{machine.name}:8091/health")
         status, body, headers = send("GET", "/auth/me")
         assert status == 200 and json.loads(body)["csrf"] == csrf and "set-cookie:" not in headers.lower()
@@ -122,8 +122,8 @@ in pkgs.testers.runNixOSTest {
         client.succeed(f"cp /tmp/stale.cookies {jar}")
         assert send("PATCH", path, {"enabled": False}, csrf=csrf)[0] == 403
         if machine == postgres:
-            machine.succeed("sudo -u postgres psql castd -tAc 'SELECT count(*) FROM web_session' | grep '^0$'")
-            machine.succeed("sudo -u postgres psql castd -tAc 'SELECT max(version) FROM seaql_migrations' | grep '^m0023_forge_free$'")
+            machine.succeed("sudo -u postgres psql cast -tAc 'SELECT count(*) FROM web_session' | grep '^0$'")
+            machine.succeed("sudo -u postgres psql cast -tAc 'SELECT max(version) FROM seaql_migrations' | grep '^m0023_forge_free$'")
     print("CAST_PROXY_AUTH_OK")
   '';
 }

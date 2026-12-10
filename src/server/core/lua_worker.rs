@@ -1,4 +1,4 @@
-//! The isolated Lua worker: castd, castadm and `cast exec` evaluate `.cast.lua` in a
+//! The isolated Lua worker: `cast serve`, `cast admin` and `cast exec` evaluate `.cast.lua` in a
 //! bubblewrap sandbox by re-running their own executable with `--lua-worker`.
 
 use std::{

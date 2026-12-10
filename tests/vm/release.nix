@@ -93,21 +93,21 @@ in pkgs.testers.runNixOSTest {
     server = { ... }: {
       imports = [ module ];
       nixpkgs.pkgs = pkgs;
-      services.castd = {
+      services.cast = {
         enable = true; inherit package;
         stepPackages.aarch64-linux = static.aarch64-linux;
         credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 1024; memory-limit = 1536 * 1024 * 1024; };
-          build = { max-concurrent = 2; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
-          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
+          build = { max-concurrent = 2; ssh-key-file = "/run/credentials/cast.service/builder-key"; };
+          token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
         };
       };
       system.extraDependencies = [ pkgs.path ] ++ closure pkgs ++ closure arm;
       systemd.tmpfiles.rules = [
-        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
-        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast-token 0600 cast cast - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 cast cast - ${keys.snakeOilPrivateKey}"
       ];
       nix.settings.substituters = lib.mkForce [ ];
       environment.systemPackages = [ package pkgs.jq pkgs.binutils ];
@@ -124,10 +124,10 @@ in pkgs.testers.runNixOSTest {
     builder.wait_for_unit("sshd.service")
     arm.wait_for_unit("sshd.service", timeout=1800)
     assert arm.succeed("uname -m").strip() == "aarch64"
-    server.wait_for_unit("castd.service")
-    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
-    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
+    server.wait_for_unit("cast.service")
+    server.succeed("install -o cast -g cast -m 600 /var/lib/cast-token /var/lib/cast/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/cast/test-key"\\n' > /var/lib/cast/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/cast/adm.toml make-token --sub test --admin '*/*'").strip()
 
     def api(method, path, body=None):
         command = f"curl -fsS -X {method} -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json'"
@@ -180,9 +180,9 @@ in pkgs.testers.runNixOSTest {
         return server.succeed(f"curl -fsS http://127.0.0.1:8090/api/v1/jobs/{jobs[name]['id']}/log")
 
     arm_log = job_log("@job::verify-arm64")
-    for line in ["castd: aarch64 static ELF", "aarch64: isolated upstream Luna worker", "CAST_SMOKE_OK"]:
+    for line in ["cast: aarch64 static ELF", "aarch64: isolated upstream Luna worker", "CAST_SMOKE_OK"]:
         assert line in arm_log, arm_log
-    assert "castd: x86_64 static ELF" in job_log("@job::verify-amd64")
+    assert "cast: x86_64 static ELF" in job_log("@job::verify-amd64")
     release = jobs["@job::release"]
     stored = sorted(item["name"] for item in api("GET", f"jobs/{release['id']}/artifacts"))
     assert stored == ["cast-linux-amd64", "cast-linux-arm64"], stored

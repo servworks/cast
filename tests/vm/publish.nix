@@ -92,26 +92,26 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.castd = {
+      services.cast = {
         enable = true; inherit package;
         database.createLocally = true;
         credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 512; memory-limit = 1024 * 1024 * 1024; };
-          build = { max-concurrent = 1; timeout = "2m"; max-silent-time = "1m"; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
+          build = { max-concurrent = 1; timeout = "2m"; max-silent-time = "1m"; ssh-key-file = "/run/credentials/cast.service/builder-key"; };
           publish = {
             bank-endpoint = "http://origin:8081"; direct-endpoint = "http://origin:8082";
             upstream = "http://origin:8083"; pin-endpoint = "http://origin:8084";
-            bank-token-file = "/var/lib/castd/bank-token"; pin-token-file = "/var/lib/castd/pin-token";
+            bank-token-file = "/var/lib/cast/bank-token"; pin-token-file = "/var/lib/cast/pin-token";
           };
-          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
+          token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
         };
       };
       systemd.tmpfiles.rules = [
-        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
-        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
-        "f /var/lib/castd/pin-token 0600 castd castd - fixture-pin-token"
+        "f /var/lib/cast-token 0600 cast cast - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 cast cast - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast/pin-token 0600 cast cast - fixture-pin-token"
       ];
       nix.settings.substituters = pkgs.lib.mkForce [];
       environment.systemPackages = [ package pkgs.jq pkgs.sqlite ];
@@ -132,17 +132,17 @@ in pkgs.testers.runNixOSTest {
     origin.wait_for_unit("publish-fixture.service")
     origin.wait_for_unit("git-fixture.service")
     origin.wait_for_unit("sshd.service")
-    server.wait_for_unit("castd.service")
+    server.wait_for_unit("cast.service")
     bank_token = origin.succeed("ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE= atticadm -f ${atticConfig} make-token --sub fixture --validity 1h --push '*' --pull '*' --create-cache '*' --configure-cache '*'").strip()
-    server.succeed("printf %s " + shlex.quote(bank_token) + " > /var/lib/castd/bank-token; chown castd:castd /var/lib/castd/bank-token; chmod 600 /var/lib/castd/bank-token")
+    server.succeed("printf %s " + shlex.quote(bank_token) + " > /var/lib/cast/bank-token; chown cast:cast /var/lib/cast/bank-token; chmod 600 /var/lib/cast/bank-token")
     cache_keys = {}
     for cache in ["custom", "bulk", "packages"]:
         body = json.dumps({"keypair":"Generate", "is_public":True, "store_dir":"/nix/store", "priority":40, "upstream_cache_key_names":[]})
         origin.succeed(f"curl -fsS -X POST -H 'Authorization: Bearer {bank_token}' -H 'Content-Type: application/json' --data " + shlex.quote(body) + f" http://127.0.0.1:8080/_api/v1/cache-config/{cache}")
         cache_keys[cache] = json.loads(origin.succeed(f"curl -fsS -H 'Authorization: Bearer {bank_token}' http://127.0.0.1:8080/_api/v1/cache-config/{cache}"))["public_key"]
-    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n[database]\\nurl = "postgresql:///castd?host=/run/postgresql&user=castd"\\n' > /var/lib/castd/adm.toml""")
-    token = server.succeed("sudo -u castd cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
+    server.succeed("install -o cast -g cast -m 600 /var/lib/cast-token /var/lib/cast/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/cast/test-key"\\n[database]\\nurl = "postgresql:///cast?host=/run/postgresql&user=cast"\\n' > /var/lib/cast/adm.toml""")
+    token = server.succeed("sudo -u cast cast admin -f /var/lib/cast/adm.toml make-token --sub test --admin '*/*'").strip()
 
     def api(method, path, body=None):
         server.succeed("printf %s " + shlex.quote(json.dumps(body)) + " > /tmp/request.json")
@@ -215,8 +215,8 @@ in pkgs.testers.runNixOSTest {
     server.wait_until_succeeds(f"curl -fsS http://127.0.0.1:8090/api/v1/runs/{pending['id']}/jobs | jq -e 'length == 3 and all(.[]; (.publications | length) == 1)'", timeout=90)
     assert pins()[pin_name]["storePath"] == original_pin
     assert len([e for e in events() if e["kind"] == "upload"]) == 3
-    server.succeed("systemctl kill --kill-whom=all --signal=KILL castd.service")
-    server.wait_until_succeeds("systemctl is-active castd.service", timeout=30)
+    server.succeed("systemctl kill --kill-whom=all --signal=KILL cast.service")
+    server.wait_until_succeeds("systemctl is-active cast.service", timeout=30)
     server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/health", timeout=15)
     origin.succeed("touch /var/lib/publish-fixture/fail-after-upload; rm /var/lib/publish-fixture/fail-upstream")
     parent, jobs = wait_run(revision)

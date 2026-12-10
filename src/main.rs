@@ -146,7 +146,7 @@ async fn dispatch(args: Args) -> ExitCode {
         Command::Serve { mode } => {
             let config = args
                 .config
-                .unwrap_or_else(|| PathBuf::from("/etc/castd.toml"));
+                .unwrap_or_else(|| PathBuf::from("/etc/cast.toml"));
             match serve::run(config, mode).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
@@ -158,7 +158,7 @@ async fn dispatch(args: Args) -> ExitCode {
         Command::Admin { command } => {
             let config = args
                 .config
-                .unwrap_or_else(|| PathBuf::from("/etc/castd.toml"));
+                .unwrap_or_else(|| PathBuf::from("/etc/cast.toml"));
             let result = tokio::select! {
                 result = cast::server::admin::execute(config, command) => result,
                 signal = tokio::signal::ctrl_c() => signal.context("handling interrupt").map(|()| 130),

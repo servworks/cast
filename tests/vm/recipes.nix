@@ -31,7 +31,7 @@ let
     assert(cast.files.changed("Cargo.toml"))
     assert(cast.files.read("Cargo.toml"):find("fixture"))
     assert(os == nil and io == nil and dofile == nil and loadfile == nil)
-    assert(not pcall(function() cast.files.read("/run/credentials/castd.service/token-secret") end))
+    assert(not pcall(function() cast.files.read("/run/credentials/cast.service/token-secret") end))
     cast.cache = { pin = true, pin_name = "{recipe}-{name}" }
     cast.recipe { name = "first", attribute = "first", cache = { default = "first-cache" } }
     if cast.files.exists("Cargo.toml") then require("rust").register() end
@@ -91,26 +91,26 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.castd = {
+      services.cast = {
         enable = true; inherit package;
         credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
           lua = { fuel = 100000; timeout-ms = 2000; };
-          build = { max-concurrent = 1; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
+          build = { max-concurrent = 1; ssh-key-file = "/run/credentials/cast.service/builder-key"; };
           publish = {
             bank-endpoint = "http://builder:8081"; direct-endpoint = "http://builder:8082";
             upstream = "http://builder:8083"; pin-endpoint = "http://builder:8084";
-            bank-token-file = "/var/lib/castd/bank-token"; pin-token-file = "/var/lib/castd/pin-token";
+            bank-token-file = "/var/lib/cast/bank-token"; pin-token-file = "/var/lib/cast/pin-token";
           };
-          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
+          token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
         };
       };
       systemd.tmpfiles.rules = [
-        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
-        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
-        "f /var/lib/castd/pin-token 0600 castd castd - fixture-pin-token"
+        "f /var/lib/cast-token 0600 cast cast - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 cast cast - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast/pin-token 0600 cast cast - fixture-pin-token"
       ];
       nix.settings.substituters = pkgs.lib.mkForce [ ];
       environment.systemPackages = [ package pkgs.jq pkgs.sqlite ];
@@ -125,15 +125,15 @@ in pkgs.testers.runNixOSTest {
     builder.wait_for_unit("git-fixture.service")
     builder.wait_for_unit("atticd.service")
     builder.wait_for_unit("publish-fixture.service")
-    server.wait_for_unit("castd.service")
+    server.wait_for_unit("cast.service")
     bank_token = builder.succeed("ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE= atticadm -f ${atticConfig} make-token --sub fixture --validity 1h --push '*' --pull '*' --create-cache '*'").strip()
-    server.succeed("printf %s " + shlex.quote(bank_token) + " > /var/lib/castd/bank-token; chown castd:castd /var/lib/castd/bank-token; chmod 600 /var/lib/castd/bank-token")
+    server.succeed("printf %s " + shlex.quote(bank_token) + " > /var/lib/cast/bank-token; chown cast:cast /var/lib/cast/bank-token; chmod 600 /var/lib/cast/bank-token")
     for cache in ["first-cache", "second-cache", "packages"]:
         body = json.dumps({"keypair": "Generate", "is_public": True, "store_dir": "/nix/store", "priority": 40, "upstream_cache_key_names": []})
         builder.succeed(f"curl -fsS -X POST -H 'Authorization: Bearer {bank_token}' -H 'Content-Type: application/json' --data " + shlex.quote(body) + f" http://127.0.0.1:8080/_api/v1/cache-config/{cache}")
-    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
-    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
+    server.succeed("install -o cast -g cast -m 600 /var/lib/cast-token /var/lib/cast/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/cast/test-key"\\n' > /var/lib/cast/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/cast/adm.toml make-token --sub test --admin '*/*'").strip()
 
     def api(method, path, body=None):
         command = f"curl -fsS -X {method} -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json'"
@@ -184,7 +184,7 @@ in pkgs.testers.runNixOSTest {
     server.succeed("curl -fsS http://127.0.0.1:8090/runs/" + run["id"] + " | grep -F 'first::'")
     chosen, other = jobs
     saved_plan = run["config"]
-    server.succeed("sqlite3 /var/lib/castd/server.db \"UPDATE repo SET default_branch='nonexistent';\"")
+    server.succeed("sqlite3 /var/lib/cast/server.db \"UPDATE repo SET default_branch='nonexistent';\"")
     api("POST", f"jobs/{chosen['id']}/restart")
     completed(initial, "succeeded")
     restarted = api("GET", f"runs/{run['id']}/jobs")
@@ -197,7 +197,7 @@ in pkgs.testers.runNixOSTest {
     replay_jobs = api("GET", f"runs/{run['id']}/jobs")
     assert {job["attr"] for job in replay_jobs} == {job["attr"] for job in jobs}
     assert all(job["cache_status"] == "local" or job["status"] == "cached" for job in replay_jobs), replay_jobs
-    server.succeed("sqlite3 /var/lib/castd/server.db \"UPDATE repo SET default_branch='main';\"")
+    server.succeed("sqlite3 /var/lib/cast/server.db \"UPDATE repo SET default_branch='main';\"")
     changed = commit_script("assert(not cast.files.changed('Cargo.toml')); cast.recipe { name = 'first', attribute = 'first' }", "test:changed files")
     reduced = completed(changed, "succeeded")
     assert len(api("GET", f"runs/{reduced['id']}/jobs")) == 1
@@ -242,8 +242,8 @@ in pkgs.testers.runNixOSTest {
     assert next(job for job in retried if job["id"] == bad_job["id"])["attempts"] == 1
     assert next(job for job in retried if job["id"] == sibling["id"])["finished_at"] == sibling["finished_at"]
     server.succeed("curl -fsS http://127.0.0.1:8090/health")
-    server.succeed("systemctl restart castd")
-    server.wait_for_unit("castd.service")
+    server.succeed("systemctl restart cast")
+    server.wait_for_unit("cast.service")
     assert api("GET", f"runs/{run['id']}")["config"]["recipes"][0]["name"] == "first"
     with subtest("root flake builds without configuration and ignores obsolete filenames"):
         builder.succeed("cd /srv/git/project; git mv .cast.lua cast.lua; git commit -m 'test:missing canonical recipe'")
@@ -265,7 +265,7 @@ in pkgs.testers.runNixOSTest {
         recovery = commit_script("cast.flake_dir = 'nested'; cast.recipe { name = 'subflake', attribute = 'second' }", "test:explicit subflake recipe")
         assert len(api("GET", f"runs/{completed(recovery, 'succeeded')['id']}/jobs")) == 1
     with subtest("manual trigger fetches new heads and retries unchanged commits without polling"):
-        server.succeed("sqlite3 /var/lib/castd/server.db 'UPDATE repo SET poll_interval=86400;'")
+        server.succeed("sqlite3 /var/lib/cast/server.db 'UPDATE repo SET poll_interval=86400;'")
         import time
         time.sleep(2)
         manual = commit_script("cast.flake_dir = 'nested'; cast.recipe { name = 'manual', attribute = 'checks' }", "test:manual trigger head")
@@ -289,7 +289,7 @@ in pkgs.testers.runNixOSTest {
           cast.recipe { name = 'release', attribute = 'checks' }
         """, "test:release policy")
         api("PUT", "repos/test/lua/settings", {"trigger": {"mode": "push"}, "cache": {"pin": False}})
-        server.succeed("sqlite3 /var/lib/castd/server.db 'UPDATE repo SET poll_interval=1;' && systemctl restart castd")
+        server.succeed("sqlite3 /var/lib/cast/server.db 'UPDATE repo SET poll_interval=1;' && systemctl restart cast")
         server.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/health")
         time.sleep(3)
         assert not any(run["commit"] == release for run in api("GET", "runs"))

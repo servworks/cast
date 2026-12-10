@@ -28,13 +28,13 @@ let
   '';
   evaluator = pkgs.writeShellScriptBin "nix-eval-jobs" ''
     set -eu
-    test ! -r /run/credentials/castd.service/token-secret
-    test ! -r /var/lib/castd/server.db
+    test ! -r /run/credentials/cast.service/token-secret
+    test ! -r /var/lib/cast/server.db
     checked=0
     for proc in /proc/[0-9]*; do
-      if [ "$(cat "$proc/comm" 2>/dev/null || true)" = castd ]; then
+      if [ "$(cat "$proc/comm" 2>/dev/null || true)" = cast ]; then
         checked=$((checked + 1))
-        for file in "$proc/environ" "$proc/mem" "$proc/fd/0" "$proc/root/run/credentials/castd.service/token-secret"; do
+        for file in "$proc/environ" "$proc/mem" "$proc/fd/0" "$proc/root/run/credentials/cast.service/token-secret"; do
           if (exec 9< "$file") 2>/dev/null; then
             echo "sandbox can open protected daemon process data" >&2
             exit 1
@@ -43,7 +43,7 @@ let
       fi
     done
     test "$checked" -gt 0
-    for file in /proc/[0-9]*/root/run/credentials/castd.service/token-secret; do
+    for file in /proc/[0-9]*/root/run/credentials/cast.service/token-secret; do
       test ! -r "$file"
     done
     echo CAST_CONTAINER_SANDBOX_ISOLATED >&2
@@ -111,7 +111,7 @@ in pkgs.testers.runNixOSTest {
             serviceConfig.Type = "oneshot";
             script = "${pkgs.nix}/bin/nix-store --load-db < /var/lib/container-store/registration";
           };
-          services.castd = {
+          services.cast = {
             enable = true; inherit package;
             credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
             settings = {
@@ -120,14 +120,14 @@ in pkgs.testers.runNixOSTest {
                 workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024;
                 timeout = "30s"; procfs = "parent-read-only";
               };
-              build = { max-concurrent = 1; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
-              token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
+              build = { max-concurrent = 1; ssh-key-file = "/run/credentials/cast.service/builder-key"; };
+              token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
             };
           };
-          systemd.services.castd.path = pkgs.lib.mkBefore [ evaluator ];
+          systemd.services.cast.path = pkgs.lib.mkBefore [ evaluator ];
           systemd.tmpfiles.rules = [
-            "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
-            "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
+            "f /var/lib/cast-token 0600 cast cast - 01234567890123456789012345678901"
+            "C /var/lib/cast-ssh 0600 cast cast - ${keys.snakeOilPrivateKey}"
           ];
           environment.systemPackages = [ package pkgs.jq ];
         };
@@ -174,12 +174,12 @@ in pkgs.testers.runNixOSTest {
         return host.succeed("nixos-container run ci -- sh -ec " + shlex.quote(command))
 
     host.wait_until_succeeds("curl -fsS -H 'Host: localhost' http://10.231.2.2:8090/health", timeout=60)
-    inside("test $(systemctl show castd -p NRestarts --value) = 0")
-    inside("test $(systemctl show castd -p NoNewPrivileges --value) = yes; test -z \"$(systemctl show castd -p CapabilityBoundingSet --value)\"")
+    inside("test $(systemctl show cast -p NRestarts --value) = 0")
+    inside("test $(systemctl show cast -p NoNewPrivileges --value) = yes; test -z \"$(systemctl show cast -p CapabilityBoundingSet --value)\"")
     inside("grep 'max-jobs = 0' /etc/nix/nix.conf")
-    inside("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
-    inside("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
-    token = inside("cast admin -f /var/lib/castd/adm.toml make-token --sub container --admin '*/*'").strip()
+    inside("install -o cast -g cast -m 600 /var/lib/cast-token /var/lib/cast/test-key")
+    inside("""printf '[token]\\nhs256-secret-file = "/var/lib/cast/test-key"\\n' > /var/lib/cast/adm.toml""")
+    token = inside("cast admin -f /var/lib/cast/adm.toml make-token --sub container --admin '*/*'").strip()
 
     def api(method, path, body=None):
         command = f"curl -fsS -X {method} -H 'Host: localhost' -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json' "
@@ -200,8 +200,8 @@ in pkgs.testers.runNixOSTest {
     assert "CAST_CONTAINER_SANDBOX_ISOLATED" in eval_log, eval_log
     assert len(jobs) == 1 and jobs[0]["status"] == "succeeded" and jobs[0]["builder"] == "remote", jobs
     assert "CAST_CONTAINER_REMOTE_BUILD" in builder.succeed("nix-store -l " + shlex.quote(jobs[0]["drv_path"]))
-    inside("test -z \"$(find /sys/fs/cgroup/system.slice/castd.service -maxdepth 1 -name 'eval-*' -print)\"")
-    inside("systemctl restart castd; systemctl is-active castd")
+    inside("test -z \"$(find /sys/fs/cgroup/system.slice/cast.service -maxdepth 1 -name 'eval-*' -print)\"")
+    inside("systemctl restart cast; systemctl is-active cast")
     assert api("GET", "runs")[0]["id"] == run["id"]
     output = jobs[0]["outputs"][0]
     inside("nix-store --check-validity " + shlex.quote(output))

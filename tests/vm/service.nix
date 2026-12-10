@@ -4,7 +4,7 @@ pkgs.testers.runNixOSTest {
   nodes = {
     sqlite = { ... }: {
       imports = [ module ];
-      services.castd = {
+      services.cast = {
         enable = true;
         inherit package;
         settings.listen = "127.0.0.1:8090";
@@ -14,7 +14,7 @@ pkgs.testers.runNixOSTest {
     };
     postgres = { ... }: {
       imports = [ module ];
-      services.castd = {
+      services.cast = {
         enable = true;
         inherit package;
         database.createLocally = true;
@@ -27,18 +27,18 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     start_all()
     for machine, address in [(sqlite, "127.0.0.1:8090"), (postgres, "[::1]:8190")]:
-        machine.wait_for_unit("castd.service")
-        machine.succeed("test $(systemctl show castd -p NRestarts --value) = 0")
+        machine.wait_for_unit("cast.service")
+        machine.succeed("test $(systemctl show cast -p NRestarts --value) = 0")
         machine.succeed(f"curl -fsS http://{address}/health | grep '\"status\":\"ok\"'")
         machine.succeed(f"curl -fsS http://{address}/api/v1/repos | grep '\\[\\]'")
         machine.succeed("grep 'max-jobs = 0' /etc/nix/nix.conf")
-        machine.succeed("test $(systemctl show castd -p User --value) = castd")
-        machine.succeed("systemctl restart castd")
-        machine.wait_for_unit("castd.service")
+        machine.succeed("test $(systemctl show cast -p User --value) = cast")
+        machine.succeed("systemctl restart cast")
+        machine.wait_for_unit("cast.service")
         machine.succeed(f"curl -fsS http://{address}/health")
-    sqlite.succeed("test -f /var/lib/castd/server.db")
+    sqlite.succeed("test -f /var/lib/cast/server.db")
     sqlite.succeed("cast --help; cast admin --help; cast serve --help")
-    postgres.succeed("sudo -u postgres psql castd -c 'SELECT * FROM seaql_migrations'")
+    postgres.succeed("sudo -u postgres psql cast -c 'SELECT * FROM seaql_migrations'")
     print("CAST_SERVICE_OK")
   '';
 }

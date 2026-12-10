@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::server::forge::{
-    castd::{Castd, Page, Repo, bounded},
+    cast::{Cast, Page, Repo, bounded},
     config::{Config, Instance, Kind, token},
 };
 
@@ -170,7 +170,7 @@ impl Store {
 
 pub struct Follower {
     config: Arc<Config>,
-    castd: Castd,
+    cast: Cast,
     client: reqwest::Client,
     store: Store,
     repos: HashMap<String, Repo>,
@@ -240,11 +240,11 @@ fn describe(text: &str) -> String {
 }
 
 impl Follower {
-    pub fn new(config: Arc<Config>, castd: Castd) -> Result<Self> {
+    pub fn new(config: Arc<Config>, cast: Cast) -> Result<Self> {
         let store = Store::open(&config.state_directory)?;
         Ok(Self {
             config,
-            castd,
+            cast,
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(5))
@@ -272,7 +272,7 @@ impl Follower {
                 _ = stopped.changed() => break,
                 result = self.step(Duration::from_secs(30)) => {
                     if let Err(error) = result {
-                        tracing::warn!(%error, "following the castd feed");
+                        tracing::warn!(%error, "following the cast feed");
                         tokio::select! {
                             _ = stopped.changed() => break,
                             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -298,7 +298,7 @@ impl Follower {
             self.store.instances = configured;
             self.store.save()?;
         }
-        let (events, cursor) = match self.castd.feed(self.store.cursor, wait).await? {
+        let (events, cursor) = match self.cast.feed(self.store.cursor, wait).await? {
             Page::Gone { cursor } => {
                 tracing::warn!(
                     expired = self.store.cursor,
@@ -334,7 +334,7 @@ impl Follower {
     async fn resync(&mut self, only: Option<&std::collections::BTreeSet<String>>) -> Result<()> {
         let config = self.config.clone();
         self.repos.clear();
-        for repo in self.castd.repos().await? {
+        for repo in self.cast.repos().await? {
             let Some(target) = Self::target(&config, &repo)? else {
                 continue;
             };
@@ -346,7 +346,7 @@ impl Follower {
                 continue;
             }
             let mut seen = std::collections::HashSet::new();
-            for run in self.castd.runs(&repo.owner, &repo.name).await? {
+            for run in self.cast.runs(&repo.owner, &repo.name).await? {
                 let (id, commit) = (text(&run, "id"), text(&run, "commit"));
                 if crate::server::core::git::validate_object_id(&commit).is_err()
                     || !seen.insert(commit.clone())
@@ -377,7 +377,7 @@ impl Follower {
     async fn repository(&mut self, name: &str) -> Result<Option<Repo>> {
         if !self.repos.contains_key(name) {
             self.repos = self
-                .castd
+                .cast
                 .repos()
                 .await?
                 .into_iter()
@@ -628,7 +628,7 @@ impl Follower {
             let archive = directory
                 .path()
                 .join(crate::server::core::artifacts::file_name(&name));
-            let size = self.castd.artifact(&job, &name, &archive).await?;
+            let size = self.cast.artifact(&job, &name, &archive).await?;
             let file = crate::server::core::artifacts::file_name(&name);
             self.upload(target, &created, &archive, size, &file).await?;
         }

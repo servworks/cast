@@ -1,8 +1,8 @@
 self: { config, lib, pkgs, ... }:
 let
-  cfg = config.services.castd;
+  cfg = config.services.cast;
   format = pkgs.formats.toml { };
-  configFile = format.generate "castd.toml" cfg.settings;
+  configFile = format.generate "cast.toml" cfg.settings;
   state = cfg.settings.state.path;
   roots = cfg.settings.build.gc-roots;
   localPostgres = cfg.database.createLocally;
@@ -10,24 +10,24 @@ let
   graceParts = builtins.match "([0-9]+)(s|m|min|h)" grace;
   graceSeconds = if graceParts == null then 0 else
     lib.toInt (builtins.elemAt graceParts 0) * { s = 1; m = 60; min = 60; h = 3600; }.${builtins.elemAt graceParts 1};
-  health = pkgs.writeShellScript "castd-health" ''
+  health = pkgs.writeShellScript "cast-health" ''
     exec ${pkgs.curl}/bin/curl --fail --silent --show-error \
       --retry 30 --retry-delay 1 --retry-connrefused \
       --header ${lib.escapeShellArg "Host: ${builtins.head cfg.settings.allowed-hosts}"} \
       ${lib.escapeShellArg cfg.healthCheckUrl}
   '';
 in {
-  options.services.castd = {
+  options.services.cast = {
     enable = lib.mkEnableOption "cast remote Nix builder";
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.cast;
-      description = "Package containing castd, castadm, and cast.";
+      description = "Package containing cast.";
     };
     settings = lib.mkOption {
       type = format.type;
       default = { };
-      description = "castd TOML settings. Secret values must be file references.";
+      description = "cast TOML settings. Secret values must be file references.";
     };
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -53,7 +53,7 @@ in {
     memoryMax = lib.mkOption {
       type = lib.types.str;
       default = "16G";
-      description = "MemoryMax for castd, including its evaluation cgroup; at least eval.memory-limit plus headroom.";
+      description = "MemoryMax for cast, including its evaluation cgroup; at least eval.memory-limit plus headroom.";
     };
     memoryHigh = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -63,13 +63,13 @@ in {
     tasksMax = lib.mkOption {
       type = lib.types.int;
       default = 8192;
-      description = "TasksMax for castd and its evaluator and Git subprocesses.";
+      description = "TasksMax for cast and its evaluator and Git subprocesses.";
     };
     secretsKeyFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      example = "/var/lib/castd-secrets/key";
-      description = "Runtime file with the 32-byte job secrets key, passed to castd as the systemd credential secrets-key.";
+      example = "/var/lib/cast-secrets/key";
+      description = "Runtime file with the 32-byte job secrets key, passed to cast as the systemd credential secrets-key.";
     };
     stepPackages = lib.mkOption {
       type = lib.types.attrsOf lib.types.package;
@@ -83,39 +83,39 @@ in {
     assertions = [
       {
         assertion = cfg.environmentFile == null || !lib.hasPrefix "/nix/store/" cfg.environmentFile;
-        message = "castd environmentFile must not be in the Nix store.";
+        message = "cast environmentFile must not be in the Nix store.";
       }
       {
         assertion = graceParts != null;
-        message = "services.castd.settings.build.shutdown-grace must be a whole number of s, m, min or h, so the module can give systemd a longer stop timeout.";
+        message = "services.cast.settings.build.shutdown-grace must be a whole number of s, m, min or h, so the module can give systemd a longer stop timeout.";
       }
       {
         assertion = lib.all (path: lib.hasPrefix "/" path && !lib.hasPrefix "/nix/store/" path) (builtins.attrValues cfg.credentials);
-        message = "castd credential source files must be absolute runtime paths outside the Nix store.";
+        message = "cast credential source files must be absolute runtime paths outside the Nix store.";
       }
     ];
-    services.castd.settings = {
+    services.cast.settings = {
       listen = lib.mkDefault "[::]:8090";
       api-endpoint = lib.mkDefault "http://localhost:8090/";
       allowed-hosts = lib.mkDefault [ "localhost" "127.0.0.1" "[::1]" ];
-      state.path = lib.mkDefault "/var/lib/castd";
+      state.path = lib.mkDefault "/var/lib/cast";
       build.gc-roots = lib.mkDefault "/nix/var/nix/gcroots/per-user/cast";
       build.probe-expression = lib.mkDefault (toString (pkgs.writeText "cast-worker-probe.nix" (import ./worker-probe.nix { nixpkgs = pkgs.path; })));
       database.url = lib.mkDefault (if localPostgres then
-        "postgresql:///castd?host=/run/postgresql&user=castd"
+        "postgresql:///cast?host=/run/postgresql&user=cast"
         else "sqlite://${state}/server.db?mode=rwc");
       jobs.cast-step = lib.mapAttrs (_: package: "${package}/bin/cast") cfg.stepPackages;
       secrets = lib.mkIf (cfg.secretsKeyFile != null) {
-        key-file = "/run/credentials/castd.service/secrets-key";
+        key-file = "/run/credentials/cast.service/secrets-key";
       };
     };
-    services.castd.credentials = lib.mkIf (cfg.secretsKeyFile != null) {
+    services.cast.credentials = lib.mkIf (cfg.secretsKeyFile != null) {
       secrets-key = cfg.secretsKeyFile;
     };
-    users.groups.castd = { };
-    users.users.castd = { isSystemUser = true; group = "castd"; home = state; };
+    users.groups.cast = { };
+    users.users.cast = { isSystemUser = true; group = "cast"; home = state; };
     nix.settings = {
-      trusted-users = [ "castd" ];
+      trusted-users = [ "cast" ];
       max-jobs = lib.mkForce 0;
       builders = lib.mkForce "@${state}/machines";
       builders-use-substitutes = true;
@@ -123,17 +123,17 @@ in {
       experimental-features = [ "nix-command" "flakes" ];
     };
     systemd.tmpfiles.rules = [
-      "d ${state} 0750 castd castd -"
-      "f ${state}/machines 0640 castd castd -"
-      "d ${roots} 0750 castd castd -"
+      "d ${state} 0750 cast cast -"
+      "f ${state}/machines 0640 cast cast -"
+      "d ${roots} 0750 cast cast -"
     ];
     services.postgresql = lib.mkIf localPostgres {
       enable = true;
-      ensureDatabases = [ "castd" ];
-      ensureUsers = [ { name = "castd"; ensureDBOwnership = true; } ];
+      ensureDatabases = [ "cast" ];
+      ensureUsers = [ { name = "cast"; ensureDBOwnership = true; } ];
     };
     systemd.services.nix-daemon.environment.NIX_SSHOPTS = lib.mkDefault "-F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oIdentitiesOnly=yes";
-    systemd.services.castd = {
+    systemd.services.cast = {
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" "nix-daemon.socket" ] ++ lib.optional localPostgres "postgresql.target";
@@ -141,12 +141,12 @@ in {
       path = with pkgs; [ nix nix-eval-jobs bubblewrap git openssh zstd bash ];
       environment.HOME = state;
       serviceConfig = {
-        User = "castd";
-        Group = "castd";
+        User = "cast";
+        Group = "cast";
         DynamicUser = false;
-        StateDirectory = "castd";
+        StateDirectory = "cast";
         StateDirectoryMode = "0750";
-        RuntimeDirectory = "castd";
+        RuntimeDirectory = "cast";
         RuntimeDirectoryMode = "0700";
         WorkingDirectory = state;
         ExecStart = "${cfg.package}/bin/cast serve -f ${configFile} --mode ${cfg.mode}";

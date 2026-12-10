@@ -281,7 +281,7 @@ impl Snapshot {
                     enabled: Set(false),
                     poll_interval: Set(input.poll_interval as i64),
                     credentials_ref: Set(None),
-                    added_by: Set("castadm:import-state".into()),
+                    added_by: Set("cast admin:import-state".into()),
                     created_at: Set(database::now()),
                 }
                 .insert(&tx)

@@ -22,20 +22,20 @@ let
   });
   serverNode = postgres: { ... }: {
     imports = [ module ];
-    services.castd = {
+    services.cast = {
       enable = true; inherit package;
       database.createLocally = postgres;
       credentials = { token-secret = "/var/lib/import-token"; builder-key = "/var/lib/import-key"; };
       settings = {
         listen = "127.0.0.1:8090"; polling.spread = "0s";
         eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
-        build = { max-concurrent = 1; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
-        token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
+        build = { max-concurrent = 1; ssh-key-file = "/run/credentials/cast.service/builder-key"; };
+        token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
       };
     };
     systemd.tmpfiles.rules = [
-      "f /var/lib/import-token 0600 castd castd - 01234567890123456789012345678901"
-      "C /var/lib/import-key 0600 castd castd - ${keys.snakeOilPrivateKey}"
+      "f /var/lib/import-token 0600 cast cast - 01234567890123456789012345678901"
+      "C /var/lib/import-key 0600 cast cast - ${keys.snakeOilPrivateKey}"
     ];
     programs.ssh.extraConfig = ''
       Host builder
@@ -74,16 +74,16 @@ in pkgs.testers.runNixOSTest {
     builder.succeed("sudo -u git git -C /home/git/project init -b main; sudo -u git git -C /home/git/project add .; sudo -u git git -C /home/git/project -c user.name=Fixture -c user.email=fixture@example.test commit -m test:import")
     commit = builder.succeed("sudo -u git git -C /home/git/project rev-parse HEAD").strip()
     builder.succeed("test ! -e /project")
-    for machine, database in [(sqlite, "sqlite:///var/lib/castd/server.db?mode=rwc"), (postgres, "postgresql:///castd?host=/run/postgresql&user=castd")]:
+    for machine, database in [(sqlite, "sqlite:///var/lib/cast/server.db?mode=rwc"), (postgres, "postgresql:///cast?host=/run/postgresql&user=cast")]:
         with subtest(machine.name + " offline import, daemon reconciliation, CLI activation and actual SCP fetch"):
-            machine.wait_for_unit("castd.service")
-            machine.succeed("systemctl stop castd; mkdir /tmp/snapshot; cp ${repos} /tmp/snapshot/repos.json; cp ${machines} /tmp/snapshot/builders.json; chmod -R a+rX /tmp/snapshot")
+            machine.wait_for_unit("cast.service")
+            machine.succeed("systemctl stop cast; mkdir /tmp/snapshot; cp ${repos} /tmp/snapshot/repos.json; cp ${machines} /tmp/snapshot/builders.json; chmod -R a+rX /tmp/snapshot")
             before = machine.succeed("sha256sum /tmp/snapshot/*.json")
             preview = json.loads(machine.succeed("cast admin -f /not-present import-state /tmp/snapshot --dry-run"))
             assert preview["repositories"][0]["url"] == "git@builder:project", preview
             config = '[database]\nurl = ' + json.dumps(database) + '\n[token]\nhs256-secret-file = "/var/lib/import-token"\n'
             machine.succeed("printf %s " + shlex.quote(config) + " > /tmp/admin.toml")
-            adm = "sudo -u castd cast admin -f /tmp/admin.toml"
+            adm = "sudo -u cast cast admin -f /tmp/admin.toml"
             result = json.loads(machine.succeed(adm + " import-state /tmp/snapshot"))
             assert result["inserted"] == {"repositories":1,"builders":2,"systems":1}, result
             assert any("unpinned" in warning for warning in result["warnings"]), result
@@ -91,10 +91,10 @@ in pkgs.testers.runNixOSTest {
             assert repeated["inserted"] == {"repositories":0,"builders":0,"systems":0}, repeated
             assert repeated["unchanged"] == result["inserted"], repeated
             assert machine.succeed("sha256sum /tmp/snapshot/*.json") == before
-            machine.succeed("test ! -s /var/lib/castd/machines; systemctl start castd")
-            machine.wait_for_unit("castd.service")
-            machine.succeed("test ! -s /var/lib/castd/machines")
-            machine.succeed("grep 'max-jobs = 0' /etc/nix/nix.conf; test $(stat -c %a /run/castd/builder-key) = 600")
+            machine.succeed("test ! -s /var/lib/cast/machines; systemctl start cast")
+            machine.wait_for_unit("cast.service")
+            machine.succeed("test ! -s /var/lib/cast/machines")
+            machine.succeed("grep 'max-jobs = 0' /etc/nix/nix.conf; test $(stat -c %a /run/cast/builder-key) = 600")
             token = machine.succeed(adm + " make-token --sub import-fixture --admin '*/*'").strip()
             cli = "CAST_CONFIG=/tmp/client.toml cast"
             machine.succeed(cli + " login fixture http://127.0.0.1:8090 " + shlex.quote(token))
@@ -106,7 +106,7 @@ in pkgs.testers.runNixOSTest {
             proof = json.loads(machine.succeed(cli + " builder probe remote --system ${pkgs.stdenv.hostPlatform.system}", timeout=330))
             assert proof["ready"] is True
             expected = "ssh-ng://nix-ssh@builder?remote-program=cast-worker-v2-build-" + proof["proof"]["profile"]["profile_id"] + " ${pkgs.stdenv.hostPlatform.system}"
-            machine.succeed("grep -F " + shlex.quote(expected) + " /var/lib/castd/machines; test $(wc -l < /var/lib/castd/machines) = 1")
+            machine.succeed("grep -F " + shlex.quote(expected) + " /var/lib/cast/machines; test $(wc -l < /var/lib/cast/machines) = 1")
             machine.succeed(cli + " repo enable legacy/project")
             machine.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/api/v1/runs | jq -e 'length == 1 and .[0].status == \"succeeded\"'", timeout=120)
             runs = json.loads(machine.succeed(cli + " run list --all"))
@@ -120,8 +120,8 @@ in pkgs.testers.runNixOSTest {
             output = outputs[0]
             machine.succeed("grep imported " + shlex.quote(output))
             builder.succeed("nix path-info " + shlex.quote(output))
-            machine.succeed("systemctl restart castd")
-            machine.wait_for_unit("castd.service")
+            machine.succeed("systemctl restart cast")
+            machine.wait_for_unit("cast.service")
             assert len(json.loads(machine.succeed(cli + " run list --all"))) == 1
     print("CAST_IMPORT_VM_OK")
   '';

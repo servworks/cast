@@ -47,7 +47,7 @@ fn enabled() -> bool {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
-    pub castd: Url,
+    pub cast: Url,
     pub public_url: Option<Url>,
     pub token_file: PathBuf,
     pub state_directory: PathBuf,
@@ -150,7 +150,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        validate_endpoint(&self.castd)?;
+        validate_endpoint(&self.cast)?;
         if let Some(url) = &self.public_url {
             validate_endpoint(url)?;
         }
@@ -172,7 +172,7 @@ impl Config {
     }
 
     pub fn public_url(&self) -> &Url {
-        self.public_url.as_ref().unwrap_or(&self.castd)
+        self.public_url.as_ref().unwrap_or(&self.cast)
     }
 }
 

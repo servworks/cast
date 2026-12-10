@@ -15,23 +15,23 @@ use sha2::Sha256;
 use tokio::sync::Semaphore;
 
 use crate::server::forge::{
-    castd::Castd,
+    cast::Cast,
     config::{Config, Instance, Kind, secret},
 };
 
 #[derive(Clone)]
 pub struct Hooks {
     pub config: Arc<Config>,
-    pub castd: Castd,
+    pub cast: Cast,
     bodies: Arc<Semaphore>,
     receivers: Arc<Semaphore>,
 }
 
 impl Hooks {
-    pub fn new(config: Arc<Config>, castd: Castd) -> Self {
+    pub fn new(config: Arc<Config>, cast: Cast) -> Self {
         Self {
             config,
-            castd,
+            cast,
             bodies: Arc::new(Semaphore::new(64)),
             receivers: Arc::new(Semaphore::new(8)),
         }
@@ -337,11 +337,11 @@ async fn forward(
     name: &str,
     body: Value,
 ) -> Response {
-    let repositories = match hooks.castd.repos().await {
+    let repositories = match hooks.cast.repos().await {
         Ok(repositories) => repositories,
         Err(failure) => {
-            tracing::warn!(error = %failure, "listing castd repositories");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "castd is unavailable");
+            tracing::warn!(error = %failure, "listing cast repositories");
+            return error(StatusCode::SERVICE_UNAVAILABLE, "cast is unavailable");
         }
     };
     let mut matches = repositories.into_iter().filter(|repository| {
@@ -356,7 +356,7 @@ async fn forward(
         return error(StatusCode::CONFLICT, "several repositories use this remote");
     }
     match hooks
-        .castd
+        .cast
         .trigger(&repository.owner, &repository.name, &body)
         .await
     {
@@ -365,8 +365,8 @@ async fn forward(
             body,
         ),
         Err(failure) => {
-            tracing::warn!(error = %failure, "forwarding a trigger to castd");
-            error(StatusCode::SERVICE_UNAVAILABLE, "castd is unavailable")
+            tracing::warn!(error = %failure, "forwarding a trigger to cast");
+            error(StatusCode::SERVICE_UNAVAILABLE, "cast is unavailable")
         }
     }
 }

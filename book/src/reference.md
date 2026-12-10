@@ -43,17 +43,17 @@ cast builder add NAME --address HOST[:PORT] [--user nix-ssh] [--jobs 4]
   [--host-key 'ALGORITHM BASE64'] [--enabled]
 cast system list
 cast system set SYSTEM BUILDER
-castadm -f CONFIG make-token --sub SUBJECT [--validity 1y] [--name NAME]
+cast admin -f CONFIG make-token --sub SUBJECT [--validity 1y] [--name NAME]
   [--read PATTERN] [--control PATTERN] [--admin PATTERN]
-castadm -f CONFIG integration add NAME --repos PATTERN... [--scope trigger,feed,register]
-castadm -f CONFIG secret set NAME [--repo OWNER/NAME] [--ref PATTERN]... < VALUE
-castadm -f CONFIG secret list [--repo OWNER/NAME]
-castadm -f CONFIG secret rm NAME [--repo OWNER/NAME]
-castadm -f CONFIG gc [--dry-run]
-castadm -f CONFIG db migrate
-castadm -f CONFIG check-builders
-castadm -f CONFIG check-recipes [WORKTREE] [--branch B] [--default-branch B] [--repo OWNER/NAME]
-castadm -f CONFIG import-state STATE_DIR [--dry-run]
+cast admin -f CONFIG integration add NAME --repos PATTERN... [--scope trigger,feed,register]
+cast admin -f CONFIG secret set NAME [--repo OWNER/NAME] [--ref PATTERN]... < VALUE
+cast admin -f CONFIG secret list [--repo OWNER/NAME]
+cast admin -f CONFIG secret rm NAME [--repo OWNER/NAME]
+cast admin -f CONFIG gc [--dry-run]
+cast admin -f CONFIG db migrate
+cast admin -f CONFIG check-builders
+cast admin -f CONFIG check-recipes [WORKTREE] [--branch B] [--default-branch B] [--repo OWNER/NAME]
+cast admin -f CONFIG import-state STATE_DIR [--dry-run]
 ```
 
 These are compact synopsis alternatives, not literal pipe-separated commands.

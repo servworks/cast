@@ -19,14 +19,14 @@ same API.
 Issue an integration token for the repositories it serves:
 
 ```sh
-castadm integration add forge --repos 'team/*' --scope trigger,feed
+cast admin integration add forge --repos 'team/*' --scope trigger,feed
 ```
 
 Then configure and start it:
 
 ```toml
 listen = "127.0.0.1:8091"
-castd = "http://127.0.0.1:8090/"
+cast = "http://127.0.0.1:8090/"
 public-url = "https://ci.example.org/"
 token-file = "/run/credentials/cast-forge.service/integration"
 state-directory = "/var/lib/cast-forge"
@@ -62,8 +62,8 @@ services.cast-forge = {
 };
 ```
 
-- `castd` is where cast-forge reaches the API; `public-url` (default:
-  `castd`) is the base of the links in commit statuses.
+- `cast` is where cast-forge reaches the API; `public-url` (default:
+  `cast`) is the base of the links in commit statuses.
 - `state-directory` keeps the feed cursor and which run owns each commit's
   status, so a restart resumes where it stopped. If the cursor has expired, it
   posts the aggregate status of each commit's newest run, then follows the feed
@@ -73,7 +73,7 @@ services.cast-forge = {
 - Credentials are runtime files outside `/nix/store`, 16 to 4096 bytes, with
   trailing CR/LF removed. They are reread on every use.
 - A Cast repository belongs to a forge instance when its registered URL is
-  under that instance's `origin`; castd itself does not know which forge
+  under that instance's `origin`; cast itself does not know which forge
   hosts a repository.
 
 ## Push webhooks
@@ -90,7 +90,7 @@ against the repository itself, so a forged or stale delivery can't start a build
 of anything that isn't really there.
 
 Limits: 1 MiB per body read within three seconds, 64 bodies in flight and eight
-deliveries processed at a time; beyond that the answer is 429. Castd's own
+deliveries processed at a time; beyond that the answer is 429. Cast's own
 trigger admission bounds still apply.
 
 ## Pull requests

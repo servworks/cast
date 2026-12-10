@@ -7,7 +7,7 @@ read-only. Configure either OIDC or proxy authentication, not both.
 ## API tokens
 
 ```sh
-castadm -f /secure/admin.toml make-token --sub automation \
+cast admin -f /secure/admin.toml make-token --sub automation \
   --name nightly --validity 30d --read 'team/*' --control 'team/project'
 ```
 
@@ -27,7 +27,7 @@ do not need CSRF headers. Do not send bearer tokens to browser forms.
 [auth.oidc]
 issuer = "https://id.example.org/oauth2/openid/cast"
 client-id = "cast"
-client-secret-file = "/run/credentials/castd.service/oidc-secret"
+client-secret-file = "/run/credentials/cast.service/oidc-secret"
 admin-claim = "build_role"
 admin-value = "admin"
 ```

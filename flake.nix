@@ -25,10 +25,10 @@
         cast = self.packages.${system}.cast;
       });
 
-      nixosModules.castd = import ./nix/castd.nix self;
+      nixosModules.cast = import ./nix/cast.nix self;
       nixosModules.worker = import ./nix/worker.nix;
       nixosModules.cast-forge = import ./nix/forge.nix self;
-      nixosModules.default = self.nixosModules.castd;
+      nixosModules.default = self.nixosModules.cast;
 
       devShells = forAllSystems (system:
         let pkgs = import nixpkgs { inherit system; };

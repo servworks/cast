@@ -21,8 +21,8 @@ Add this repository as a pinned flake input named `cast`, then import its module
 
 ```nix
 { inputs, ... }: {
-  imports = [ inputs.cast.nixosModules.castd ];
-  services.castd = {
+  imports = [ inputs.cast.nixosModules.cast ];
+  services.cast = {
     enable = true;
     credentials = {
       token-secret = "/var/lib/cast-secrets/token-secret";
@@ -32,8 +32,8 @@ Add this repository as a pinned flake input named `cast`, then import its module
       listen = "127.0.0.1:8090";
       api-endpoint = "http://localhost:8090/";
       allowed-hosts = [ "localhost" "127.0.0.1" ];
-      token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
-      build.ssh-key-file = "/run/credentials/castd.service/builder-key";
+      token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
+      build.ssh-key-file = "/run/credentials/cast.service/builder-key";
     };
   };
 }
@@ -48,21 +48,21 @@ Nix store. Restrict that account and use the `ssh-ng` store protocol.
 Activate the configuration through your normal NixOS deployment process, then:
 
 ```sh
-systemctl status castd
+systemctl status cast
 curl --fail http://localhost:8090/health
 ```
 
 ## 2. Issue an administrator token
 
-`castadm` needs the **same database, issuer/public endpoint and signing secret**
+`cast admin` needs the **same database, issuer/public endpoint and signing secret**
 as the daemon. The NixOS module passes a generated config to the service; it does
-not install `/etc/castd.toml`. Create a restricted administrative config with
+not install `/etc/cast.toml`. Create a restricted administrative config with
 those matching settings. A service `LoadCredential` path exists only while that
 service runs and may not be readable from an ordinary shell. Give the admin tool
 a separately authorized runtime reference to the same key, not a different key.
 
 ```sh
-castadm -f /secure/admin.toml make-token --sub operator --admin '*/*' | cast login local http://localhost:8090 -
+cast admin -f /secure/admin.toml make-token --sub operator --admin '*/*' | cast login local http://localhost:8090 -
 cast health
 ```
 

@@ -14,19 +14,19 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.castd = {
+      services.cast = {
         enable = true;
         inherit package;
         credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090";
-          build.ssh-key-file = "/run/credentials/castd.service/builder-key";
-          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
+          build.ssh-key-file = "/run/credentials/cast.service/builder-key";
+          token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
         };
       };
       systemd.tmpfiles.rules = [
-        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
-        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast-token 0600 cast cast - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 cast cast - ${keys.snakeOilPrivateKey}"
       ];
       nix.settings.substituters = pkgs.lib.mkForce [ ];
       environment.systemPackages = [ package pkgs.jq ];
@@ -38,10 +38,10 @@ in pkgs.testers.runNixOSTest {
     import shlex
     start_all()
     builder.wait_for_unit("sshd.service")
-    server.wait_for_unit("castd.service")
-    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
-    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
+    server.wait_for_unit("cast.service")
+    server.succeed("install -o cast -g cast -m 600 /var/lib/cast-token /var/lib/cast/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/cast/test-key"\\n' > /var/lib/cast/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/cast/adm.toml make-token --sub test --admin '*/*'").strip()
     cli_prefix = "CAST_CONFIG=/tmp/cast-cli.toml cast"
     server.succeed(cli_prefix + " login fixture http://127.0.0.1:8090 " + shlex.quote(token))
 
@@ -65,7 +65,7 @@ in pkgs.testers.runNixOSTest {
     cli("builder", "add", "remote", "--address", "builder", "--jobs", "1", "--systems", "${pkgs.stdenv.hostPlatform.system}", "--host-key", candidate["candidate"], "--enabled")
     result = cli("builder", "check", "remote")
     assert result["reachable"], result
-    server.succeed("test ! -s /var/lib/castd/machines")
+    server.succeed("test ! -s /var/lib/cast/machines")
     assert cli("builder", "capabilities", "remote") == []
     inspection = cli("builder", "inspect", "remote")
     assert inspection["inspection_status"] == "available" and inspection["reported_system"] == "${pkgs.stdenv.hostPlatform.system}", inspection
@@ -73,7 +73,7 @@ in pkgs.testers.runNixOSTest {
     assert inspection["inventory"]["memory_total_bytes"] > 0 and inspection["inventory"]["store_available_bytes"] > 0, inspection
     assert "not a build allocation" in inspection["resource_scope"], inspection
     assert cli("builder", "capabilities", "remote") == []
-    server.succeed("test ! -s /var/lib/castd/machines")
+    server.succeed("test ! -s /var/lib/cast/machines")
     proof = cli("builder", "probe", "remote", "--system", "${pkgs.stdenv.hostPlatform.system}")
     assert proof["ready"] and proof["status"] == "verified", proof
     assert proof["proof"]["report"]["nonce"] == proof["generation"], proof
@@ -105,11 +105,11 @@ in pkgs.testers.runNixOSTest {
     print("CAST_EXECUTION_PROBE_OK nonce remote-store nested-offload-disabled")
     cli("system", "set", "${pkgs.stdenv.hostPlatform.system}", "remote")
     assert cli("system", "list")[0]["builder_name"] == "remote"
-    before = server.succeed("stat -c '%U:%G:%a' /var/lib/castd/machines /run/castd/builder-key; sha256sum /var/lib/castd/machines /run/castd/builder-key")
-    server.succeed("cp /var/lib/castd/adm.toml /tmp/check.toml; printf '\\n[build]\\nssh-key-file = \"/var/lib/cast-ssh\"\\n' >> /tmp/check.toml")
+    before = server.succeed("stat -c '%U:%G:%a' /var/lib/cast/machines /run/cast/builder-key; sha256sum /var/lib/cast/machines /run/cast/builder-key")
+    server.succeed("cp /var/lib/cast/adm.toml /tmp/check.toml; printf '\\n[build]\\nssh-key-file = \"/var/lib/cast-ssh\"\\n' >> /tmp/check.toml")
     checked = json.loads(server.succeed("cast admin -f /tmp/check.toml check-builders"))
     assert len(checked) == 1 and checked[0]["reachable"], checked
-    assert server.succeed("stat -c '%U:%G:%a' /var/lib/castd/machines /run/castd/builder-key; sha256sum /var/lib/castd/machines /run/castd/builder-key") == before
+    assert server.succeed("stat -c '%U:%G:%a' /var/lib/cast/machines /run/cast/builder-key; sha256sum /var/lib/cast/machines /run/cast/builder-key") == before
     builder.succeed("iptables -I INPUT -p tcp --dport 22 -j DROP; ip6tables -I INPUT -p tcp --dport 22 -j DROP")
     pending = cli("builder", "probe", "remote", "--system", "${pkgs.stdenv.hostPlatform.system}", "--no-wait")
     assert pending["status"] == "queued", pending
@@ -129,24 +129,24 @@ in pkgs.testers.runNixOSTest {
         print(server.succeed("cat /tmp/adm-status /tmp/adm-interrupt.json /tmp/adm-wrapper; find /tmp/adm-private -mindepth 1 -print"))
     builder.succeed("iptables -D INPUT -p tcp --dport 22 -j DROP; ip6tables -D INPUT -p tcp --dport 22 -j DROP")
     assert cli("builder", "probe", "remote", "--system", "${pkgs.stdenv.hostPlatform.system}")["ready"]
-    server.succeed("grep 'ssh-ng://nix-ssh@builder?remote-program=cast-worker-v2-build-.* ${pkgs.stdenv.hostPlatform.system}' /var/lib/castd/machines")
+    server.succeed("grep 'ssh-ng://nix-ssh@builder?remote-program=cast-worker-v2-build-.* ${pkgs.stdenv.hostPlatform.system}' /var/lib/cast/machines")
     server.succeed("grep 'max-jobs = 0' /etc/nix/nix.conf")
-    server.succeed("test $(stat -c %a /run/castd/builder-key) = 600; test $(stat -c %a /run/castd) = 700")
+    server.succeed("test $(stat -c %a /run/cast/builder-key) = 600; test $(stat -c %a /run/cast) = 700")
     expr = 'derivation { name = "cast-remote-proof"; system = "${pkgs.stdenv.hostPlatform.system}"; builder = "/bin/sh"; args = [ "-c" "echo remote-only > $out" ]; }'
-    server.succeed("printf %s " + shlex.quote(expr) + " > /var/lib/castd/proof.nix; chmod 644 /var/lib/castd/proof.nix")
+    server.succeed("printf %s " + shlex.quote(expr) + " > /var/lib/cast/proof.nix; chmod 644 /var/lib/cast/proof.nix")
     controller_flags = "--max-jobs 0 --option system cast-controller --option extra-platforms " + shlex.quote("")
-    output = server.succeed("runuser -u castd -- nix build --no-link --print-out-paths " + controller_flags + " --file /var/lib/castd/proof.nix 2>/tmp/build.log || { cat /tmp/build.log >&2; exit 1; }").strip()
+    output = server.succeed("runuser -u cast -- nix build --no-link --print-out-paths " + controller_flags + " --file /var/lib/cast/proof.nix 2>/tmp/build.log || { cat /tmp/build.log >&2; exit 1; }").strip()
     server.succeed("grep 'remote-only' " + shlex.quote(output))
     server.succeed("grep 'ssh-ng://nix-ssh@builder' /tmp/build.log")
     builder.succeed("nix path-info " + shlex.quote(output))
     preferred = expr.replace("cast-remote-proof", "cast-remote-preferred").replace('builder =', 'preferLocalBuild = true; builder =')
-    server.succeed("printf %s " + shlex.quote(preferred) + " > /var/lib/castd/preferred.nix; chmod 644 /var/lib/castd/preferred.nix")
-    preferred_output = server.succeed("runuser -u castd -- nix build --no-link --print-out-paths " + controller_flags + " --file /var/lib/castd/preferred.nix 2>/tmp/preferred.log || { cat /tmp/preferred.log >&2; exit 1; }").strip()
+    server.succeed("printf %s " + shlex.quote(preferred) + " > /var/lib/cast/preferred.nix; chmod 644 /var/lib/cast/preferred.nix")
+    preferred_output = server.succeed("runuser -u cast -- nix build --no-link --print-out-paths " + controller_flags + " --file /var/lib/cast/preferred.nix 2>/tmp/preferred.log || { cat /tmp/preferred.log >&2; exit 1; }").strip()
     builder.succeed("nix path-info " + shlex.quote(preferred_output))
     server.succeed("grep 'ssh-ng://nix-ssh@builder' /tmp/preferred.log")
-    server.succeed("printf stale > /var/lib/castd/machines; systemctl restart castd")
-    server.wait_for_unit("castd.service")
-    server.succeed("grep 'ssh-ng://nix-ssh@builder' /var/lib/castd/machines")
+    server.succeed("printf stale > /var/lib/cast/machines; systemctl restart cast")
+    server.wait_for_unit("cast.service")
+    server.succeed("grep 'ssh-ng://nix-ssh@builder' /var/lib/cast/machines")
     machine["host_key"] = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
     api("POST", "builders", machine)
     assert not cli("builder", "capabilities", "remote")[0]["current"]
@@ -167,9 +167,9 @@ in pkgs.testers.runNixOSTest {
     machine["host_key"] = candidate["candidate"]
     machine["enabled"] = False
     api("POST", "builders", machine)
-    server.succeed("test ! -s /var/lib/castd/machines")
-    server.succeed("sed -i s/remote-proof/no-local-fallback/ /var/lib/castd/proof.nix")
-    server.fail("timeout 15 runuser -u castd -- nix build --no-link " + controller_flags + " --file /var/lib/castd/proof.nix > /tmp/no-builder.log 2>&1")
+    server.succeed("test ! -s /var/lib/cast/machines")
+    server.succeed("sed -i s/remote-proof/no-local-fallback/ /var/lib/cast/proof.nix")
+    server.fail("timeout 15 runuser -u cast -- nix build --no-link " + controller_flags + " --file /var/lib/cast/proof.nix > /tmp/no-builder.log 2>&1")
     print(server.succeed("cat /tmp/no-builder.log"))
     server.succeed("grep -Ei 'no available machine|no available builder|unable to start any build|cannot build' /tmp/no-builder.log")
     cli("builder", "remove", "remote")

@@ -19,7 +19,7 @@ use axum::{
     routing::{any, get, post},
 };
 use cast::server::forge::{
-    castd::Castd,
+    cast::Cast,
     config::{Config, Instance, Kind},
     hooks::{Hooks, router},
     status::Follower,
@@ -211,7 +211,7 @@ struct Fixture {
     state: AppState,
     forge: Recorded,
     config: Arc<Config>,
-    castd: Castd,
+    cast: Cast,
     head: String,
     feature: String,
     fork: String,
@@ -229,7 +229,7 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn hooks(&self) -> Router {
-        router(Hooks::new(self.config.clone(), self.castd.clone()))
+        router(Hooks::new(self.config.clone(), self.cast.clone()))
     }
 
     fn payload(&self, reference: &str, commit: &str) -> Value {
@@ -249,7 +249,7 @@ impl Fixture {
     }
 
     fn follower(&self) -> Result<Follower> {
-        Ok(Follower::new(self.config.clone(), self.castd.clone())?
+        Ok(Follower::new(self.config.clone(), self.cast.clone())?
             .with_retry_cap(Duration::from_millis(20)))
     }
 
@@ -361,7 +361,7 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
     config.build.gc_roots = root.path().join("roots");
     config.database.url = format!(
         "sqlite://{}?mode=rwc",
-        root.path().join("castd.db").display()
+        root.path().join("cast.db").display()
     );
     config.token.hs256_secret_file = Some(token_secret);
     let state = AppState::connect(config).await?;
@@ -385,11 +385,11 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
     std::fs::write(&forge_token, "forge-token-value-123")?;
     let hook_secret = root.path().join("hook-secret");
     std::fs::write(&hook_secret, SECRET)?;
-    let (castd_address, castd_task) = serve(cast::server::api::router(state.clone())).await?;
-    let castd_url: url::Url = format!("http://{castd_address}/").parse()?;
+    let (cast_address, cast_task) = serve(cast::server::api::router(state.clone())).await?;
+    let cast_url: url::Url = format!("http://{cast_address}/").parse()?;
     let config = Arc::new(Config {
         listen: "127.0.0.1:0".parse()?,
-        castd: castd_url.clone(),
+        cast: cast_url.clone(),
         public_url: Some("https://ci.example/".parse()?),
         token_file: token_file.clone(),
         state_directory: root.path().join("forge-state"),
@@ -407,7 +407,7 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
         )]),
     });
     Ok(Fixture {
-        castd: Castd::new(castd_url, token_file)?,
+        cast: Cast::new(cast_url, token_file)?,
         _root: root,
         state,
         forge,
@@ -416,7 +416,7 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
         feature,
         fork,
         origin,
-        tasks: vec![forge_task, castd_task],
+        tasks: vec![forge_task, cast_task],
     })
 }
 
@@ -474,7 +474,7 @@ fn signed(kind: Kind, id: &str, event: &str, body: &[u8], secret: &[u8]) -> Requ
 }
 
 #[tokio::test]
-async fn signed_pushes_become_triggers_that_castd_verifies() -> Result<()> {
+async fn signed_pushes_become_triggers_that_cast_verifies() -> Result<()> {
     for kind in [Kind::Github, Kind::Gitea] {
         let f = fixture(kind).await?;
         let payload = f.payload("refs/heads/main", &f.head);
@@ -845,7 +845,7 @@ fn pull_request(f: &Fixture, action: &str, number: u64, head: (&str, &str, &str)
 }
 
 #[tokio::test]
-async fn pull_requests_become_changes_whose_trust_castd_decides() -> Result<()> {
+async fn pull_requests_become_changes_whose_trust_cast_decides() -> Result<()> {
     for kind in [Kind::Gitea, Kind::Github] {
         let f = fixture(kind).await?;
         let fork = f.fork.clone();
@@ -1115,8 +1115,8 @@ async fn body_and_receiver_bounds_apply_before_reading_and_release_after_cancell
             held.push(socket);
         }
     });
-    let castd = Castd::new(silent, f.config.token_file.clone())?;
-    let app = router(Hooks::new(f.config.clone(), castd));
+    let cast = Cast::new(silent, f.config.token_file.clone())?;
+    let app = router(Hooks::new(f.config.clone(), cast));
     for index in 0..8 {
         let app = app.clone();
         let request = push(&format!("held-{index}"), &f.head);
@@ -1199,7 +1199,7 @@ async fn tag_pushes_are_verified_against_remote_tags_under_the_tag_policy() -> R
 }
 
 #[tokio::test]
-async fn pushes_reach_castd_only_for_one_enabled_registration_and_a_wanted_ref() -> Result<()> {
+async fn pushes_reach_cast_only_for_one_enabled_registration_and_a_wanted_ref() -> Result<()> {
     let kind = Kind::Github;
     let f = fixture(kind).await?;
     for case in ["unknown", "deleted", "zero", "branch", "notes"] {
@@ -1397,7 +1397,7 @@ async fn rate_limits_pause_delivery_until_the_forge_allows_it() -> Result<()> {
         let f = fixture(kind).await?;
         let parent = f.run().await?;
         finish(&f, &parent, "succeeded").await?;
-        let mut follower = Follower::new(f.config.clone(), f.castd.clone())?
+        let mut follower = Follower::new(f.config.clone(), f.cast.clone())?
             .with_retry_cap(Duration::from_secs(10));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         let answer = match kind {
@@ -1438,7 +1438,7 @@ async fn a_rate_limit_pause_survives_a_follower_restart() -> Result<()> {
         .push_back(Answer::Code(429, vec![("retry-after", "3".into())]));
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let first =
-        Follower::new(f.config.clone(), f.castd.clone())?.with_retry_cap(Duration::from_secs(10));
+        Follower::new(f.config.clone(), f.cast.clone())?.with_retry_cap(Duration::from_secs(10));
     let running = tokio::spawn(first.run(stopped));
     tokio::time::timeout(Duration::from_secs(5), async {
         while f.arrivals().is_empty() {
@@ -1450,7 +1450,7 @@ async fn a_rate_limit_pause_survives_a_follower_restart() -> Result<()> {
     stop.send(true)?;
     tokio::time::timeout(Duration::from_secs(2), running).await??;
     let mut second =
-        Follower::new(f.config.clone(), f.castd.clone())?.with_retry_cap(Duration::from_secs(10));
+        Follower::new(f.config.clone(), f.cast.clone())?.with_retry_cap(Duration::from_secs(10));
     drain(&mut second).await?;
     let arrivals = f.arrivals();
     assert_eq!(arrivals.len(), 2, "one refused and one accepted request");
@@ -1473,7 +1473,7 @@ async fn a_newly_configured_forge_gets_the_current_statuses_once() -> Result<()>
     row.update(&f.state.db).await?;
     let mut unconfigured = (*f.config).clone();
     unconfigured.forges.clear();
-    let mut before = Follower::new(Arc::new(unconfigured), f.castd.clone())?;
+    let mut before = Follower::new(Arc::new(unconfigured), f.cast.clone())?;
     drain(&mut before).await?;
     assert!(before.cursor() > 0 && f.statuses().is_empty());
     drop(before);
@@ -1599,7 +1599,7 @@ async fn statuses_follow_the_current_registration_of_a_repository() -> Result<()
     let mut unrelated = (*f.config).clone();
     unrelated.state_directory = f.config.state_directory.with_file_name("unrelated-state");
     unrelated.forges.get_mut("local").unwrap().origin = "https://elsewhere.example/".parse()?;
-    let mut unrelated = Follower::new(Arc::new(unrelated), f.castd.clone())?;
+    let mut unrelated = Follower::new(Arc::new(unrelated), f.cast.clone())?;
     drain(&mut unrelated).await?;
     assert!(unrelated.cursor() > 0);
     assert_eq!(paths().len(), 4, "unmatched remotes are not reported");

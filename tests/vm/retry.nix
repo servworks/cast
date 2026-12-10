@@ -65,19 +65,19 @@ in pkgs.testers.runNixOSTest {
     };
     server = { ... }: {
       imports = [ module ];
-      services.castd = {
+      services.cast = {
         enable = true; inherit package;
         credentials = { token-secret = "/var/lib/cast-token"; builder-key = "/var/lib/cast-ssh"; };
         settings = {
           listen = "127.0.0.1:8090"; polling.spread = "0s";
           eval = { workers = 1; max-memory-size = 128; memory-limit = 512 * 1024 * 1024; };
-          build = { max-concurrent = 1; timeout = "120s"; max-silent-time = "60s"; ssh-key-file = "/run/credentials/castd.service/builder-key"; };
-          token.hs256-secret-file = "/run/credentials/castd.service/token-secret";
+          build = { max-concurrent = 1; timeout = "120s"; max-silent-time = "60s"; ssh-key-file = "/run/credentials/cast.service/builder-key"; };
+          token.hs256-secret-file = "/run/credentials/cast.service/token-secret";
         };
       };
       systemd.tmpfiles.rules = [
-        "f /var/lib/cast-token 0600 castd castd - 01234567890123456789012345678901"
-        "C /var/lib/cast-ssh 0600 castd castd - ${keys.snakeOilPrivateKey}"
+        "f /var/lib/cast-token 0600 cast cast - 01234567890123456789012345678901"
+        "C /var/lib/cast-ssh 0600 cast cast - ${keys.snakeOilPrivateKey}"
       ];
       nix.settings = { substituters = pkgs.lib.mkForce [ "http://origin:8082" ]; download-attempts = 1; };
       environment.systemPackages = [ package pkgs.jq ];
@@ -91,10 +91,10 @@ in pkgs.testers.runNixOSTest {
     origin.wait_for_unit("git-fixture.service")
     origin.wait_for_unit("cache-fixture.service")
     builder.wait_for_unit("sshd.service")
-    server.wait_for_unit("castd.service")
-    server.succeed("install -o castd -g castd -m 600 /var/lib/cast-token /var/lib/castd/test-key")
-    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/castd/test-key"\\n' > /var/lib/castd/adm.toml""")
-    token = server.succeed("cast admin -f /var/lib/castd/adm.toml make-token --sub test --admin '*/*'").strip()
+    server.wait_for_unit("cast.service")
+    server.succeed("install -o cast -g cast -m 600 /var/lib/cast-token /var/lib/cast/test-key")
+    server.succeed("""printf '[token]\\nhs256-secret-file = "/var/lib/cast/test-key"\\n' > /var/lib/cast/adm.toml""")
+    token = server.succeed("cast admin -f /var/lib/cast/adm.toml make-token --sub test --admin '*/*'").strip()
     server.succeed(f"cast login test http://127.0.0.1:8090 '{token}'")
 
     def api(method, path, body=None):
@@ -130,7 +130,7 @@ in pkgs.testers.runNixOSTest {
     assert counts == {"/nar/retry.nar": 2, "/nar/never.nar": 2}, counts
     server.succeed("grep 'max-jobs = 0' /etc/nix/nix.conf")
     server.succeed("test $(find /nix/var/nix/gcroots/per-user/cast/latest -type l | wc -l) -eq 2")
-    server.succeed("test -z \"$(find /var/lib/castd/gcroots /nix/var/nix/gcroots/per-user/cast/runs -type l -print)\"")
+    server.succeed("test -z \"$(find /var/lib/cast/gcroots /nix/var/nix/gcroots/per-user/cast/runs -type l -print)\"")
     server.succeed("cat " + retried["outputs"][0] + " | grep retry")
     server.succeed("cat " + rebuilt["outputs"][0] + " | grep never")
     print("CAST_RETRY_FALLBACK_OK")

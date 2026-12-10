@@ -269,7 +269,7 @@ async fn issue(
         subject: Set(sub),
         scopes: Set(serde_json::to_value(&claims.access)?),
         expiry: Set(i64::try_from(claims.exp)?),
-        issued_by: Set("castadm".into()),
+        issued_by: Set("cast admin".into()),
         revoked: Set(false),
     }
     .insert(db)

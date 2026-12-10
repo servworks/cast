@@ -10,8 +10,8 @@ and the deployment's companion pin service, not an upstream bankd feature.
 bank-endpoint = "https://cache.example.org/"
 direct-endpoint = "https://cache-direct.example.org/"
 pin-endpoint = "https://cache.example.org/"
-bank-token-file = "/run/credentials/castd.service/bank-token"
-pin-token-file = "/run/credentials/castd.service/pin-token"
+bank-token-file = "/run/credentials/cast.service/bank-token"
+pin-token-file = "/run/credentials/cast.service/pin-token"
 upstream = "https://cache.nixos.org"
 default-cache = "packages"
 ```
@@ -59,8 +59,8 @@ A pin belongs to the first repository that publishes it. A publication from any
 other repository fails permanently with `pin NAME is owned by OWNER/REPO`, so
 one repository's `.cast.lua` or admin cannot repoint another's deployment pin.
 Ownership is seeded from existing pins at startup. Global administrators manage
-it with `castadm pin list`, `castadm pin release NAME` and
-`castadm pin transfer NAME OWNER/REPO`, or through `GET /api/v1/pins`,
+it with `cast admin pin list`, `cast admin pin release NAME` and
+`cast admin pin transfer NAME OWNER/REPO`, or through `GET /api/v1/pins`,
 `DELETE /api/v1/pins/{key}` and `POST /api/v1/pins/{key}/transfer`.
 
 A repository may publish only to `publish.default-cache` until a global

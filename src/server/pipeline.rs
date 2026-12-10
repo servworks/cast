@@ -757,7 +757,7 @@ async fn evaluate_inner(
     group = if settings.sandbox {
         Some(
             cgroups
-                .context("evaluation requires the delegated castd.service memory cgroup")?
+                .context("evaluation requires the delegated cast.service memory cgroup")?
                 .create(&run.id, state.config.eval.memory_limit)?,
         )
     } else {

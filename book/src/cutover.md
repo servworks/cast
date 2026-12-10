@@ -145,7 +145,7 @@ Cast moved its own CI this way, and its `.github/workflows` are gone.
   `cast-linux-arm64` artifacts for `cast-forge` to attach. The `verify-*`
   jobs run bubblewrap, so they need the `userns` feature and label on both
   workers; the aarch64
-  one also needs `services.castd.stepPackages.aarch64-linux`.
+  one also needs `services.cast.stepPackages.aarch64-linux`.
   `oslo make test-release` runs this block in a VM test with an x86 worker and
   an emulated aarch64 one; the host needs aarch64 emulation or an aarch64
   builder.

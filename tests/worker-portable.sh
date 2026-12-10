@@ -10,8 +10,8 @@ work=$(mktemp -d "$base/run.XXXXXX")
 printf '%s\n' "$work" > "$base/latest"
 qemu_pid= controller_invocation= git_pid=
 cleanup() {
-  if [[ -n $controller_invocation && $(systemctl --user show castd.service -p InvocationID --value) == "$controller_invocation" ]]; then
-    systemctl --user stop castd.service || true
+  if [[ -n $controller_invocation && $(systemctl --user show cast.service -p InvocationID --value) == "$controller_invocation" ]]; then
+    systemctl --user stop cast.service || true
   fi
   for pid in "$git_pid" "$qemu_pid"; do
     if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
@@ -111,17 +111,17 @@ EOF
 bin="$PWD/target/debug"
 "$bin/cast" admin -f "$work/server.toml" db migrate
 token=$("$bin/cast" admin -f "$work/server.toml" make-token --sub fixture --admin '*/*' --validity 1h)
-[[ $(systemctl --user show castd.service -p LoadState --value) == not-found ]] || { echo 'Refusing to replace an existing user castd.service.' >&2; exit 1; }
-systemd-run --user --collect --unit=castd --property=Type=exec --property=Delegate=memory \
+[[ $(systemctl --user show cast.service -p LoadState --value) == not-found ]] || { echo 'Refusing to replace an existing user cast.service.' >&2; exit 1; }
+systemd-run --user --collect --unit=cast --property=Type=exec --property=Delegate=memory \
   --property="StandardOutput=append:$work/server.log" --property="StandardError=append:$work/server.log" \
   --setenv="PATH=$PATH" --setenv="NIX_CONFIG=$NIX_CONFIG" --setenv=NIX_USER_CONF_FILES=/dev/null \
   "$bin/cast" serve -f "$work/server.toml"
-controller_invocation=$(systemctl --user show castd.service -p InvocationID --value)
+controller_invocation=$(systemctl --user show cast.service -p InvocationID --value)
 address=
 for _ in $(seq 1 100); do
   address=$(grep -oE '127\.0\.0\.1:[0-9]+' "$work/server.log" | tail -1 || true)
   if [[ -n $address ]] && curl -fsS "http://$address/health" >/dev/null; then break; fi
-  systemctl --user is-active --quiet castd.service
+  systemctl --user is-active --quiet cast.service
   sleep 0.1
 done
 api() { curl --fail-with-body -sS -H "Authorization: Bearer $token" -H 'Content-Type: application/json' "$@"; }
