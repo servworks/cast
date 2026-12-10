@@ -18,7 +18,7 @@ let
         "sha256-gCdX/Ni2RbK69KMJFVzK72QSuDFVVQM2deiKXH3AvoI=";
     };
     pname = "cast";
-    version = "0.1.6";
+    version = "0.1.7";
     strictDeps = true;
     nativeBuildInputs = [ pkgs.buildPackages.pkg-config ];
     nativeCheckInputs = [ pkgs.buildPackages.git ];
