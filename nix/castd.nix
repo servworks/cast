@@ -100,7 +100,7 @@ in {
       allowed-hosts = lib.mkDefault [ "localhost" "127.0.0.1" "[::1]" ];
       state.path = lib.mkDefault "/var/lib/castd";
       build.gc-roots = lib.mkDefault "/nix/var/nix/gcroots/per-user/cast";
-      build.probe-expression = lib.mkDefault (toString self.packages.${pkgs.stdenv.hostPlatform.system}.cast-probe);
+      build.probe-expression = lib.mkDefault (toString (pkgs.writeText "cast-worker-probe.nix" (import ./worker-probe.nix { nixpkgs = pkgs.path; })));
       database.url = lib.mkDefault (if localPostgres then
         "postgresql:///castd?host=/run/postgresql&user=castd"
         else "sqlite://${state}/server.db?mode=rwc");
