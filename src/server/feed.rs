@@ -34,6 +34,9 @@ pub async fn record<C: ConnectionTrait>(
     kind: &str,
     mut data: Map<String, Value>,
 ) -> Result<i64> {
+    if parent.repo_id == crate::server::api::exec::ADHOC_REPO_ID {
+        return Ok(0);
+    }
     data.insert("ref".into(), json!(parent.branch));
     data.insert("commit".into(), json!(parent.commit));
     let event = database::entities::run_event::Entity::find_by_id(&parent.id)
@@ -71,6 +74,9 @@ pub async fn append(
     kind: &str,
     data: Map<String, Value>,
 ) -> Result<i64> {
+    if parent.repo_id == crate::server::api::exec::ADHOC_REPO_ID {
+        return Ok(0);
+    }
     let transaction = state.db.begin().await?;
     let seq = record(&transaction, parent, kind, data).await?;
     transaction.commit().await?;
@@ -105,6 +111,9 @@ pub async fn record_run<C: ConnectionTrait>(db: &C, id: &str) -> Result<()> {
     let Some(parent) = run::Entity::find_by_id(id).one(db).await? else {
         return Ok(());
     };
+    if parent.repo_id == crate::server::api::exec::ADHOC_REPO_ID {
+        return Ok(());
+    }
     let (kind, mut data) = match parent.status.as_str() {
         "queued" => ("run.created", Map::new()),
         "building" => ("run.planned", plan(&parent.config)),
@@ -233,6 +242,9 @@ pub async fn append_recipe_started(state: &AppState, row: &job::Model) -> Result
 
 /// Records `job.finished` for each finished CI job and recipe the feed has not announced.
 pub async fn record_finished<C: ConnectionTrait>(db: &C, parent: &run::Model) -> Result<bool> {
+    if parent.repo_id == crate::server::api::exec::ADHOC_REPO_ID {
+        return Ok(false);
+    }
     let rows = job::Entity::find()
         .filter(job::Column::RunId.eq(&parent.id))
         .all(db)
@@ -308,7 +320,7 @@ pub async fn append_finished(state: &AppState, id: &str) -> Result<()> {
 }
 
 pub async fn expire(state: &AppState, age: Duration) -> Result<u64> {
-    let cutoff = database::now() - i64::try_from(age.as_millis()).unwrap_or(i64::MAX);
+    let cutoff = database::now().saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
     let newest = feed::Entity::find()
         .order_by_desc(feed::Column::Seq)
         .one(&state.db)
@@ -399,6 +411,9 @@ pub async fn read(
         }
         let mut events = Vec::new();
         for row in rows {
+            if row.repo_id == crate::server::api::exec::ADHOC_REPO_ID {
+                continue;
+            }
             if !names.contains_key(&row.repo_id) {
                 let name = repo::Entity::find_by_id(&row.repo_id)
                     .one(&state.db)

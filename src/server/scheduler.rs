@@ -38,20 +38,25 @@ impl Rotation {
         jobs: &'a [job::Model],
         active_drvs: &HashSet<String>,
     ) -> Option<&'a job::Model> {
-        let start = self
-            .last
-            .as_ref()
-            .and_then(|last| runs.iter().position(|run| &run.id == last))
-            .map_or(0, |index| (index + 1) % runs.len().max(1));
-        for offset in 0..runs.len() {
-            let run = &runs[(start + offset) % runs.len()];
-            // The run's first job not already building elsewhere, not just its first job.
-            if let Some(job) = jobs
-                .iter()
-                .find(|job| job.run_id == run.id && !active_drvs.contains(&job.drv_path))
-            {
-                self.last = Some(run.id.clone());
-                return Some(job);
+        let mut tiers: Vec<i32> = runs.iter().map(|run| run.priority).collect();
+        tiers.sort_unstable_by(|a, b| b.cmp(a));
+        tiers.dedup();
+        for tier in tiers {
+            let group: Vec<&run::Model> = runs.iter().filter(|run| run.priority == tier).collect();
+            let start = self
+                .last
+                .as_ref()
+                .and_then(|last| group.iter().position(|run| &run.id == last))
+                .map_or(0, |index| (index + 1) % group.len().max(1));
+            for offset in 0..group.len() {
+                let run = group[(start + offset) % group.len()];
+                if let Some(job) = jobs
+                    .iter()
+                    .find(|job| job.run_id == run.id && !active_drvs.contains(&job.drv_path))
+                {
+                    self.last = Some(run.id.clone());
+                    return Some(job);
+                }
             }
         }
         None
@@ -295,6 +300,7 @@ async fn dispatch(
     }
     let runs = run::Entity::find()
         .filter(run::Column::Status.eq("building"))
+        .order_by_desc(run::Column::Priority)
         .order_by_asc(run::Column::CreatedAt)
         .order_by_asc(run::Column::Id)
         .all(&state.db)
@@ -467,7 +473,10 @@ async fn execute(
             } else {
                 crate::server::attempts::finish(state, &attempt_id, &result).await?;
             }
-            if let Ok(result) = &result && result.status.success() {
+            if let Ok(result) = &result
+                && result.status.success()
+                && parent.repo_id != crate::server::api::exec::ADHOC_REPO_ID
+            {
                 roots::promote(state, &parent, job, &result.outputs).await?;
             }
             let retryable = match &result {
@@ -757,6 +766,9 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
         crate::server::feed::record_run(&tx, id).await?;
         tx.commit().await?;
         state.feed.notify();
+    }
+    if let Ok(mut secrets) = state.ephemeral_secrets.lock() {
+        secrets.remove(id);
     }
     roots::cleanup_run(state, id).await
 }
@@ -1085,7 +1097,7 @@ mod tests {
 
     #[test]
     fn rotates_runs_without_reordering_jobs_or_duplicating_active_derivations() {
-        fn run(id: &str) -> run::Model {
+        fn run_with_priority(id: &str, priority: i32) -> run::Model {
             run::Model {
                 id: id.into(),
                 repo_id: "r".into(),
@@ -1093,6 +1105,7 @@ mod tests {
                 commit: "a".repeat(40),
                 tree_hash: None,
                 status: "building".into(),
+                priority,
                 created_at: 0,
                 started_at: None,
                 finished_at: None,
@@ -1100,6 +1113,9 @@ mod tests {
                 config: Value::Null,
                 error: None,
             }
+        }
+        fn run(id: &str) -> run::Model {
+            run_with_priority(id, 0)
         }
         fn job(run: &str, id: &str) -> job::Model {
             job::Model {
@@ -1154,5 +1170,28 @@ mod tests {
                 .map(|job| job.id.as_str()),
             Some("later")
         );
+
+        let prioritized = vec![
+            run_with_priority("high", 10),
+            run_with_priority("norm-a", 0),
+            run_with_priority("norm-b", 0),
+            run_with_priority("low", -10),
+        ];
+        let mut pjobs = vec![
+            job("low", "l1"),
+            job("norm-a", "na1"),
+            job("norm-b", "nb1"),
+            job("high", "h1"),
+            job("high", "h2"),
+            job("norm-a", "na2"),
+        ];
+        let mut prio_rotation = Rotation::default();
+        let mut prio_order = Vec::new();
+        while let Some(next) = prio_rotation.next(&prioritized, &pjobs, &HashSet::new()) {
+            let id = next.id.clone();
+            pjobs.retain(|job| job.id != id);
+            prio_order.push(id);
+        }
+        assert_eq!(prio_order, ["h1", "h2", "na1", "nb1", "na2", "l1"]);
     }
 }

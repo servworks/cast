@@ -32,6 +32,9 @@ pub async fn lookup(
     {
         return Ok(candidate);
     }
+    if parent.repo_id == crate::server::api::exec::ADHOC_REPO_ID {
+        return Ok(Candidate::None);
+    }
     let Some(tree) = &parent.tree_hash else {
         return Ok(Candidate::None);
     };

@@ -47,7 +47,7 @@ Nested data stays in tables. Unknown settings are errors. The reserved API membe
 and recipe declarations validate immediately, with source/line diagnostics.
 
 `cast.recipe { name = "...", ... }` registers a named recipe. It inherits the
-final repository settings and may override `flake_dir`, `attribute`, `discovery`, `lock_file`
+final repository settings and may override `desc`, `flake_dir`, `attribute`, `discovery`, `lock_file`
 and `cache`. Cache overrides merge their named fields with repository defaults.
 `branches` is repository-wide, not a per-recipe option.
 
@@ -154,6 +154,13 @@ cast.job { name = "lint", packages = { "shellcheck" }, run = "shellcheck scripts
 ```
 
 - `name` identifies the job; registering the same name again replaces it.
+- `desc` is an optional human-readable description shown by `cast exec --list`.
+- `inputs = { "Cargo.toml", "Cargo.lock", "src/**" }` lists workspace globs that
+  narrow the content-addressed Action Cache key for remote `cast exec --remote`
+  runs. When omitted, `cacheable` defaults to `false`; when set (and `network = false`,
+  no `secrets`), `cacheable` defaults to `true`.
+- `cacheable = false` explicitly opts a job out of the remote Action Cache.
+  Jobs that declare `secrets` are never action-cached.
 - `run` is a bash script that runs in the repository checkout with
   `set -euo pipefail`. A non-zero exit fails the job.
 - `shell = ".#name"` uses `devShells.<system>.<name>` of the repository flake.

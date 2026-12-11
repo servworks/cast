@@ -60,8 +60,11 @@ pub fn inspect(path: &Path) -> Result<Contents> {
         }
         let size = number(&header[124..136])?;
         let data = offset + 512;
+        let padded = size
+            .checked_next_multiple_of(512)
+            .context("tar entry size overflow")?;
         offset = data
-            .checked_add(size.div_ceil(512) * 512)
+            .checked_add(padded)
             .context("tar entry size overflow")?;
         ensure!(offset <= length, "the artifact archive is truncated");
         match header[156] {
@@ -155,9 +158,9 @@ struct Entry<'a> {
 
 impl Entry<'_> {
     fn read(&mut self, offset: u64, length: u64) -> Result<Option<Vec<u8>>> {
-        match offset.checked_add(length) {
-            Some(end) if end <= self.size && length <= 1 << 20 => {
-                Ok(Some(read(self.file, self.start + offset, length as usize)?))
+        match (offset.checked_add(length), self.start.checked_add(offset)) {
+            (Some(end), Some(file_offset)) if end <= self.size && length <= 1 << 20 => {
+                Ok(Some(read(self.file, file_offset, length as usize)?))
             }
             _ => Ok(None),
         }
@@ -229,8 +232,12 @@ fn elf(entry: &mut Entry, wide: bool, big: bool) -> Result<bool> {
     let mut loads = Vec::new();
     let mut dynamic = None;
     for index in 0..count {
+        let ph_offset = index
+            .checked_mul(size)
+            .and_then(|off| table.checked_add(off))
+            .context("ELF program header offset overflow")?;
         let item = entry
-            .read(table + index * size, size)?
+            .read(ph_offset, size)?
             .context("short program header")?;
         let field = |offset: usize| integer(&item[offset..offset + word]);
         let (offset, address, length) = if wide {
@@ -256,8 +263,12 @@ fn elf(entry: &mut Entry, wide: bool, big: bool) -> Result<bool> {
     let pair = 2 * word as u64;
     let (mut strings, mut paths) = (None, Vec::new());
     for index in 0..(length / pair).min(4096) {
+        let dyn_offset = index
+            .checked_mul(pair)
+            .and_then(|off| offset.checked_add(off))
+            .context("ELF dynamic entry offset overflow")?;
         let item = entry
-            .read(offset + index * pair, pair)?
+            .read(dyn_offset, pair)?
             .context("short dynamic entry")?;
         let (tag, value) = (integer(&item[..word]), integer(&item[word..]));
         match tag {
@@ -273,14 +284,19 @@ fn elf(entry: &mut Entry, wide: bool, big: bool) -> Result<bool> {
     let Some(base) = loads
         .iter()
         .find(|(_, start, length)| (*start..start.saturating_add(*length)).contains(&address))
-        .map(|(offset, start, _)| offset + (address - start))
+        .and_then(|(offset, start, _)| {
+            address
+                .checked_sub(*start)
+                .and_then(|delta| offset.checked_add(delta))
+        })
     else {
         bail!("the string table is outside every loaded segment");
     };
     for path in paths {
-        let found = entry
-            .string(base.saturating_add(path), 4096)?
-            .unwrap_or_default();
+        let Some(str_offset) = base.checked_add(path) else {
+            continue;
+        };
+        let found = entry.string(str_offset, 4096)?.unwrap_or_default();
         if found.windows(STORE.len()).any(|window| window == STORE) {
             return Ok(true);
         }
@@ -457,6 +473,21 @@ mod tests {
         header[156] = b'0';
         std::fs::write(&path, header)?;
         assert!(inspect(&path).is_err());
+
+        // Base-256 size = u64::MAX must fail cleanly without arithmetic overflow panic.
+        let mut overflow_header = [0u8; 512];
+        overflow_header[..4].copy_from_slice(b"huge");
+        overflow_header[124] = 0x80;
+        overflow_header[128..136].copy_from_slice(&u64::MAX.to_be_bytes());
+        overflow_header[156] = b'0';
+        std::fs::write(&path, overflow_header)?;
+        assert!(inspect(&path).is_err());
+
+        // ELF with overflowing phoff must be treated as malformed without panicking.
+        let mut overflow_elf = elf(None, &[]);
+        overflow_elf[32..40].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        let (_dir2, contents2) = archive(&[("overflow", overflow_elf)], "gnu")?;
+        assert_eq!((contents2.files, contents2.nix_linked.len()), (1, 0));
         Ok(())
     }
 }

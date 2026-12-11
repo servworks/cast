@@ -47,6 +47,20 @@ impl Event {
 }
 
 pub async fn trusted(state: &AppState, run: &str) -> Result<bool> {
+    if crate::server::database::entities::adhoc_run::Entity::find_by_id(run)
+        .one(&state.db)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    if run::Entity::find_by_id(run)
+        .one(&state.db)
+        .await?
+        .is_some_and(|row| row.repo_id == crate::server::api::exec::ADHOC_REPO_ID)
+    {
+        return Ok(false);
+    }
     Ok(event(state, run).await?.is_none_or(|event| event.trusted()))
 }
 

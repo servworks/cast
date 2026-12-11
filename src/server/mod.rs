@@ -1,9 +1,11 @@
 pub mod access;
+pub mod action_cache;
 pub mod admin;
 pub mod api;
 pub mod attempts;
 pub mod badge;
 pub mod builders;
+pub mod cas;
 pub mod changes;
 pub mod ci;
 pub mod config;
@@ -42,6 +44,8 @@ pub struct AppState {
     /// Read-only connections for pages and listings; the same pool as `db` except on SQLite files.
     pub reader: DatabaseConnection,
     pub token_key: Option<crate::server::token::TokenKey>,
+    pub(crate) proxy_auth: Option<Arc<oath::config::LoadedProxyAuth>>,
+    pub(crate) auth_flows: Arc<access::flows::AuthFlows>,
     pub(crate) builders_lock: Arc<tokio::sync::Mutex<()>>,
     pub logs: Arc<logs::Hub>,
     pub(crate) roots_lock: Arc<tokio::sync::Mutex<()>>,
@@ -54,8 +58,14 @@ pub struct AppState {
     pub(crate) trigger_bodies: Arc<tokio::sync::Semaphore>,
     pub(crate) log_streams: Arc<tokio::sync::Semaphore>,
     pub(crate) admin_log_streams: Arc<tokio::sync::Semaphore>,
+    pub(crate) cas_uploads: Arc<tokio::sync::Semaphore>,
     pub(crate) source_locks: Arc<pipeline::SourceLocks>,
     pub(crate) feed: Arc<feed::Feed>,
+    pub(crate) ephemeral_secrets: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, std::collections::BTreeMap<String, String>>,
+        >,
+    >,
 }
 
 impl AppState {
@@ -68,10 +78,18 @@ impl AppState {
     pub async fn connect(config: config::Config) -> Result<Self> {
         config.validate()?;
         tokio::fs::create_dir_all(&config.state.path).await?;
-        for directory in ["worktrees", "logs", "gcroots"] {
+        for directory in [
+            "worktrees",
+            "logs",
+            "gcroots",
+            "cas",
+            "adhoc",
+            "action-cache",
+        ] {
             tokio::fs::create_dir_all(config.state.path.join(directory)).await?;
         }
         let token_key = config.token_key()?;
+        let proxy_auth = config.proxy_auth()?.map(Arc::new);
         let db = database::connect(&config.database.url).await?;
         let reader = database::reader(&config.database.url, &db).await?;
         let streams = (config.api.max_log_streams, config.api.admin_log_streams);
@@ -80,6 +98,8 @@ impl AppState {
             db,
             reader,
             token_key,
+            proxy_auth,
+            auth_flows: Arc::default(),
             builders_lock: Arc::new(tokio::sync::Mutex::new(())),
             logs: Arc::new(logs::Hub::default()),
             roots_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -92,8 +112,10 @@ impl AppState {
             trigger_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
             log_streams: Arc::new(tokio::sync::Semaphore::new(streams.0)),
             admin_log_streams: Arc::new(tokio::sync::Semaphore::new(streams.1)),
+            cas_uploads: Arc::new(tokio::sync::Semaphore::new(4)),
             source_locks: Arc::default(),
             feed: Arc::default(),
+            ephemeral_secrets: Arc::default(),
         };
         Ok(state)
     }

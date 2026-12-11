@@ -92,8 +92,7 @@ pub(super) async fn load(
             }
             return Ok(config);
         }
-        let context = context(parent, repository, event.as_ref(), worktree).await?;
-        store_context(state, &parent.id, &context).await?;
+        let context = prepare_context(state, parent, repository, event.as_ref(), worktree).await?;
         let report = crate::server::recipes::load_with(
             config_root.as_deref(),
             worktree,
@@ -121,6 +120,24 @@ pub(super) async fn load(
             }
         }
     }
+}
+
+async fn prepare_context(
+    state: &AppState,
+    parent: &run::Model,
+    repository: &repo::Model,
+    event: Option<&crate::server::rules::Event>,
+    worktree: &Path,
+) -> Result<RunContext> {
+    let mut ctx = context(parent, repository, event, worktree).await?;
+    if parent.repo_id == crate::server::api::exec::ADHOC_REPO_ID
+        && let Some(existing) = stored_context(state, &parent.id).await?
+    {
+        ctx.event = existing.event;
+        ctx.inputs = existing.inputs;
+    }
+    store_context(state, &parent.id, &ctx).await?;
+    Ok(ctx)
 }
 
 async fn store_context(state: &AppState, run: &str, context: &RunContext) -> Result<()> {
@@ -301,6 +318,7 @@ mod tests {
             commit: commit.clone(),
             tree_hash: None,
             status: "evaluating".into(),
+            priority: 0,
             created_at: 0,
             started_at: None,
             finished_at: None,
@@ -352,6 +370,92 @@ mod tests {
             &crate::server::core::recipes::Limits::default(),
         );
         assert!(report.error.is_none(), "{:?}", report.error);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adhoc_load_preserves_exec_event_and_inputs() -> Result<()> {
+        use sea_orm::{ActiveModelTrait, Set};
+        let root = tempfile::tempdir()?;
+        let tree = root.path().join("tree");
+        std::fs::create_dir_all(&tree)?;
+        git(&tree, &["init", "-qb", "adhoc"]).await?;
+        std::fs::write(
+            tree.join(".cast.lua"),
+            "local cast = require('cast')\n\
+             assert(cast.context.event == 'exec', 'expected exec event, got ' .. tostring(cast.context.event))\n\
+             assert(cast.context.inputs.mode == 'release', 'expected input mode=release')\n\
+             cast.job { name = 'build', packages = { 'coreutils' }, run = 'true' }\n",
+        )?;
+        git(&tree, &["add", "-A"]).await?;
+        git(&tree, &["commit", "-qm", "adhoc"]).await?;
+        let commit = git(&tree, &["rev-parse", "HEAD"]).await?;
+
+        let mut cfg = crate::server::config::Config::default();
+        cfg.state.path = root.path().join("state");
+        cfg.build.gc_roots = root.path().join("roots");
+        cfg.database.url = "sqlite::memory:".into();
+        let state = AppState::new(cfg).await?;
+
+        let repository = repo::ActiveModel {
+            id: Set(crate::server::api::exec::ADHOC_REPO_ID.into()),
+            url: Set("adhoc://local".into()),
+            owner: Set(crate::server::api::exec::ADHOC_REPO_OWNER.into()),
+            name: Set(crate::server::api::exec::ADHOC_REPO_NAME.into()),
+            default_branch: Set("adhoc".into()),
+            enabled: Set(false),
+            poll_interval: Set(0),
+            credentials_ref: Set(None),
+            added_by: Set("system".into()),
+            created_at: Set(0),
+        }
+        .insert(&state.db)
+        .await?;
+        let parent = run::ActiveModel {
+            id: Set("adhoc-ctx-run".into()),
+            repo_id: Set(repository.id.clone()),
+            branch: Set("adhoc/adhoc-ctx-run".into()),
+            commit: Set(commit.clone()),
+            tree_hash: Set(Some(commit.clone())),
+            status: Set("evaluating".into()),
+            priority: Set(10),
+            created_at: Set(0),
+            started_at: Set(None),
+            finished_at: Set(None),
+            eval_log_id: Set(None),
+            config: Set(serde_json::json!({})),
+            error: Set(None),
+        }
+        .insert(&state.db)
+        .await?;
+        let mut inputs = std::collections::BTreeMap::new();
+        inputs.insert("mode".into(), "release".into());
+        let initial_ctx = RunContext {
+            branch: "adhoc".into(),
+            commit,
+            default_branch: "main".into(),
+            event: "exec".into(),
+            inputs,
+            ..Default::default()
+        };
+        store_context(&state, &parent.id, &initial_ctx).await?;
+
+        let ctx = prepare_context(&state, &parent, &repository, None, &tree).await?;
+        let report = crate::server::core::recipes::evaluate(
+            &tree,
+            crate::server::core::recipes::SOURCE_NAME,
+            &ctx,
+            &crate::server::core::recipes::Limits::default(),
+        );
+        assert!(report.error.is_none(), "{:?}", report.error);
+        let loaded = report.config()?;
+        assert_eq!(loaded.jobs.unwrap().len(), 1);
+        let persisted = stored_context(&state, &parent.id).await?.unwrap();
+        assert_eq!(persisted.event, "exec");
+        assert_eq!(
+            persisted.inputs.get("mode").map(String::as_str),
+            Some("release")
+        );
         Ok(())
     }
 }

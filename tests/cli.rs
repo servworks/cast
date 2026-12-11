@@ -88,6 +88,7 @@ impl Fixture {
             Duration::from_secs(3600),
             Access {
                 repos: BTreeMap::from([("*/*".into(), permissions)]),
+                exec: false,
             },
         )?;
         token::ActiveModel {
@@ -165,6 +166,7 @@ impl Fixture {
             )),
             tree_hash: Set(None),
             status: Set(status.into()),
+            priority: Set(0),
             created_at: Set(now),
             started_at: Set(Some(now)),
             finished_at: Set(None),
@@ -471,7 +473,8 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
             ..Default::default()
         })
         .await?;
-    f.ok(&["login", "reader", &f.address, &read]).await?;
+    f.ok(&["login", "reader", &f.address, &read, "--set-default"])
+        .await?;
     f.output(&["builder", "capabilities", "remote"], 2).await?;
     f.output(&["builder", "inspect", "remote"], 2).await?;
     f.output(&["builder", "remove", "remote"], 2).await?;
@@ -720,7 +723,8 @@ async fn redirects_broken_streams_unknown_states_and_invalid_config_fail_closed(
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    f.ok(&["login", "bad", &url, "fixture-token"]).await?;
+    f.ok(&["login", "bad", &url, "fixture-token", "--set-default"])
+        .await?;
     f.output(&["health"], 2).await?;
     let output = f.output(&["log", "broken", "--follow"], 2).await?;
     assert!(String::from_utf8_lossy(&output.stderr).contains("before completion"));
@@ -787,5 +791,198 @@ async fn job_artifacts_list_and_download_to_a_file_or_stdout() -> Result<()> {
     f.output(&["artifact", "get", "packaged", "other"], 2)
         .await?;
     f.output(&["artifact", "list", "missing"], 2).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> Result<()> {
+    let f = Fixture::new().await?;
+
+    // whoami works with stored token
+    let who = f.json(&["whoami"]).await?;
+    assert_eq!(who["sub"], "cli-test");
+    assert_eq!(who["admin"], true);
+    assert_eq!(who["service"], "cast");
+
+    // Generate Ed25519 SSH key, register via CLI, list, login --ssh, and revoke
+    let key_path = f.root.path().join("cli_ed25519");
+    let pub_path = f.root.path().join("cli_ed25519.pub");
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-f"])
+            .arg(&key_path)
+            .status()
+            .await?
+            .success()
+    );
+    let added = f
+        .json(&["ssh-key", "add", "dev", pub_path.to_str().unwrap()])
+        .await?;
+    let key_id = added["id"].as_str().unwrap().to_owned();
+    let listed = f.json(&["ssh-key", "list"]).await?;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], key_id);
+
+    f.ok(&[
+        "login",
+        "ssh-profile",
+        &f.address,
+        "--ssh",
+        "--identity",
+        key_path.to_str().unwrap(),
+        "--set-default",
+    ])
+    .await?;
+    let ssh_who = f.json(&["whoami"]).await?;
+    assert_eq!(ssh_who["sub"], "cli-test");
+    assert_eq!(ssh_who["auth_method"], "jwt");
+
+    // CAST_URL + CAST_TOKEN one-shot override without using config file
+    let one_shot_token = f
+        .token(Permissions {
+            read: true,
+            ..Default::default()
+        })
+        .await?;
+    let out = f
+        .command(&["whoami"])
+        .env("CAST_CONFIG", f.root.path().join("nonexistent.toml"))
+        .env("CAST_URL", &f.address)
+        .env("CAST_TOKEN", &one_shot_token)
+        .output()
+        .await?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let one_shot_who: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(one_shot_who["sub"], "cli-test");
+
+    // token_file in client config
+    let tok_file = f.root.path().join("my.token");
+    std::fs::write(&tok_file, format!("{one_shot_token}\n"))?;
+    let tf_cfg = f.root.path().join("token_file.toml");
+    std::fs::write(
+        &tf_cfg,
+        format!(
+            "default_server = 'tf'\n[servers.tf]\nurl = '{}'\ntoken_file = '{}'\n",
+            f.address,
+            tok_file.display()
+        ),
+    )?;
+    let tf_out = f
+        .command(&["whoami"])
+        .env("CAST_CONFIG", &tf_cfg)
+        .output()
+        .await?;
+    assert!(
+        tf_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tf_out.stderr)
+    );
+    let tf_who: Value = serde_json::from_slice(&tf_out.stdout)?;
+    assert_eq!(tf_who["sub"], "cli-test");
+
+    f.ok(&["ssh-key", "revoke", &key_id]).await?;
+    assert_eq!(f.json(&["ssh-key", "list"]).await?, json!([]));
+
+    // admin token keygen (no server config needed) + create + list + revoke tombstone
+    let hs512_key = f.root.path().join("admin-hs512");
+    let mldsa_key = f.root.path().join("admin-mldsa65");
+    f.ok(&[
+        "admin",
+        "token",
+        "keygen",
+        "--alg",
+        "hs512",
+        "--out",
+        hs512_key.to_str().unwrap(),
+    ])
+    .await?;
+    assert_eq!(
+        cast::server::token::parse_hs512_secret(&std::fs::read(&hs512_key)?)?.len(),
+        64
+    );
+    f.ok(&[
+        "admin",
+        "token",
+        "keygen",
+        "--alg",
+        "mldsa65",
+        "--out",
+        mldsa_key.to_str().unwrap(),
+    ])
+    .await?;
+    use fips204::traits::SerDes;
+    let (derived_pk, _) = cast::server::token::parse_mldsa65_secret(&std::fs::read(&mldsa_key)?)?;
+    let loaded_pk = cast::server::token::parse_mldsa65_pubkey(&std::fs::read(
+        f.root.path().join("admin-mldsa65.pub"),
+    )?)?;
+    assert_eq!(derived_pk.into_bytes(), loaded_pk.into_bytes());
+
+    let server_toml = f.root.path().join("admin-server.toml");
+    std::fs::write(
+        &server_toml,
+        format!(
+            "api-endpoint = '{}'\n[database]\nurl = 'sqlite://{}?mode=rwc'\n[state]\npath = '{}'\n[build]\ngc-roots = '{}'\n[auth.token]\nhs512-secret-file = '{}'\nmldsa65-secret-file = '{}'\n",
+            f.address,
+            f.root.path().join("admin.db").display(),
+            f.root.path().display(),
+            f.root.path().join("roots").display(),
+            hs512_key.display(),
+            mldsa_key.display(),
+        ),
+    )?;
+    let minted = String::from_utf8(
+        f.ok(&[
+            "admin",
+            "-f",
+            server_toml.to_str().unwrap(),
+            "token",
+            "create",
+            "--sub",
+            "alice",
+            "--server-admin",
+            "--alg",
+            "mldsa65",
+        ])
+        .await?,
+    )?;
+    assert_eq!(minted.trim().split('.').count(), 3);
+    let list_out = String::from_utf8(
+        f.ok(&[
+            "admin",
+            "-f",
+            server_toml.to_str().unwrap(),
+            "token",
+            "list",
+        ])
+        .await?,
+    )?;
+    assert!(list_out.contains("alice"));
+    let revoke_out = String::from_utf8(
+        f.ok(&[
+            "admin",
+            "-f",
+            server_toml.to_str().unwrap(),
+            "token",
+            "revoke",
+            "external-jti-1234",
+        ])
+        .await?,
+    )?;
+    assert!(revoke_out.contains("revoked external-jti-1234"));
+    let list_after = String::from_utf8(
+        f.ok(&[
+            "admin",
+            "-f",
+            server_toml.to_str().unwrap(),
+            "token",
+            "list",
+        ])
+        .await?,
+    )?;
+    assert!(list_after.contains("external-jti-1234") && list_after.contains("tombstone"));
     Ok(())
 }

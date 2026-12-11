@@ -41,6 +41,8 @@ pub(super) fn provider(state: &AppState) -> Result<String, ApiError> {
             proxy.header,
             proxy.groups_header,
             proxy.trusted_proxies,
+            proxy.trusted_unix_socket,
+            proxy.proxy_secret_file,
             proxy.admin_group
         ])
     } else if let Some(oidc) = &state.config.auth.oidc {

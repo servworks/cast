@@ -139,6 +139,21 @@ frozen! {
     worker_policy { trusted: bool, labels: Json }
     run_context { context: Json }
     worker_jobs { slots: i32, probe: Option<Json> }
+    ssh_key {
+        subject: String, name: String, public_key: String, fingerprint: String,
+        permissions_json: String, admin: bool, created_at: i64,
+    }
+    cas_blob { size: i64, created_at: i64, last_used_at: i64 }
+    adhoc_run {
+        owner_sub: String, project_key: String, repo_hint_id: Option<String>,
+        targets_json: String, manifest_hash: String, system_override: Option<String>,
+        no_cache: bool, expires_at: i64,
+    }
+    action_cache {
+        env_path: String, system: String, job_name: String, status: String,
+        outputs_json: String, artifacts_json: String, artifact_dir: String,
+        total_bytes: i64, created_at: i64, last_hit_at: i64,
+    }
 }
 
 pub(super) fn feed() -> TableCreateStatement {

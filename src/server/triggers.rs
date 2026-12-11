@@ -212,9 +212,15 @@ async fn trigger(
         .map_err(|_| ApiError::TooManyRequests)?;
     let trigger: Trigger = serde_json::from_slice(&bytes)
         .map_err(|error| ApiError::BadRequest(format!("invalid trigger: {error}")))?;
+    if owner == crate::server::api::exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     let repository = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if repository.id == crate::server::api::exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     if trigger.kind.starts_with("change") {
         return change(&state, &repository, trigger).await;
     }

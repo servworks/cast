@@ -433,6 +433,7 @@ async fn issue(state: &AppState, subject: &str, permissions: Permissions) -> Res
         Duration::from_secs(3600),
         Access {
             repos: BTreeMap::from([("alias/*".to_owned(), permissions)]),
+            exec: false,
         },
     )?;
     token::ActiveModel {

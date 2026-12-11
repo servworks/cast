@@ -1,32 +1,71 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    path::{Path, PathBuf},
+    os::unix::fs::PermissionsExt,
+    path::{Component, Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 
-use crate::server::core::{
-    envs,
-    job_protocol::{self, Frame, LuaJob, Need},
-    jobs::JobSpec,
-    recipes::{self, Limits, RunContext},
+use crate::{
+    client::http::Api,
+    server::{
+        cas,
+        core::{
+            artifacts::Artifact,
+            envs,
+            job_protocol::{self, Frame, LuaJob, Need},
+            jobs::JobSpec,
+            recipes::{self, Limits, RunContext},
+            repo_config::RepoConfig,
+        },
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
+use reqwest::Method;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
 };
 
 const DEFAULT_NIXPKGS: &str = "github:NixOS/nixpkgs/nixos-unstable";
+const MAX_UPLOAD_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_EXTRACT_ENTRIES: usize = 100_000;
+const MAX_SYMLINK_HOPS: usize = 40;
 
 pub struct Options {
-    pub job: String,
+    pub targets: Vec<String>,
+    pub list: bool,
+    pub json: bool,
+    pub remote: bool,
+    pub repo: Option<String>,
+    pub system: Option<String>,
+    pub extract: Option<PathBuf>,
+    pub out: Option<PathBuf>,
+    pub out_link: Option<PathBuf>,
+    pub no_cache: bool,
+    pub watch: bool,
     pub event: String,
     pub tag: Option<String>,
     pub inputs: Vec<(String, String)>,
     pub secrets: Vec<(String, String)>,
     pub only: bool,
     pub sandbox: bool,
+}
+
+async fn find_project_root(cwd: &Path) -> Result<PathBuf> {
+    if let Ok(top) = git(cwd, &["rev-parse", "--show-toplevel"]).await {
+        return Ok(PathBuf::from(top));
+    }
+    let mut cursor = Some(cwd);
+    while let Some(dir) = cursor {
+        if dir.join(recipes::SOURCE_NAME).is_file() || dir.join("flake.nix").is_file() {
+            return Ok(dir.to_path_buf());
+        }
+        cursor = dir.parent();
+    }
+    Ok(cwd.to_path_buf())
 }
 
 async fn git(root: &Path, args: &[&str]) -> Result<String> {
@@ -47,8 +86,12 @@ async fn git(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 async fn context(root: &Path, options: &Options) -> Result<RunContext> {
-    let commit = git(root, &["rev-parse", "HEAD"]).await?;
-    let branch = git(root, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    let commit = git(root, &["rev-parse", "HEAD"])
+        .await
+        .unwrap_or_else(|_| "0".repeat(40));
+    let branch = git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .unwrap_or_else(|_| "main".into());
     let default_branch = git(
         root,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
@@ -66,12 +109,39 @@ async fn context(root: &Path, options: &Options) -> Result<RunContext> {
         inputs: options.inputs.iter().cloned().collect(),
         ..Default::default()
     };
-    context.changes(
-        crate::server::core::git::Git::default()
+    if root.join(".git").exists()
+        && let Ok(changed) = crate::server::core::git::Git::default()
             .changed_files(root)
-            .await?,
-    );
+            .await
+    {
+        context.changes(changed);
+    }
     Ok(context)
+}
+
+fn order_many(
+    jobs: &[JobSpec],
+    targets: &[String],
+    only: bool,
+) -> Result<(Vec<JobSpec>, Vec<String>)> {
+    let mut ordered = Vec::new();
+    let mut recipes = Vec::new();
+    let mut seen_jobs = HashSet::new();
+    let mut seen_recipes = HashSet::new();
+    for target in targets {
+        let (sub_jobs, sub_recipes) = order(jobs, target, only)?;
+        for job in sub_jobs {
+            if seen_jobs.insert(job.name.clone()) {
+                ordered.push(job);
+            }
+        }
+        for rec in sub_recipes {
+            if seen_recipes.insert(rec.clone()) {
+                recipes.push(rec);
+            }
+        }
+    }
+    Ok((ordered, recipes))
 }
 
 fn order(jobs: &[JobSpec], target: &str, only: bool) -> Result<(Vec<JobSpec>, Vec<String>)> {
@@ -336,32 +406,60 @@ fn step_command(workspace: &Path, sandbox: bool) -> Result<Command> {
 }
 
 async fn source(root: &Path) -> Result<Vec<u8>> {
-    let files = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .output()
-        .await?;
-    ensure!(files.status.success(), "listing repository files failed");
-    let mut tar = Command::new("tar")
-        .arg("-C")
-        .arg(root)
-        .args(["--null", "--ignore-failed-read", "-cf", "-", "-T", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut stdin = tar.stdin.take().context("tar stdin")?;
-    stdin.write_all(&files.stdout).await?;
-    drop(stdin);
-    let output = tar.wait_with_output().await?;
-    ensure!(output.status.success(), "archiving the working tree failed");
-    Ok(output.stdout)
+    if root.join(".git").exists() {
+        let files = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ])
+            .output()
+            .await?;
+        ensure!(files.status.success(), "listing repository files failed");
+        let mut tar = Command::new("tar")
+            .arg("-C")
+            .arg(root)
+            .args(["--null", "--ignore-failed-read", "-cf", "-", "-T", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stdin = tar.stdin.take().context("tar stdin")?;
+        stdin.write_all(&files.stdout).await?;
+        drop(stdin);
+        let output = tar.wait_with_output().await?;
+        ensure!(output.status.success(), "archiving the working tree failed");
+        return Ok(output.stdout);
+    }
+
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let (manifest, _) = cas::scan_local_workspace(&root)?;
+        let mut builder = tar::Builder::new(Vec::new());
+        for file in &manifest.files {
+            let bytes = std::fs::read(root.join(&file.path))?;
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(bytes.len() as u64);
+            header.set_mode(file.mode);
+            header.set_mtime(0);
+            header.set_cksum();
+            builder.append_data(&mut header, &file.path, bytes.as_slice())?;
+        }
+        for link in &manifest.symlinks {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            builder.append_link(&mut header, &link.path, &link.target)?;
+        }
+        builder.finish()?;
+        Ok(builder.into_inner()?)
+    })
+    .await?
 }
 
 type Finished = (Need, Vec<(String, PathBuf)>);
@@ -537,32 +635,774 @@ async fn run_job(
     })
 }
 
-pub async fn exec(options: Options) -> Result<u8> {
+fn load_secrets(pairs: &[(String, String)]) -> Result<BTreeMap<String, String>> {
+    pairs
+        .iter()
+        .map(|(name, value)| match value.strip_prefix('@') {
+            Some(path) => Ok((
+                name.clone(),
+                std::fs::read_to_string(path)
+                    .with_context(|| format!("reading the secret file {path}"))?
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned(),
+            )),
+            None => Ok((name.clone(), value.clone())),
+        })
+        .collect()
+}
+
+fn ensure_safe_parent(canonical_dest: &Path, clean: &Path) -> Result<PathBuf> {
+    let mut current = canonical_dest.to_path_buf();
+    if let Some(parent) = clean.parent() {
+        for comp in parent.components() {
+            match comp {
+                Component::Normal(part) => {
+                    current.push(part);
+                    match std::fs::symlink_metadata(&current) {
+                        Ok(meta) => {
+                            ensure!(
+                                !meta.file_type().is_symlink(),
+                                "refusing symlink ancestor component {}",
+                                current.display()
+                            );
+                            ensure!(
+                                meta.is_dir(),
+                                "refusing non-directory ancestor {}",
+                                current.display()
+                            );
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            std::fs::create_dir(&current)?;
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                Component::CurDir => {}
+                _ => bail!("refusing unsafe ancestor path {}", clean.display()),
+            }
+        }
+    }
+    let real_parent = std::fs::canonicalize(&current)?;
+    ensure!(
+        real_parent.starts_with(canonical_dest),
+        "refusing extraction outside destination: {}",
+        real_parent.display()
+    );
+    Ok(real_parent)
+}
+
+fn verify_symlink_contained(
+    canonical_dest: &Path,
+    real_parent: &Path,
+    link_target: &Path,
+) -> Result<()> {
+    ensure!(
+        !link_target.is_absolute(),
+        "refusing absolute symlink target {}",
+        link_target.display()
+    );
+    let mut current = real_parent.to_path_buf();
+    let mut pending: std::collections::VecDeque<PathBuf> = link_target
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
+    let mut hops = 0usize;
+    while let Some(part) = pending.pop_front() {
+        let Some(comp) = part.components().next() else {
+            continue;
+        };
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                ensure!(
+                    current != canonical_dest && current.pop(),
+                    "refusing symlink escaping destination: {}",
+                    link_target.display()
+                );
+                ensure!(
+                    current.starts_with(canonical_dest),
+                    "refusing symlink escaping destination: {}",
+                    link_target.display()
+                );
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                if let Ok(meta) = std::fs::symlink_metadata(&current)
+                    && meta.file_type().is_symlink()
+                {
+                    hops += 1;
+                    ensure!(
+                        hops <= MAX_SYMLINK_HOPS,
+                        "refusing symlink loop while validating {}",
+                        link_target.display()
+                    );
+                    let next_target = std::fs::read_link(&current)?;
+                    ensure!(
+                        !next_target.is_absolute(),
+                        "refusing chained absolute symlink target {}",
+                        next_target.display()
+                    );
+                    current.pop();
+                    let next_parts: Vec<PathBuf> = next_target
+                        .components()
+                        .map(|c| PathBuf::from(c.as_os_str()))
+                        .collect();
+                    for item in next_parts.into_iter().rev() {
+                        pending.push_front(item);
+                    }
+                }
+            }
+            _ => bail!("refusing unsafe symlink target {}", link_target.display()),
+        }
+    }
+    ensure!(
+        current.starts_with(canonical_dest),
+        "refusing symlink escaping destination: {}",
+        link_target.display()
+    );
+    Ok(())
+}
+
+/// Atomically extracts a tar archive into `dest`, rejecting path traversal, absolute paths,
+/// chained symlink escapes, special device/FIFO nodes, and oversized archives.
+pub fn extract_tar_safely<R: std::io::Read>(reader: R, dest: &Path) -> Result<Vec<PathBuf>> {
+    extract_tar_safely_with_limits(reader, dest, MAX_EXTRACT_BYTES, MAX_EXTRACT_ENTRIES)
+}
+
+fn extract_tar_safely_with_limits<R: std::io::Read>(
+    reader: R,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<Vec<PathBuf>> {
+    use std::io::Read;
+    std::fs::create_dir_all(dest)?;
+    let canonical_dest = std::fs::canonicalize(dest)?;
+    let mut archive = tar::Archive::new(reader);
+    let mut extracted = Vec::new();
+    let mut created_symlinks: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut entry_count = 0usize;
+
+    for entry in archive.entries()? {
+        entry_count += 1;
+        ensure!(
+            entry_count <= max_entries,
+            "tar archive exceeds maximum entry count ({max_entries})"
+        );
+        let mut entry = entry?;
+        let rel = entry.path()?.into_owned();
+        ensure!(
+            !rel.is_absolute(),
+            "refusing absolute tar entry {}",
+            rel.display()
+        );
+        let mut clean = PathBuf::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(part) => clean.push(part),
+                Component::CurDir => {}
+                _ => bail!("refusing unsafe tar path {}", rel.display()),
+            }
+        }
+        if clean.as_os_str().is_empty() {
+            continue;
+        }
+        let real_parent = ensure_safe_parent(&canonical_dest, &clean)?;
+        let file_name = clean.file_name().context("tar entry missing file name")?;
+        let target = real_parent.join(file_name);
+
+        match entry.header().entry_type() {
+            tar::EntryType::Directory => match std::fs::symlink_metadata(&target) {
+                Ok(meta) => {
+                    ensure!(
+                        !meta.file_type().is_symlink() && meta.is_dir(),
+                        "refusing to overwrite non-directory with directory {}",
+                        clean.display()
+                    );
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&target)?;
+                }
+                Err(err) => return Err(err.into()),
+            },
+            tar::EntryType::Regular => {
+                if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                    ensure!(
+                        !meta.file_type().is_symlink() && !meta.is_dir(),
+                        "refusing to overwrite symlink or directory at {}",
+                        clean.display()
+                    );
+                }
+                let remaining = max_bytes.saturating_sub(total_bytes);
+                let mut tmp = tempfile::NamedTempFile::new_in(&real_parent)?;
+                let copied = std::io::copy(
+                    &mut (&mut entry).take(remaining.saturating_add(1)),
+                    &mut tmp,
+                )?;
+                ensure!(
+                    copied <= remaining,
+                    "tar archive exceeds maximum extracted size ({max_bytes} bytes)"
+                );
+                total_bytes = total_bytes.saturating_add(copied);
+                let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
+                let _ = tmp
+                    .as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(mode));
+                tmp.persist(&target)
+                    .map_err(|e| anyhow::anyhow!("persisting {}: {}", target.display(), e.error))?;
+                extracted.push(clean);
+            }
+            tar::EntryType::Symlink => {
+                let link_target = entry
+                    .link_name()?
+                    .context("symlink tar entry missing target")?
+                    .into_owned();
+                verify_symlink_contained(&canonical_dest, &real_parent, &link_target)?;
+                if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                    ensure!(
+                        !meta.is_dir(),
+                        "refusing to replace directory with symlink {}",
+                        clean.display()
+                    );
+                    std::fs::remove_file(&target)?;
+                }
+                std::os::unix::fs::symlink(&link_target, &target)?;
+                created_symlinks.push((real_parent, target, link_target));
+                extracted.push(clean);
+            }
+            other => bail!("refusing unsupported tar entry type {other:?}"),
+        }
+    }
+
+    for (real_parent, link_path, link_target) in &created_symlinks {
+        if let Err(err) = verify_symlink_contained(&canonical_dest, real_parent, link_target) {
+            let _ = std::fs::remove_file(link_path);
+            return Err(err);
+        }
+    }
+    Ok(extracted)
+}
+
+fn validate_single_name(name: &str, label: &str) -> Result<String> {
+    ensure!(
+        !name.is_empty()
+            && !name.contains(['/', '\\'])
+            && !name.chars().any(char::is_control)
+            && name != "."
+            && name != "..",
+        "invalid {label} {name:?}"
+    );
+    let comps: Vec<_> = Path::new(name).components().collect();
+    ensure!(
+        comps.len() == 1 && matches!(comps[0], Component::Normal(_)),
+        "invalid {label} {name:?}"
+    );
+    Ok(name.to_owned())
+}
+
+async fn download_to_temp(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+    dir: Option<&Path>,
+) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut tmp = match dir {
+        Some(d) => tempfile::NamedTempFile::new_in(d)?,
+        None => tempfile::NamedTempFile::new()?,
+    };
+    let mut total = 0u64;
+    while let Some(chunk) = response.chunk().await? {
+        total = total
+            .checked_add(chunk.len() as u64)
+            .context("download size overflow")?;
+        ensure!(
+            total <= max_bytes,
+            "downloaded payload exceeds safety bound ({max_bytes} bytes)"
+        );
+        tmp.write_all(&chunk)?;
+    }
+    tmp.flush()?;
+    Ok(tmp)
+}
+
+fn print_target_list(config: &RepoConfig, as_json: bool) -> Result<()> {
+    let mut entries = Vec::new();
+    for recipe in config.recipes.clone().unwrap_or_default() {
+        entries.push(json!({
+            "name": recipe.name,
+            "kind": "recipe",
+            "desc": recipe.desc,
+            "attribute": recipe.attribute,
+            "flake_dir": recipe.flake_dir,
+        }));
+    }
+    for job in config.jobs.clone().unwrap_or_default() {
+        entries.push(json!({
+            "name": job.name,
+            "kind": "job",
+            "desc": job.desc,
+            "system": job.system,
+            "needs": job.needs,
+            "inputs": job.inputs,
+            "artifacts": job.artifacts,
+            "cacheable": job.is_action_cacheable(),
+        }));
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+    if entries.is_empty() {
+        println!("(no jobs or recipes registered in .cast.lua)");
+        return Ok(());
+    }
+    for item in &entries {
+        let name = item["name"].as_str().unwrap_or("");
+        let kind = item["kind"].as_str().unwrap_or("");
+        let desc = item["desc"].as_str().unwrap_or("");
+        if desc.is_empty() {
+            println!("{name:<24} [{kind}]");
+        } else {
+            println!("{name:<24} [{kind}]  {desc}");
+        }
+    }
+    Ok(())
+}
+
+pub async fn exec(options: Options, api: Option<Api>) -> Result<u8> {
     let cwd = std::env::current_dir()?;
-    let root = PathBuf::from(git(&cwd, &["rev-parse", "--show-toplevel"]).await?);
-    let context = context(&root, &options).await?;
+    let root = find_project_root(&cwd).await?;
+
+    if options.list {
+        let context = context(&root, &options).await?;
+        let report = if options.sandbox {
+            let executable = std::env::current_exe()?;
+            crate::server::core::lua_worker::load(&root, context, Limits::default(), &executable)
+                .await?
+        } else {
+            recipes::evaluate(&root, recipes::SOURCE_NAME, &context, &Limits::default())
+        };
+        let config = report.config()?;
+        print_target_list(&config, options.json)?;
+        return Ok(0);
+    }
+
+    ensure!(
+        !options.targets.is_empty(),
+        "specify at least one job or recipe name (or pass --list)"
+    );
+
+    if options.watch {
+        let mut last_hash = String::new();
+        loop {
+            let (manifest, _) = cas::scan_local_workspace(&root)?;
+            let hash = manifest.manifest_hash()?;
+            if hash != last_hash {
+                last_hash = hash;
+                let code = if options.remote {
+                    exec_remote(&root, &options, api.as_ref().context("remote API client")?).await?
+                } else {
+                    exec_local(&root, &options).await?
+                };
+                eprintln!("[cast: watch run finished with exit {code}; waiting for changes...]");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    if options.remote {
+        exec_remote(&root, &options, api.as_ref().context("remote API client")?).await
+    } else {
+        exec_local(&root, &options).await
+    }
+}
+
+async fn exec_remote(root: &Path, options: &Options, api: &Api) -> Result<u8> {
+    if let Some(link) = &options.out_link {
+        ensure!(
+            !link.to_string_lossy().starts_with('-'),
+            "--out-link path cannot start with '-' (prefix with ./)"
+        );
+    }
+
+    let root_clone = root.to_path_buf();
+    let (manifest, by_hash) =
+        tokio::task::spawn_blocking(move || cas::scan_local_workspace(&root_clone)).await??;
+    let total_files = manifest.files.len();
+    let hashes: Vec<String> = by_hash.keys().cloned().collect();
+
+    let missing_resp = api
+        .request(
+            Method::POST,
+            "cas/missing",
+            Some(json!({ "hashes": hashes })),
+        )
+        .await
+        .context("negotiating missing CAS blobs")?;
+    let missing: Vec<String> = missing_resp["missing"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut uploaded_bytes = 0u64;
+    if !missing.is_empty() {
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0usize;
+        for hash in &missing {
+            let path = by_hash
+                .get(hash)
+                .with_context(|| format!("missing local file for hash {hash}"))?;
+            let bytes = tokio::fs::read(path).await?;
+            if !batch.is_empty() && batch_bytes + bytes.len() > MAX_UPLOAD_BATCH_BYTES {
+                let encoded = cas::encode_blob_batch(&batch)?;
+                uploaded_bytes += encoded.len() as u64;
+                api.upload_bytes("cas/upload", "application/vnd.cast.cas-zstd", encoded)
+                    .await?;
+                batch.clear();
+                batch_bytes = 0;
+            }
+            batch_bytes += bytes.len();
+            batch.push(bytes);
+        }
+        if !batch.is_empty() {
+            let encoded = cas::encode_blob_batch(&batch)?;
+            uploaded_bytes += encoded.len() as u64;
+            api.upload_bytes("cas/upload", "application/vnd.cast.cas-zstd", encoded)
+                .await?;
+        }
+    }
+    eprintln!(
+        "[cast: synced {}/{} changed blobs ({} bytes compressed)]",
+        missing.len(),
+        total_files,
+        uploaded_bytes
+    );
+
+    let secrets = load_secrets(&options.secrets)?;
+    let project_key = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("default")
+        .to_owned();
+    let inputs: BTreeMap<String, String> = options.inputs.iter().cloned().collect();
+
+    let submitted = api
+        .request(
+            Method::POST,
+            "exec",
+            Some(json!({
+                "manifest": manifest,
+                "targets": options.targets,
+                "system": options.system,
+                "repo_hint": options.repo,
+                "project_key": project_key,
+                "inputs": inputs,
+                "secrets": secrets,
+                "only": options.only,
+                "no_cache": options.no_cache,
+            })),
+        )
+        .await
+        .context("submitting remote exec")?;
+
+    let run_id = crate::client::http::component(
+        submitted["run_id"]
+            .as_str()
+            .context("server returned no run_id")?,
+    )?
+    .to_owned();
+    eprintln!("[cast: remote run {run_id} queued]");
+
+    let mut printed_logs = HashSet::<String>::new();
+    let final_status: String = loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("\n[cast: cancelling remote run {run_id}...]");
+                let _ = api.request(Method::POST, &format!("runs/{run_id}/cancel"), None).await;
+                return Ok(130);
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+
+        let run = api
+            .request(Method::GET, &format!("runs/{run_id}"), None)
+            .await?;
+        let status = run["status"].as_str().unwrap_or("unknown").to_owned();
+
+        let jobs = api
+            .request(Method::GET, &format!("runs/{run_id}/jobs"), None)
+            .await?
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+
+        for job in &jobs {
+            let Some(raw_job_id) = job["id"].as_str() else {
+                continue;
+            };
+            let Ok(job_id) = crate::client::http::component(raw_job_id) else {
+                continue;
+            };
+            let job_status = job["status"].as_str().unwrap_or("");
+            let attr = job["attr"].as_str().unwrap_or("");
+            if matches!(
+                job_status,
+                "succeeded" | "cached" | "failed" | "skipped" | "cancelled"
+            ) && printed_logs.insert(job_id.to_owned())
+            {
+                eprintln!("[cast: {attr} -> {job_status}]");
+                if let Ok(resp) = api
+                    .response(Method::GET, &format!("jobs/{job_id}/log"), &[], None, true)
+                    .await
+                    && let Ok(text) = resp.text().await
+                    && !text.is_empty()
+                {
+                    print!("{text}");
+                    if !text.ends_with('\n') {
+                        println!();
+                    }
+                }
+            }
+        }
+
+        if matches!(
+            status.as_str(),
+            "succeeded" | "cached" | "failed" | "cancelled"
+        ) {
+            if status == "failed"
+                && let Ok(resp) = api
+                    .response(Method::GET, &format!("runs/{run_id}/log"), &[], None, true)
+                    .await
+                && let Ok(text) = resp.text().await
+                && !text.is_empty()
+            {
+                eprint!("{text}");
+            }
+            break status;
+        }
+    };
+
+    let jobs = api
+        .request(Method::GET, &format!("runs/{run_id}/jobs"), None)
+        .await?
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    let mut summary_artifacts = Vec::new();
+    for job in &jobs {
+        let Some(raw_job_id) = job["id"].as_str() else {
+            continue;
+        };
+        let job_id = crate::client::http::component(raw_job_id)?;
+        let attr = job["attr"].as_str().unwrap_or("");
+        let status = job["status"].as_str().unwrap_or("");
+
+        if let Some(raw_job_name) = attr.strip_prefix("@job::") {
+            let job_name = validate_single_name(raw_job_name, "job name")?;
+            let artifacts: Vec<Artifact> = api
+                .request(Method::GET, &format!("jobs/{job_id}/artifacts"), None)
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            for artifact in artifacts {
+                let art_name = validate_single_name(&artifact.name, "artifact name")?;
+                let resp = api
+                    .response(
+                        Method::GET,
+                        &format!(
+                            "jobs/{job_id}/artifacts/{}",
+                            crate::client::http::component(&art_name)?
+                        ),
+                        &[],
+                        None,
+                        true,
+                    )
+                    .await?;
+
+                if let Some(extract_dir) = &options.extract {
+                    let target_dir = if extract_dir.is_relative() {
+                        root.join(extract_dir)
+                    } else {
+                        extract_dir.clone()
+                    };
+                    let tmp = download_to_temp(resp, MAX_EXTRACT_BYTES, None).await?;
+                    let files = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>> {
+                        let file = std::fs::File::open(tmp.path())?;
+                        extract_tar_safely(file, &target_dir)
+                    })
+                    .await??;
+                    let report_dir = if extract_dir.is_relative() {
+                        root.join(extract_dir)
+                    } else {
+                        extract_dir.clone()
+                    };
+                    report_artifact(&artifact, &report_dir, files.len());
+                } else if let Some(out_dir) = &options.out {
+                    let target_dir = out_dir.join(&job_name).join(&art_name);
+                    let tmp = download_to_temp(resp, MAX_EXTRACT_BYTES, None).await?;
+                    let target_clone = target_dir.clone();
+                    let files = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>> {
+                        let file = std::fs::File::open(tmp.path())?;
+                        extract_tar_safely(file, &target_clone)
+                    })
+                    .await??;
+                    report_artifact(&artifact, &target_dir, files.len());
+                } else {
+                    let dir = root.join(".cast-exec").join(&job_name);
+                    std::fs::create_dir_all(&dir)?;
+                    let saved = dir.join(crate::server::core::artifacts::file_name(&art_name));
+                    let tmp = download_to_temp(resp, MAX_EXTRACT_BYTES, Some(&dir)).await?;
+                    tmp.persist(&saved)
+                        .map_err(|e| anyhow::anyhow!("saving {}: {}", saved.display(), e.error))?;
+                    report_artifact(&artifact, &saved, artifact.files as usize);
+                }
+                summary_artifacts.push(artifact);
+            }
+        } else if !attr.starts_with("@env::")
+            && matches!(status, "succeeded" | "cached")
+            && (options.extract.is_some() || options.out.is_some() || options.out_link.is_some())
+        {
+            if let Some(extract_dir) = options.extract.as_ref().or(options.out.as_ref()) {
+                let resp = api
+                    .response(
+                        Method::GET,
+                        &format!("jobs/{job_id}/nar"),
+                        &[("format", "tar")],
+                        None,
+                        true,
+                    )
+                    .await?;
+                let tmp = download_to_temp(resp, MAX_EXTRACT_BYTES, None).await?;
+                let target_dir = if extract_dir.is_relative() {
+                    root.join(extract_dir)
+                } else {
+                    extract_dir.clone()
+                };
+                let target_clone = target_dir.clone();
+                let files = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>> {
+                    let file = std::fs::File::open(tmp.path())?;
+                    extract_tar_safely(file, &target_clone)
+                })
+                .await??;
+                eprintln!(
+                    "[cast: extracted recipe {attr} ({} file(s)) to {}]",
+                    files.len(),
+                    target_dir.display()
+                );
+            }
+            if let Some(link) = &options.out_link {
+                let resp = api
+                    .response(
+                        Method::GET,
+                        &format!("jobs/{job_id}/nar"),
+                        &[("format", "nar")],
+                        None,
+                        true,
+                    )
+                    .await?;
+                let tmp = download_to_temp(resp, MAX_EXTRACT_BYTES, None).await?;
+                let link_path = link.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    use std::io::Read;
+                    let file = std::fs::File::open(tmp.path())?;
+                    let decoder = zstd::stream::Decoder::new(file)?;
+                    let mut limited = decoder.take(MAX_EXTRACT_BYTES.saturating_add(1));
+                    let mut child = std::process::Command::new("nix-store")
+                        .arg("--restore")
+                        .arg(&link_path)
+                        .stdin(Stdio::piped())
+                        .spawn()
+                        .context("spawning nix-store --restore for --out-link")?;
+                    let copied = {
+                        let mut stdin = child.stdin.take().context("nix-store stdin")?;
+                        std::io::copy(&mut limited, &mut stdin)
+                    };
+                    if let Ok(n) = copied
+                        && n > MAX_EXTRACT_BYTES
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        bail!("decompressed NAR exceeds safety bound ({MAX_EXTRACT_BYTES} bytes)");
+                    }
+                    let status = child.wait()?;
+                    copied?;
+                    ensure!(
+                        status.success(),
+                        "nix-store --restore failed for {}",
+                        link_path.display()
+                    );
+                    Ok(())
+                })
+                .await??;
+                eprintln!("[cast: restored recipe {attr} to {}]", link.display());
+            }
+        }
+    }
+
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "run_id": run_id,
+                "status": final_status,
+                "artifacts": summary_artifacts,
+            }))?
+        );
+    }
+
+    Ok(if matches!(final_status.as_str(), "succeeded" | "cached") {
+        0
+    } else {
+        1
+    })
+}
+
+fn report_artifact(artifact: &Artifact, dest: &Path, count: usize) {
+    if artifact.nix_linked.is_empty() {
+        eprintln!(
+            "[cast: artifact {} -> {} ({count} file(s), {} bytes, portable)]",
+            artifact.name,
+            dest.display(),
+            artifact.size
+        );
+    } else {
+        eprintln!(
+            "[cast: artifact {} -> {} ({count} file(s), {} bytes, warning: {} file(s) linked against /nix/store)]",
+            artifact.name,
+            dest.display(),
+            artifact.size,
+            artifact.nix_linked.len()
+        );
+    }
+}
+
+async fn exec_local(root: &Path, options: &Options) -> Result<u8> {
+    let context = context(root, options).await?;
     let report = if options.sandbox {
         let executable = std::env::current_exe()?;
-        crate::server::core::lua_worker::load(
-            &root,
-            context.clone(),
-            Limits::default(),
-            &executable,
-        )
-        .await?
+        crate::server::core::lua_worker::load(root, context.clone(), Limits::default(), &executable)
+            .await?
     } else {
-        recipes::evaluate(&root, recipes::SOURCE_NAME, &context, &Limits::default())
+        recipes::evaluate(root, recipes::SOURCE_NAME, &context, &Limits::default())
     };
     for line in &report.diagnostics {
         eprintln!("[lua] {line}");
     }
     let config = report.config()?;
     let jobs = config.jobs.clone().unwrap_or_default();
-    let (ordered, recipe_needs) = order(&jobs, &options.job, options.only)?;
+    let (ordered, recipe_needs) = order_many(&jobs, &options.targets, options.only)?;
     let mut finished: BTreeMap<String, Finished> = BTreeMap::new();
     let mut recipes = BTreeMap::<String, Value>::new();
     for name in recipe_needs {
-        let built = recipe(&root, &config, &name).await?;
+        let built = recipe(root, &config, &name).await?;
         let status = if built.is_some() {
             "succeeded"
         } else {
@@ -582,24 +1422,12 @@ pub async fn exec(options: Options) -> Result<u8> {
             ),
         );
     }
-    let built = environments(&root, &ordered).await?;
-    let tree = source(&root).await?;
-    let secrets: BTreeMap<String, String> = options
-        .secrets
-        .iter()
-        .map(|(name, value)| match value.strip_prefix('@') {
-            Some(path) => Ok((
-                name.clone(),
-                std::fs::read_to_string(path)
-                    .with_context(|| format!("reading the secret file {path}"))?
-                    .trim_end_matches(['\r', '\n'])
-                    .to_owned(),
-            )),
-            None => Ok((name.clone(), value.clone())),
-        })
-        .collect::<Result<_>>()?;
+    let built = environments(root, &ordered).await?;
+    let tree = source(root).await?;
+    let secrets = load_secrets(&options.secrets)?;
     let scratch = tempfile::tempdir()?;
     let mut result = 0;
+    let target_set: HashSet<&str> = options.targets.iter().map(String::as_str).collect();
     for job in &ordered {
         let all_succeeded = job.needs.iter().all(|need| match finished.get(need) {
             Some((need, _)) => matches!(need.status.as_str(), "succeeded" | "unneeded"),
@@ -618,7 +1446,7 @@ pub async fn exec(options: Options) -> Result<u8> {
                     Vec::new(),
                 ),
             );
-            if status == "skipped" && job.name == options.job {
+            if status == "skipped" && target_set.contains(job.name.as_str()) {
                 result = 1;
             }
             continue;
@@ -642,7 +1470,10 @@ pub async fn exec(options: Options) -> Result<u8> {
             "failed"
         };
         eprintln!("[cast: job {} {status}]", job.name);
-        if status == "failed" && !job.optional && (job.name == options.job || result == 0) {
+        if status == "failed"
+            && !job.optional
+            && (target_set.contains(job.name.as_str()) || result == 0)
+        {
             result = 1;
         }
         finished.insert(
@@ -656,16 +1487,42 @@ pub async fn exec(options: Options) -> Result<u8> {
             ),
         );
     }
-    let target = root.join(".cast-exec").join(&options.job);
-    for (name, path) in finished
-        .get(&options.job)
-        .map(|(_, artifacts)| artifacts.as_slice())
-        .unwrap_or_default()
-    {
-        std::fs::create_dir_all(&target)?;
-        let saved = target.join(crate::server::core::artifacts::file_name(name));
-        std::fs::copy(path, &saved)?;
-        eprintln!("[cast: artifact {name} saved to {}]", saved.display());
+    for target_name in &options.targets {
+        for (name, path) in finished
+            .get(target_name)
+            .map(|(_, artifacts)| artifacts.as_slice())
+            .unwrap_or_default()
+        {
+            if let Some(extract_dir) = &options.extract {
+                let dest = if extract_dir.is_relative() {
+                    root.join(extract_dir)
+                } else {
+                    extract_dir.clone()
+                };
+                let file = std::fs::File::open(path)?;
+                let files = extract_tar_safely(file, &dest)?;
+                eprintln!(
+                    "[cast: artifact {name} extracted ({} file(s)) to {}]",
+                    files.len(),
+                    dest.display()
+                );
+            } else if let Some(out_dir) = &options.out {
+                let dest = out_dir.join(target_name).join(name);
+                let file = std::fs::File::open(path)?;
+                let files = extract_tar_safely(file, &dest)?;
+                eprintln!(
+                    "[cast: artifact {name} extracted ({} file(s)) to {}]",
+                    files.len(),
+                    dest.display()
+                );
+            } else {
+                let target = root.join(".cast-exec").join(target_name);
+                std::fs::create_dir_all(&target)?;
+                let saved = target.join(crate::server::core::artifacts::file_name(name));
+                std::fs::copy(path, &saved)?;
+                eprintln!("[cast: artifact {name} saved to {}]", saved.display());
+            }
+        }
     }
     Ok(result)
 }
@@ -677,6 +1534,7 @@ mod tests {
     fn job(name: &str, needs: &[&str]) -> JobSpec {
         JobSpec {
             name: name.into(),
+            desc: None,
             run: "true".into(),
             shell: None,
             packages: Vec::new(),
@@ -685,6 +1543,8 @@ mod tests {
             needs: needs.iter().map(|need| (*need).to_owned()).collect(),
             when: Default::default(),
             optional: false,
+            inputs: Vec::new(),
+            cacheable: None,
             artifacts: Vec::new(),
             secrets: Vec::new(),
             function: false,
@@ -695,7 +1555,112 @@ mod tests {
             features: Vec::new(),
             network: true,
             resources: None,
+            publish: None,
         }
+    }
+
+    #[test]
+    fn safe_tar_extraction_blocks_traversal_and_preserves_exec_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut good = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(4);
+        header.set_mode(0o755);
+        header.set_cksum();
+        good.append_data(&mut header, "bin/app", &b"ELF!"[..])?;
+        good.finish()?;
+        let good_bytes = good.into_inner()?;
+
+        let extracted = extract_tar_safely(good_bytes.as_slice(), dir.path())?;
+        assert_eq!(extracted, vec![PathBuf::from("bin/app")]);
+        let mode = std::fs::metadata(dir.path().join("bin/app"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+
+        let mut bad = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_size(0);
+        h.set_mode(0o777);
+        bad.append_link(&mut h, "escape", "../../etc/passwd")?;
+        bad.finish()?;
+        let bad_bytes = bad.into_inner()?;
+        assert!(extract_tar_safely(bad_bytes.as_slice(), dir.path()).is_err());
+
+        // Chained symlink escape (forward order): sub/up -> .. then sub/escape -> up/..
+        let chain_fwd_dir = tempfile::tempdir()?;
+        let mut chain_fwd = tar::Builder::new(Vec::new());
+        let mut h1 = tar::Header::new_gnu();
+        h1.set_entry_type(tar::EntryType::Symlink);
+        h1.set_size(0);
+        h1.set_mode(0o777);
+        chain_fwd.append_link(&mut h1, "sub/up", "..")?;
+        let mut h2 = tar::Header::new_gnu();
+        h2.set_entry_type(tar::EntryType::Symlink);
+        h2.set_size(0);
+        h2.set_mode(0o777);
+        chain_fwd.append_link(&mut h2, "sub/escape", "up/..")?;
+        chain_fwd.finish()?;
+        let chain_fwd_bytes = chain_fwd.into_inner()?;
+        assert!(extract_tar_safely(chain_fwd_bytes.as_slice(), chain_fwd_dir.path()).is_err());
+
+        // Chained symlink escape (reverse order): sub/escape -> up/.. then sub/up -> ..
+        let chain_rev_dir = tempfile::tempdir()?;
+        let mut chain_rev = tar::Builder::new(Vec::new());
+        let mut r1 = tar::Header::new_gnu();
+        r1.set_entry_type(tar::EntryType::Symlink);
+        r1.set_size(0);
+        r1.set_mode(0o777);
+        chain_rev.append_link(&mut r1, "sub/escape", "up/..")?;
+        let mut r2 = tar::Header::new_gnu();
+        r2.set_entry_type(tar::EntryType::Symlink);
+        r2.set_size(0);
+        r2.set_mode(0o777);
+        chain_rev.append_link(&mut r2, "sub/up", "..")?;
+        chain_rev.finish()?;
+        let chain_rev_bytes = chain_rev.into_inner()?;
+        assert!(extract_tar_safely(chain_rev_bytes.as_slice(), chain_rev_dir.path()).is_err());
+        assert!(!chain_rev_dir.path().join("sub/escape").is_symlink());
+
+        // Symlink ancestor write: sub/up -> .. then sub/up/evil
+        let anc_dir = tempfile::tempdir()?;
+        let mut anc = tar::Builder::new(Vec::new());
+        let mut a1 = tar::Header::new_gnu();
+        a1.set_entry_type(tar::EntryType::Symlink);
+        a1.set_size(0);
+        a1.set_mode(0o777);
+        anc.append_link(&mut a1, "sub/up", "..")?;
+        let mut a2 = tar::Header::new_gnu();
+        a2.set_entry_type(tar::EntryType::Regular);
+        a2.set_size(3);
+        a2.set_mode(0o644);
+        a2.set_cksum();
+        anc.append_data(&mut a2, "sub/up/evil", &b"bad"[..])?;
+        anc.finish()?;
+        let anc_bytes = anc.into_inner()?;
+        assert!(extract_tar_safely(anc_bytes.as_slice(), anc_dir.path()).is_err());
+
+        // Byte cap and entry count cap enforced.
+        let lim_dir = tempfile::tempdir()?;
+        assert!(
+            extract_tar_safely_with_limits(good_bytes.as_slice(), lim_dir.path(), 2, 100).is_err()
+        );
+        assert!(
+            extract_tar_safely_with_limits(good_bytes.as_slice(), lim_dir.path(), 1024, 0).is_err()
+        );
+
+        // Single-component name validator blocks path separators and traversal.
+        for bad_name in ["", ".", "..", "../evil", "a/b", "a\\b", "/abs", "bad\nname"] {
+            assert!(
+                validate_single_name(bad_name, "job").is_err(),
+                "{bad_name:?}"
+            );
+        }
+        assert_eq!(validate_single_name("build-1", "job")?, "build-1");
+        Ok(())
     }
 
     #[test]

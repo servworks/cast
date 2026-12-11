@@ -125,6 +125,7 @@ mod tests {
     fn job(name: &str, shell: Option<&str>, packages: &[&str]) -> JobSpec {
         JobSpec {
             name: name.into(),
+            desc: None,
             run: "true".into(),
             shell: shell.map(str::to_owned),
             packages: packages
@@ -136,6 +137,8 @@ mod tests {
             needs: Vec::new(),
             when: Default::default(),
             optional: false,
+            inputs: Vec::new(),
+            cacheable: None,
             artifacts: Vec::new(),
             secrets: Vec::new(),
             function: false,
@@ -146,6 +149,7 @@ mod tests {
             features: Vec::new(),
             network: true,
             resources: None,
+            publish: None,
         }
     }
 

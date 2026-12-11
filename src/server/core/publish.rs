@@ -273,6 +273,62 @@ fn base_url(mut url: Url) -> Result<Url> {
     Ok(url)
 }
 
+fn append_segments(base: &Url, segments: &[&str]) -> Result<Url> {
+    let mut url = base.clone();
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("invalid base URL for path segments"))?;
+        path.pop_if_empty();
+        for segment in segments {
+            ensure!(
+                !segment.is_empty()
+                    && *segment != "."
+                    && *segment != ".."
+                    && !segment.contains(['/', '\\', '%', '?', '#'])
+                    && !segment.chars().any(char::is_control),
+                "invalid URL path segment {segment:?}"
+            );
+            path.push(segment);
+        }
+    }
+    Ok(url)
+}
+
+pub fn validate_release_tag(tag: &str) -> Result<()> {
+    ensure!(
+        !tag.is_empty()
+            && tag.len() <= 256
+            && tag != "."
+            && tag != ".."
+            && tag != "-"
+            && !tag.contains(['/', '\\', '%', '?', '#'])
+            && !tag.chars().any(char::is_control),
+        "invalid release tag {tag:?}"
+    );
+    Ok(())
+}
+
+pub fn validate_remote_path(path: &str) -> Result<Vec<&str>> {
+    ensure!(
+        !path.is_empty()
+            && path.len() <= 512
+            && !path.starts_with('/')
+            && !path.ends_with('/')
+            && !path.contains(['%', '?', '#', '\\'])
+            && !path.chars().any(char::is_control),
+        "invalid publish remote path {path:?}"
+    );
+    let segments: Vec<&str> = path.split('/').collect();
+    for segment in &segments {
+        ensure!(
+            !segment.is_empty() && *segment != "." && *segment != "..",
+            "invalid publish remote path segment {segment:?}"
+        );
+    }
+    Ok(segments)
+}
+
 pub struct Publisher {
     client: Client,
     endpoints: Endpoints,
@@ -452,6 +508,16 @@ impl Publisher {
     }
 
     pub async fn pin(&self, name: &str, output: &str, token: &str) -> Result<()> {
+        self.pin_in_cache(None, name, output, token).await
+    }
+
+    pub async fn pin_in_cache(
+        &self,
+        cache: Option<&str>,
+        name: &str,
+        output: &str,
+        token: &str,
+    ) -> Result<()> {
         (|| {
             validate_pin_name(name)?;
             validate_store_path(output)?;
@@ -459,10 +525,19 @@ impl Publisher {
             Ok(())
         })()
         .map_err(permanent)?;
-        let endpoint = self.endpoints.pins.as_ref().unwrap_or(&self.endpoints.bank);
+        let url = if let Some(external) = &self.endpoints.pins {
+            external.join(&format!("-/pins/{name}"))?
+        } else if let Some(cache) = cache {
+            validate_cache_name(cache).map_err(permanent)?;
+            self.endpoints
+                .bank
+                .join(&format!("{cache}/-/pins/{name}"))?
+        } else {
+            self.endpoints.bank.join(&format!("-/pins/{name}"))?
+        };
         let response = self
             .client
-            .put(endpoint.join(&format!("-/pins/{name}"))?)
+            .put(url)
             .bearer_auth(token)
             .timeout(REQUEST_TIMEOUT)
             .body(output.to_owned())
@@ -470,6 +545,167 @@ impl Publisher {
             .await?
             .error_for_status()?;
         bounded_response(response, 64 * 1024).await?;
+        Ok(())
+    }
+
+    /// Uploads a non-Nix artifact or Git release asset to Bank with 0-byte CAS deduplication.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_job_artifact(
+        &self,
+        cache: &str,
+        kind: &str,
+        owner: &str,
+        repo: &str,
+        git_ref: &str,
+        remote_path: &str,
+        filename: &str,
+        platform: Option<&str>,
+        file_path: &std::path::Path,
+        size: u64,
+        sha256: &str,
+        blake3: &str,
+    ) -> Result<()> {
+        validate_cache_name(cache).map_err(permanent)?;
+        let remote_segments = validate_remote_path(remote_path).map_err(permanent)?;
+        if kind == "release" {
+            validate_release_tag(git_ref).map_err(permanent)?;
+        } else {
+            validate_remote_path(git_ref).map_err(permanent)?;
+        }
+        ensure!(
+            !filename.is_empty()
+                && filename != "."
+                && filename != ".."
+                && !filename.contains(['/', '\\', '%', '?', '#'])
+                && !filename.chars().any(char::is_control),
+            "invalid publish filename {filename:?}"
+        );
+
+        let missing_res = self
+            .client
+            .post(append_segments(
+                &self.endpoints.bank,
+                &["_api", "v1", "blobs", "missing"],
+            )?)
+            .bearer_auth(&self.token)
+            .timeout(REQUEST_TIMEOUT)
+            .json(&serde_json::json!({ "cache": cache, "sha256": [sha256] }))
+            .send()
+            .await;
+
+        let already_stored = match missing_res {
+            Ok(resp) if resp.status().is_success() => {
+                let raw = bounded_response(resp, 64 * 1024).await.unwrap_or_default();
+                serde_json::from_slice::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v["missing"].as_array().map(|a| a.is_empty()))
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
+
+        if already_stored {
+            let commit_path = if kind == "release" {
+                format!("releases/{owner}/{repo}/{git_ref}/{filename}")
+            } else {
+                remote_path.to_owned()
+            };
+            let commit_url = append_segments(
+                &self.endpoints.bank,
+                &["_api", "v1", "artifacts", cache, "commit"],
+            )
+            .map_err(permanent)?;
+            let res = self
+                .client
+                .post(commit_url)
+                .bearer_auth(&self.token)
+                .timeout(REQUEST_TIMEOUT)
+                .json(&serde_json::json!({
+                    "sha256": sha256,
+                    "path": commit_path,
+                    "kind": kind,
+                    "content_type": "application/octet-stream",
+                    "repo": format!("{owner}/{repo}"),
+                    "ref": git_ref,
+                    "platform": platform,
+                    "immutable": kind == "release",
+                }))
+                .send()
+                .await?
+                .error_for_status()?;
+            bounded_response(res, 64 * 1024).await?;
+            return Ok(());
+        }
+
+        let base = if size > DIRECT_UPLOAD_BYTES {
+            self.endpoints
+                .direct
+                .as_ref()
+                .context("uploads over 95 MB require publish.direct-endpoint")
+                .map_err(permanent)?
+        } else {
+            &self.endpoints.bank
+        };
+        let url = if kind == "release" {
+            append_segments(base, &[cache, "releases", owner, repo, git_ref, filename])
+                .map_err(permanent)?
+        } else {
+            let mut segs = Vec::with_capacity(2 + remote_segments.len());
+            segs.push(cache);
+            segs.push("files");
+            segs.extend(remote_segments);
+            append_segments(base, &segs).map_err(permanent)?
+        };
+
+        let file = tokio::fs::File::open(file_path).await?;
+        let mut req = self
+            .client
+            .put(url)
+            .bearer_auth(&self.token)
+            .timeout(UPLOAD_TIMEOUT)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header(reqwest::header::CONTENT_LENGTH, size)
+            .header("X-Bank-Sha256", sha256)
+            .header("X-Bank-Blake3", blake3)
+            .header("X-Bank-Repo", format!("{owner}/{repo}"))
+            .header("X-Bank-Ref", git_ref)
+            .header("X-Bank-Kind", kind);
+        if let Some(p) = platform {
+            req = req.header("X-Bank-Platform", p);
+        }
+        let res = req
+            .body(reqwest::Body::wrap_stream(ReaderStream::new(file)))
+            .send()
+            .await?
+            .error_for_status()?;
+        bounded_response(res, 64 * 1024).await?;
+        Ok(())
+    }
+
+    pub async fn set_release_latest(
+        &self,
+        cache: &str,
+        owner: &str,
+        repo: &str,
+        tag: &str,
+    ) -> Result<()> {
+        validate_cache_name(cache).map_err(permanent)?;
+        validate_release_tag(tag).map_err(permanent)?;
+        let url = append_segments(
+            &self.endpoints.bank,
+            &[cache, "releases", owner, repo, "-", "refs", "latest"],
+        )
+        .map_err(permanent)?;
+        let res = self
+            .client
+            .put(url)
+            .bearer_auth(&self.token)
+            .timeout(REQUEST_TIMEOUT)
+            .json(&serde_json::json!({ "target": tag }))
+            .send()
+            .await?
+            .error_for_status()?;
+        bounded_response(res, 64 * 1024).await?;
         Ok(())
     }
 }
@@ -805,6 +1041,96 @@ mod tests {
         );
         publisher.endpoints.direct = None;
         assert!(publisher.upload_endpoint(DIRECT_UPLOAD_BYTES + 1).is_err());
+        for bad in [
+            "", "/a", "a/", "a//b", "a/./b", "a/../b", "a?b", "a#b", "a%2fb",
+        ] {
+            assert!(validate_remote_path(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            validate_remote_path("ci/team/app/v1.0/bin")?,
+            vec!["ci", "team", "app", "v1.0", "bin"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publish_job_artifact_requires_direct_endpoint_over_95mb_and_validates_segments()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("asset.bin");
+        std::fs::write(&file, b"payload")?;
+        let sha256 = "00".repeat(32);
+        let blake3 = "11".repeat(32);
+        let publisher = Publisher::new(
+            Endpoints {
+                bank: Url::parse("http://127.0.0.1:1/")?,
+                direct: None,
+                upstream: Url::parse("https://cache.nixos.org/")?,
+                pins: None,
+            },
+            "secret".into(),
+        )?;
+
+        // Over 95 MB without direct-endpoint must fail permanently before upload.
+        let err = publisher
+            .publish_job_artifact(
+                "releases",
+                "file",
+                "team",
+                "app",
+                "v1.0",
+                "ci/team/app/v1.0/asset.bin",
+                "asset.bin",
+                None,
+                &file,
+                DIRECT_UPLOAD_BYTES + 1,
+                &sha256,
+                &blake3,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_permanent(&err));
+        assert!(format!("{err:#}").contains("publish.direct-endpoint"));
+
+        // Invalid path characters rejected permanently.
+        let err = publisher
+            .publish_job_artifact(
+                "releases",
+                "file",
+                "team",
+                "app",
+                "v1.0",
+                "ci/team/../evil",
+                "evil",
+                None,
+                &file,
+                7,
+                &sha256,
+                &blake3,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_permanent(&err));
+
+        // Slashed release tag rejected permanently before network call.
+        let err = publisher
+            .publish_job_artifact(
+                "releases",
+                "release",
+                "team",
+                "app",
+                "pkg/v1.0",
+                "releases/team/app/pkg/v1.0/asset.bin",
+                "asset.bin",
+                None,
+                &file,
+                7,
+                &sha256,
+                &blake3,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_permanent(&err));
         Ok(())
     }
 }

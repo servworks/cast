@@ -35,19 +35,26 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/jobs/{id}/artifacts/{name}", get(artifact))
 }
 
-async fn record(state: &AppState, id: String, eval: bool) -> Result<log::Model, ApiError> {
+async fn record(
+    state: &AppState,
+    identity: &Identity,
+    id: String,
+    eval: bool,
+) -> Result<log::Model, ApiError> {
     let id = if eval {
+        super::exec::check_adhoc_access(state, identity, &id).await?;
         run::Entity::find_by_id(id)
             .one(&state.db)
             .await?
             .ok_or(ApiError::NotFound)?
             .eval_log_id
     } else {
-        job::Entity::find_by_id(id)
+        let row = job::Entity::find_by_id(id)
             .one(&state.db)
             .await?
-            .ok_or(ApiError::NotFound)?
-            .log_id
+            .ok_or(ApiError::NotFound)?;
+        super::exec::check_adhoc_access(state, identity, &row.run_id).await?;
+        row.log_id
     };
     log::Entity::find_by_id(id.ok_or(ApiError::NotFound)?)
         .one(&state.db)
@@ -55,7 +62,10 @@ async fn record(state: &AppState, id: String, eval: bool) -> Result<log::Model, 
         .ok_or(ApiError::NotFound)
 }
 
-fn permit(state: &AppState, identity: &Identity) -> Result<OwnedSemaphorePermit, ApiError> {
+pub(crate) fn permit(
+    state: &AppState,
+    identity: &Identity,
+) -> Result<OwnedSemaphorePermit, ApiError> {
     state
         .log_streams
         .clone()
@@ -76,7 +86,7 @@ async fn whole(
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
     let permit = permit(&state, &identity)?;
-    whole_record(&state, record(&state, id, false).await?, permit).await
+    whole_record(&state, record(&state, &identity, id, false).await?, permit).await
 }
 
 async fn eval_whole(
@@ -85,7 +95,7 @@ async fn eval_whole(
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
     let permit = permit(&state, &identity)?;
-    whole_record(&state, record(&state, id, true).await?, permit).await
+    whole_record(&state, record(&state, &identity, id, true).await?, permit).await
 }
 
 async fn whole_record(
@@ -117,7 +127,7 @@ async fn stream(
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
     let permit = permit(&state, &identity)?;
-    stream_record(&state, record(&state, id, false).await?, permit).await
+    stream_record(&state, record(&state, &identity, id, false).await?, permit).await
 }
 
 async fn eval_stream(
@@ -126,7 +136,7 @@ async fn eval_stream(
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
     let permit = permit(&state, &identity)?;
-    stream_record(&state, record(&state, id, true).await?, permit).await
+    stream_record(&state, record(&state, &identity, id, true).await?, permit).await
 }
 
 async fn stream_record(
@@ -199,9 +209,11 @@ async fn ci_job(state: &AppState, id: String) -> Result<(job::Model, String), Ap
 
 async fn artifacts(
     State(state): State<AppState>,
+    identity: Identity,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Vec<crate::server::core::artifacts::Artifact>>, ApiError> {
     let (row, job) = ci_job(&state, id).await?;
+    super::exec::check_adhoc_access(&state, &identity, &row.run_id).await?;
     Ok(Json(crate::server::ci::artifact_index(
         &state,
         &row.run_id,
@@ -215,6 +227,7 @@ async fn artifact(
     ApiPath((id, name)): ApiPath<(String, String)>,
 ) -> Result<Response, ApiError> {
     let (row, job) = ci_job(&state, id).await?;
+    super::exec::check_adhoc_access(&state, &identity, &row.run_id).await?;
     if !crate::server::ci::artifact_index(&state, &row.run_id, &job)
         .iter()
         .any(|artifact| artifact.name == name)

@@ -82,8 +82,8 @@ in {
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.environmentFile == null || !lib.hasPrefix "/nix/store/" cfg.environmentFile;
-        message = "cast environmentFile must not be in the Nix store.";
+        assertion = cfg.environmentFile == null || (lib.hasPrefix "/" cfg.environmentFile && !lib.hasPrefix "/nix/store/" cfg.environmentFile);
+        message = "cast environmentFile must be an absolute runtime path outside the Nix store.";
       }
       {
         assertion = graceParts != null;

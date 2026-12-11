@@ -303,6 +303,17 @@ fn evaluate_inner(
                 validate_recipe_name(&name).map_err(RuntimeError::new)?;
                 let mut fields = value.as_object().cloned().unwrap_or_default();
                 fields.remove("name");
+                if let Some(desc) = fields.remove("desc") {
+                    let text = desc.as_str().ok_or_else(|| {
+                        RuntimeError::new(anyhow::anyhow!("recipe desc must be a string"))
+                    })?;
+                    if text.is_empty() || text.len() > 256 || text.chars().any(char::is_control) {
+                        return Err(RuntimeError::new(anyhow::anyhow!(
+                            "recipe desc must be 1 to 256 single-line characters"
+                        ))
+                        .into());
+                    }
+                }
                 validate_settings(Json::Object(fields), false).map_err(RuntimeError::new)?;
                 let mut recipes = registration.borrow_mut();
                 if !recipes.contains_key(&name) && recipes.len() >= 128 {
@@ -636,6 +647,9 @@ fn evaluate_inner(
             .context("recipe must be a table")?
             .clone();
         fields.remove("name");
+        let desc = fields
+            .remove("desc")
+            .and_then(|value| value.as_str().map(str::to_owned));
         ensure!(
             !fields.contains_key("branches") && !fields.contains_key("trigger"),
             "branches and trigger are repository settings, not recipe settings"
@@ -645,6 +659,7 @@ fn evaluate_inner(
         let resolved = RepoConfig::from_snapshot(resolved)?;
         recipes.push(Recipe {
             name: name.clone(),
+            desc,
             flake_dir: resolved.flake_dir,
             attribute: resolved.attribute,
             discovery: resolved.discovery,

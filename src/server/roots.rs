@@ -44,6 +44,9 @@ async fn promote_generation(
     outputs: &[String],
     generation: &str,
 ) -> Result<()> {
+    if run.repo_id == crate::server::api::exec::ADHOC_REPO_ID {
+        return Ok(());
+    }
     crate::server::core::api::validate_repo_component(&run.repo_id)?;
     let _guard = state.roots_lock.lock().await;
     if repo::Entity::find_by_id(&run.repo_id)
@@ -331,6 +334,7 @@ mod tests {
             commit: "a".repeat(40),
             tree_hash: None,
             status: "building".into(),
+            priority: 0,
             created_at: 10,
             started_at: None,
             finished_at: None,
@@ -535,6 +539,60 @@ mod tests {
                 .gc_roots
                 .join("runs")
                 .join(&active)
+                .exists()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn promote_skips_adhoc_runs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut config = crate::server::config::Config::default();
+        config.state.path = root.path().join("state");
+        config.build.gc_roots = root.path().join("roots");
+        config.database.url = "sqlite::memory:".into();
+        let state = AppState::new(config).await?;
+        let parent = run::Model {
+            id: "adhoc-1".into(),
+            repo_id: crate::server::api::exec::ADHOC_REPO_ID.into(),
+            branch: "adhoc/adhoc-1".into(),
+            commit: "a".repeat(40),
+            tree_hash: None,
+            status: "building".into(),
+            priority: 10,
+            created_at: 10,
+            started_at: None,
+            finished_at: None,
+            eval_log_id: None,
+            config: Value::Null,
+            error: None,
+        };
+        let job = job::Model {
+            id: "job-1".into(),
+            run_id: "adhoc-1".into(),
+            attr: "pkg::out".into(),
+            system: "x86_64-linux".into(),
+            drv_path: String::new(),
+            outputs: Value::Null,
+            cache_status: "notBuilt".into(),
+            status: "building".into(),
+            builder: None,
+            started_at: None,
+            finished_at: None,
+            log_id: None,
+            error: None,
+            attempts: 0,
+        };
+        let out = "/nix/store/00000000000000000000000000000000-out".to_owned();
+        promote(&state, &parent, &job, &[out]).await?;
+        assert!(root_record::Entity::find().all(&state.db).await?.is_empty());
+        assert!(
+            !state
+                .config
+                .build
+                .gc_roots
+                .join("latest")
+                .join(crate::server::api::exec::ADHOC_REPO_ID)
                 .exists()
         );
         Ok(())

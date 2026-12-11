@@ -45,6 +45,9 @@ impl MigratorTrait for Migrator {
             Box::new(ForgeExtraction),
             Box::new(WorkerJobs),
             Box::new(ForgeFree),
+            Box::new(SshKeys),
+            Box::new(RunPriority),
+            Box::new(GenericExec),
         ]
     }
 }
@@ -149,6 +152,153 @@ async fn rename_queue(manager: &SchemaManager<'_>, from: &str, to: &str) -> Resu
                 .to_owned(),
         )
         .await
+}
+
+struct RunPriority;
+impl MigrationName for RunPriority {
+    fn name(&self) -> &str {
+        "m0025_run_priority"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for RunPriority {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(
+                "ALTER TABLE \"run\" ADD COLUMN \"priority\" integer NOT NULL DEFAULT 0",
+            )
+            .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("run_queue_priority")
+                    .table(Alias::new("run"))
+                    .col(Alias::new("status"))
+                    .col(Alias::new("priority"))
+                    .col(Alias::new("created_at"))
+                    .to_owned(),
+            )
+            .await
+    }
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_index(
+                Index::drop()
+                    .name("run_queue_priority")
+                    .table(Alias::new("run"))
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .get_connection()
+            .execute_unprepared("ALTER TABLE \"run\" DROP COLUMN \"priority\"")
+            .await?;
+        Ok(())
+    }
+}
+
+struct GenericExec;
+impl MigrationName for GenericExec {
+    fn name(&self) -> &str {
+        "m0026_generic_exec"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for GenericExec {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager.create_table(frozen::cas_blob()).await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("cas_blob_lru")
+                    .table(Alias::new("cas_blob"))
+                    .col(Alias::new("last_used_at"))
+                    .to_owned(),
+            )
+            .await?;
+
+        let mut adhoc = frozen::adhoc_run();
+        adhoc.foreign_key(
+            ForeignKey::create()
+                .name("adhoc_run_fk")
+                .from(Alias::new("adhoc_run"), Alias::new("id"))
+                .to(Alias::new("run"), Alias::new("id"))
+                .on_delete(ForeignKeyAction::Cascade),
+        );
+        manager.create_table(adhoc).await?;
+        for (name, col) in [
+            ("adhoc_run_owner", Alias::new("owner_sub")),
+            ("adhoc_run_expiry", Alias::new("expires_at")),
+        ] {
+            manager
+                .create_index(
+                    Index::create()
+                        .name(name)
+                        .table(Alias::new("adhoc_run"))
+                        .col(col)
+                        .to_owned(),
+                )
+                .await?;
+        }
+
+        manager.create_table(frozen::action_cache()).await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("action_cache_lru")
+                    .table(Alias::new("action_cache"))
+                    .col(Alias::new("last_hit_at"))
+                    .to_owned(),
+            )
+            .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for table in ["action_cache", "adhoc_run", "cas_blob"] {
+            manager
+                .drop_table(Table::drop().table(Alias::new(table)).to_owned())
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+struct SshKeys;
+impl MigrationName for SshKeys {
+    fn name(&self) -> &str {
+        "m0024_ssh_keys"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for SshKeys {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager.create_table(frozen::ssh_key()).await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("ssh_key_subject_lookup")
+                    .table(Alias::new("ssh_key"))
+                    .col(Alias::new("subject"))
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("ssh_key_fingerprint_unique")
+                    .table(Alias::new("ssh_key"))
+                    .col(Alias::new("fingerprint"))
+                    .unique()
+                    .to_owned(),
+            )
+            .await
+    }
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(Alias::new("ssh_key")).to_owned())
+            .await
+    }
 }
 
 struct ForgeFree;

@@ -68,9 +68,16 @@ async fn repository(
         crate::server::token::Permission::Admin,
     )
     .await?;
-    database::find_repo(&state.db, owner, name)
+    if owner == super::exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
+    let repo = database::find_repo(&state.db, owner, name)
         .await?
-        .ok_or(ApiError::NotFound)
+        .ok_or(ApiError::NotFound)?;
+    if repo.id == super::exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
+    Ok(repo)
 }
 
 async fn list_global(

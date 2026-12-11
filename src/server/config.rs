@@ -30,6 +30,74 @@ pub struct Config {
     pub secrets: Secrets,
     pub artifacts: Artifacts,
     pub jobs: Jobs,
+    pub cas: Cas,
+    pub exec: Exec,
+}
+
+/// Content-addressed blob store settings for ad-hoc remote builds.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Cas {
+    pub max_size: String,
+    pub max_blob_size: String,
+    pub max_upload_size: String,
+}
+
+impl Default for Cas {
+    fn default() -> Self {
+        Self {
+            max_size: "50GiB".into(),
+            max_blob_size: "128MiB".into(),
+            max_upload_size: "256MiB".into(),
+        }
+    }
+}
+
+impl Cas {
+    pub fn max_bytes(&self) -> Result<u64> {
+        bytes(&self.max_size).context("cas.max-size")
+    }
+
+    pub fn max_blob_bytes(&self) -> Result<u64> {
+        bytes(&self.max_blob_size).context("cas.max-blob-size")
+    }
+
+    pub fn max_upload_bytes(&self) -> Result<u64> {
+        bytes(&self.max_upload_size).context("cas.max-upload-size")
+    }
+}
+
+/// Ad-hoc remote `cast exec` and action cache settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Exec {
+    pub enabled: bool,
+    pub max_concurrent: usize,
+    pub priority: i32,
+    #[serde(with = "humantime_serde")]
+    pub adhoc_age: Duration,
+    #[serde(with = "humantime_serde")]
+    pub action_cache_age: Duration,
+    pub action_cache_max_size: String,
+}
+
+impl Default for Exec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_concurrent: 4,
+            priority: 10,
+            adhoc_age: Duration::from_secs(24 * 3600),
+            action_cache_age: Duration::from_secs(30 * 86400),
+            action_cache_max_size: "50GiB".into(),
+        }
+    }
+}
+
+impl Exec {
+    pub fn action_cache_max_bytes(&self) -> Result<u64> {
+        bytes(&self.action_cache_max_size).context("exec.action-cache-max-size")
+    }
 }
 
 /// CI job runtime settings.
@@ -62,6 +130,8 @@ impl Default for Config {
             secrets: Secrets::default(),
             artifacts: Artifacts::default(),
             jobs: Jobs::default(),
+            cas: Cas::default(),
+            exec: Exec::default(),
         }
     }
 }
@@ -316,10 +386,11 @@ impl Default for Publish {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Auth {
     pub oidc: Option<Oidc>,
     pub proxy: Option<Proxy>,
+    pub token: Option<Token>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -342,21 +413,184 @@ fn admin_claim() -> String {
 fn admin_value() -> String {
     "admin".into()
 }
+fn default_proxy_header() -> String {
+    "X-Forwarded-Preferred-Username".into()
+}
+fn default_proxy_groups_header() -> String {
+    "X-Forwarded-Groups".into()
+}
+
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their IPv4 form.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// Single IP address or CIDR network prefix (IPv4 or IPv6) for `trusted-proxies`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IpCidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpCidr {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (normalize_ip(self.addr), normalize_ip(ip)) {
+            (IpAddr::V4(net), IpAddr::V4(target)) => {
+                if self.prefix == 0 {
+                    return true;
+                }
+                let Some(shift) = 32u32.checked_sub(u32::from(self.prefix)) else {
+                    return false;
+                };
+                let mask = u32::MAX.checked_shl(shift).unwrap_or(0);
+                (u32::from(net) & mask) == (u32::from(target) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(target)) => {
+                if self.prefix == 0 {
+                    return true;
+                }
+                let Some(shift) = 128u32.checked_sub(u32::from(self.prefix)) else {
+                    return false;
+                };
+                let mask = u128::MAX.checked_shl(shift).unwrap_or(0);
+                (u128::from(net) & mask) == (u128::from(target) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::str::FromStr for IpCidr {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if let Some((ip_s, pref_s)) = s.split_once('/') {
+            let raw_addr: IpAddr = ip_s
+                .parse()
+                .with_context(|| format!("invalid IP in CIDR {s:?}"))?;
+            let raw_prefix: u8 = pref_s
+                .parse()
+                .with_context(|| format!("invalid prefix length in CIDR {s:?}"))?;
+            match raw_addr {
+                IpAddr::V4(v4) => {
+                    ensure!(
+                        raw_prefix <= 32,
+                        "CIDR prefix {raw_prefix} exceeds 32 in {s:?}"
+                    );
+                    Ok(Self {
+                        addr: IpAddr::V4(v4),
+                        prefix: raw_prefix,
+                    })
+                }
+                IpAddr::V6(v6) => {
+                    ensure!(
+                        raw_prefix <= 128,
+                        "CIDR prefix {raw_prefix} exceeds 128 in {s:?}"
+                    );
+                    if let Some(v4) = v6.to_ipv4_mapped() {
+                        let v4_prefix = raw_prefix.checked_sub(96).with_context(|| {
+                            format!(
+                                "IPv4-mapped IPv6 CIDR prefix {raw_prefix} must be >= 96 in {s:?}"
+                            )
+                        })?;
+                        Ok(Self {
+                            addr: IpAddr::V4(v4),
+                            prefix: v4_prefix,
+                        })
+                    } else {
+                        Ok(Self {
+                            addr: IpAddr::V6(v6),
+                            prefix: raw_prefix,
+                        })
+                    }
+                }
+            }
+        } else {
+            let raw_addr: IpAddr = s.parse().with_context(|| format!("invalid IP {s:?}"))?;
+            let addr = normalize_ip(raw_addr);
+            let prefix = match addr {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            Ok(Self { addr, prefix })
+        }
+    }
+}
+
+impl std::fmt::Display for IpCidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+impl serde::Serialize for IpCidr {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for IpCidr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Proxy {
+    #[serde(default = "default_proxy_header")]
     pub header: String,
+    #[serde(default = "default_proxy_groups_header", alias = "groups_header")]
     pub groups_header: String,
-    pub trusted_proxies: Vec<IpAddr>,
-    #[serde(default = "admin_value")]
+    #[serde(default, alias = "trusted_proxies")]
+    pub trusted_proxies: Vec<IpCidr>,
+    #[serde(default, alias = "trusted_unix_socket")]
+    pub trusted_unix_socket: bool,
+    #[serde(default, alias = "proxy_secret_file")]
+    pub proxy_secret_file: Option<PathBuf>,
+    #[serde(default = "admin_value", alias = "admin_group")]
     pub admin_group: String,
+}
+
+impl Proxy {
+    pub fn to_oath_config(&self) -> oath::config::ProxyAuthConfig {
+        oath::config::ProxyAuthConfig {
+            trusted_proxies: self
+                .trusted_proxies
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            trusted_unix_socket: self.trusted_unix_socket,
+            proxy_secret_file: self.proxy_secret_file.clone(),
+            header: self.header.clone(),
+            groups_header: self.groups_header.clone(),
+            admin_group: self.admin_group.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Token {
+    #[serde(alias = "hs512_secret_file")]
+    pub hs512_secret_file: Option<PathBuf>,
+    #[serde(alias = "mldsa65_secret_file")]
+    pub mldsa65_secret_file: Option<PathBuf>,
+    #[serde(alias = "mldsa65_pubkey_file")]
+    pub mldsa65_pubkey_file: Option<PathBuf>,
+    #[serde(alias = "hs256_secret_file")]
     pub hs256_secret_file: Option<PathBuf>,
+    pub issuer: Option<String>,
+    pub audience: Option<String>,
+    #[serde(alias = "require_registered_jti")]
+    pub require_registered_jti: bool,
 }
 
 impl Config {
@@ -470,8 +704,12 @@ impl Config {
         if let Some(proxy) = &self.auth.proxy {
             use axum::http::HeaderName;
             ensure!(
-                !proxy.trusted_proxies.is_empty(),
-                "proxy auth requires trusted-proxies"
+                !proxy.trusted_unix_socket,
+                "auth.proxy.trusted-unix-socket is unsupported because cast serve only binds TCP; use trusted-proxies or proxy-secret-file"
+            );
+            ensure!(
+                !proxy.trusted_proxies.is_empty() || proxy.proxy_secret_file.is_some(),
+                "proxy auth requires at least one trust anchor (trusted-proxies or proxy-secret-file)"
             );
             let username = HeaderName::from_bytes(proxy.header.as_bytes())
                 .context("invalid proxy username header")?;
@@ -558,14 +796,50 @@ impl Config {
                 "endpoints must not contain queries or fragments"
             );
         }
+        let effective_token = self.effective_token();
+        for (name, value) in [
+            ("issuer", &effective_token.issuer),
+            ("audience", &effective_token.audience),
+        ] {
+            if let Some(value) = value {
+                ensure!(
+                    !value.is_empty()
+                        && value.len() <= 512
+                        && value.trim() == value
+                        && !value.chars().any(char::is_control),
+                    "invalid token {name}"
+                );
+            }
+        }
+        if let Some(path) = &effective_token.mldsa65_pubkey_file {
+            ensure!(
+                path.is_absolute(),
+                "token mldsa65-pubkey-file must be an absolute path"
+            );
+        }
         for path in self
             .token
             .hs256_secret_file
             .iter()
+            .chain(self.token.hs512_secret_file.iter())
+            .chain(self.token.mldsa65_secret_file.iter())
+            .chain(self.auth.token.iter().flat_map(|t| {
+                t.hs256_secret_file
+                    .iter()
+                    .chain(t.hs512_secret_file.iter())
+                    .chain(t.mldsa65_secret_file.iter())
+            }))
+            .chain(
+                self.auth
+                    .proxy
+                    .iter()
+                    .flat_map(|proxy| proxy.proxy_secret_file.iter()),
+            )
             .chain(self.publish.bank_token_file.iter())
             .chain(self.publish.pin_token_file.iter())
             .chain(self.auth.oidc.iter().map(|oidc| &oidc.client_secret_file))
             .chain(self.build.ssh_key_file.iter())
+            .chain(self.secrets.key_file.iter())
         {
             ensure!(
                 path.is_absolute() && !path.starts_with("/nix/store"),
@@ -576,6 +850,16 @@ impl Config {
         ensure!(
             self.artifacts.max_bytes()? >= 1024 && self.artifacts.max_run_bytes()? >= 1024,
             "artifact limits must be at least 1 KiB"
+        );
+        ensure!(
+            self.cas.max_bytes()? >= 1024
+                && self.cas.max_blob_bytes()? >= 1024
+                && self.cas.max_upload_bytes()? >= 1024,
+            "cas limits must be at least 1 KiB"
+        );
+        ensure!(
+            self.exec.max_concurrent > 0 && self.exec.action_cache_max_bytes()? >= 1024,
+            "exec limits must be positive"
         );
         for (system, path) in &self.jobs.cast_step {
             crate::server::core::builder::validate_word(system).context("jobs.cast-step system")?;
@@ -593,14 +877,49 @@ impl Config {
         Ok(bytes)
     }
 
+    pub fn effective_token(&self) -> Token {
+        match &self.auth.token {
+            Some(auth) => Token {
+                hs512_secret_file: auth
+                    .hs512_secret_file
+                    .clone()
+                    .or_else(|| self.token.hs512_secret_file.clone()),
+                mldsa65_secret_file: auth
+                    .mldsa65_secret_file
+                    .clone()
+                    .or_else(|| self.token.mldsa65_secret_file.clone()),
+                mldsa65_pubkey_file: auth
+                    .mldsa65_pubkey_file
+                    .clone()
+                    .or_else(|| self.token.mldsa65_pubkey_file.clone()),
+                hs256_secret_file: auth
+                    .hs256_secret_file
+                    .clone()
+                    .or_else(|| self.token.hs256_secret_file.clone()),
+                issuer: auth.issuer.clone().or_else(|| self.token.issuer.clone()),
+                audience: auth
+                    .audience
+                    .clone()
+                    .or_else(|| self.token.audience.clone()),
+                require_registered_jti: auth.require_registered_jti
+                    || self.token.require_registered_jti,
+            },
+            None => self.token.clone(),
+        }
+    }
+
     pub fn token_key(&self) -> Result<Option<crate::server::token::TokenKey>> {
-        self.token
-            .hs256_secret_file
+        crate::server::token::TokenKey::from_config(
+            &self.effective_token(),
+            self.api_endpoint.as_str(),
+        )
+    }
+
+    pub fn proxy_auth(&self) -> Result<Option<oath::config::LoadedProxyAuth>> {
+        self.auth
+            .proxy
             .as_ref()
-            .map(|path| {
-                let secret = std::fs::read(path).context("reading token secret")?;
-                crate::server::token::TokenKey::new(&secret, self.api_endpoint.as_str())
-            })
+            .map(|proxy| proxy.to_oath_config().load())
             .transpose()
     }
 }
@@ -772,6 +1091,8 @@ mod tests {
             "[build]\nmax-concurrent = 0",
             "[polling]\ndefault-interval = '0s'",
             "[token]\nhs256-secret-file = '/nix/store/secret'",
+            "[secrets]\nkey-file = '/nix/store/secrets-key'",
+            "[secrets]\nkey-file = 'relative/secrets-key'",
             "[build]\nlog-cap = '18446744073709551615MiB'",
         ] {
             assert!(
@@ -782,5 +1103,65 @@ mod tests {
             );
         }
         assert!(toml::from_str::<Config>("[build]\ntimeot = '3h'").is_err());
+    }
+
+    #[test]
+    fn unified_auth_token_and_proxy_trust_anchors_validate() -> Result<()> {
+        let config: Config = toml::from_str(
+            r#"
+[auth.token]
+hs512-secret-file = "/run/credentials/cast.service/token-hs512"
+mldsa65-secret-file = "/run/credentials/cast.service/token-mldsa65"
+mldsa65-pubkey-file = "/etc/cast/token-mldsa65.pub"
+issuer = "https://auth.servworks.dev/"
+audience = "cast"
+require-registered-jti = false
+
+[auth.proxy]
+proxy-secret-file = "/run/credentials/cast.service/proxy-secret"
+"#,
+        )?;
+        config.validate()?;
+        let effective = config.effective_token();
+        assert_eq!(
+            effective.issuer.as_deref(),
+            Some("https://auth.servworks.dev/")
+        );
+        assert_eq!(effective.audience.as_deref(), Some("cast"));
+        assert!(!effective.require_registered_jti);
+        let proxy = config.auth.proxy.as_ref().unwrap();
+        assert_eq!(proxy.header, "X-Forwarded-Preferred-Username");
+        assert_eq!(proxy.groups_header, "X-Forwarded-Groups");
+
+        let no_anchor: Config = toml::from_str("[auth.proxy]\nadmin-group = 'admin'")?;
+        assert!(no_anchor.validate().is_err());
+
+        let unix_anchor: Config = toml::from_str("[auth.proxy]\ntrusted-unix-socket = true")?;
+        assert!(unix_anchor.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ip_cidr_normalizes_ipv4_mapped_ipv6_without_underflow() -> Result<()> {
+        let mapped_host: IpCidr = "::ffff:127.0.0.1/128".parse()?;
+        assert!(mapped_host.contains("127.0.0.1".parse()?));
+        assert!(mapped_host.contains("::ffff:127.0.0.1".parse()?));
+        assert!(!mapped_host.contains("127.0.0.2".parse()?));
+
+        let mapped_bare: IpCidr = "::ffff:127.0.0.1".parse()?;
+        assert!(mapped_bare.contains("127.0.0.1".parse()?));
+        assert!(!mapped_bare.contains("127.0.0.2".parse()?));
+
+        let mapped_net: IpCidr = "::ffff:10.0.0.0/104".parse()?;
+        assert!(mapped_net.contains("10.1.2.3".parse()?));
+        assert!(mapped_net.contains("::ffff:10.255.0.1".parse()?));
+        assert!(!mapped_net.contains("11.0.0.1".parse()?));
+
+        let v4_host: IpCidr = "127.0.0.1/32".parse()?;
+        assert!(v4_host.contains("::ffff:127.0.0.1".parse()?));
+
+        assert!("::ffff:10.0.0.0/64".parse::<IpCidr>().is_err());
+        assert!("::ffff:10.0.0.0/95".parse::<IpCidr>().is_err());
+        Ok(())
     }
 }

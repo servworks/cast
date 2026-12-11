@@ -9,6 +9,7 @@ use axum::{
 
 pub(crate) mod builders;
 pub(crate) mod control;
+pub(crate) mod exec;
 pub(crate) mod feed;
 pub(crate) mod isolation;
 mod logs;
@@ -96,7 +97,12 @@ impl IntoResponse for ApiError {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let upload_limit = state
+        .config
+        .cas
+        .max_upload_bytes()
+        .unwrap_or(256 * 1024 * 1024) as usize;
+    let standard = Router::new()
         .merge(crate::server::badge::routes())
         .merge(access::routes())
         .merge(builders::routes())
@@ -125,7 +131,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/repos/{owner}/{name}",
             get(get_repo).delete(delete_repo).patch(update_repo),
         )
-        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(DefaultBodyLimit::max(1024 * 1024));
+
+    standard
+        .merge(exec::routes(upload_limit))
         .layer(middleware::from_fn_with_state(state.clone(), allowed_host))
         .with_state(state)
 }
@@ -178,6 +187,7 @@ async fn repos(
     identity: Identity,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     repo::Entity::find()
+        .filter(repo::Column::Id.ne(exec::ADHOC_REPO_ID))
         .order_by_asc(repo::Column::Owner)
         .order_by_asc(repo::Column::Name)
         .all(&state.reader)
@@ -197,7 +207,7 @@ async fn runs(
     State(state): State<AppState>,
     Query(query): Query<RunQuery>,
 ) -> Result<Json<Vec<run::Model>>, ApiError> {
-    let mut select = run::Entity::find();
+    let mut select = run::Entity::find().filter(run::Column::RepoId.ne(exec::ADHOC_REPO_ID));
     if let Some(branch) = query.branch {
         select = select.filter(run::Column::Branch.eq(branch));
     }
@@ -215,9 +225,15 @@ async fn repo_runs(
     Path((owner, name)): Path<(String, String)>,
     Query(query): Query<RunQuery>,
 ) -> Result<Json<Vec<run::Model>>, ApiError> {
+    if owner == exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     let repo = database::find_repo(&state.reader, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if repo.id == exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     let mut select = run::Entity::find().filter(run::Column::RepoId.eq(repo.id));
     if let Some(branch) = query.branch {
         select = select.filter(run::Column::Branch.eq(branch));
@@ -233,8 +249,10 @@ async fn repo_runs(
 
 async fn get_run(
     State(state): State<AppState>,
+    identity: Identity,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    exec::check_adhoc_access(&state, &identity, &id).await?;
     let record = run::Entity::find_by_id(&id)
         .one(&state.reader)
         .await?
@@ -249,8 +267,10 @@ async fn get_run(
 
 async fn run_manifests(
     State(state): State<AppState>,
+    identity: Identity,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    exec::check_adhoc_access(&state, &identity, &id).await?;
     if run::Entity::find_by_id(&id)
         .one(&state.reader)
         .await?
@@ -269,15 +289,14 @@ async fn run_manifests(
 
 async fn job_attempts(
     State(state): State<AppState>,
+    identity: Identity,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if job::Entity::find_by_id(&id)
+    let row = job::Entity::find_by_id(&id)
         .one(&state.reader)
         .await?
-        .is_none()
-    {
-        return Err(ApiError::NotFound);
-    }
+        .ok_or(ApiError::NotFound)?;
+    exec::check_adhoc_access(&state, &identity, &row.run_id).await?;
     let rows = build_attempt::Entity::find()
         .filter(build_attempt::Column::JobId.eq(id))
         .order_by_asc(build_attempt::Column::StartedAt)
@@ -300,19 +319,22 @@ fn observation_limit() -> u64 {
 
 async fn attempt_observations(
     State(state): State<AppState>,
+    identity: Identity,
     Path(id): Path<String>,
     Query(page): Query<ObservationPage>,
 ) -> Result<Json<Value>, ApiError> {
     if page.after < 0 || !(1..=1000).contains(&page.limit) {
         return Err(ApiError::BadRequest("invalid observation page".into()));
     }
-    if build_attempt::Entity::find_by_id(&id)
+    let attempt = build_attempt::Entity::find_by_id(&id)
         .one(&state.reader)
         .await?
-        .is_none()
-    {
-        return Err(ApiError::NotFound);
-    }
+        .ok_or(ApiError::NotFound)?;
+    let parent_job = job::Entity::find_by_id(&attempt.job_id)
+        .one(&state.reader)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    exec::check_adhoc_access(&state, &identity, &parent_job.run_id).await?;
     let rows = build_observation::Entity::find()
         .filter(build_observation::Column::AttemptId.eq(id))
         .filter(build_observation::Column::Sequence.gt(page.after))
@@ -327,8 +349,10 @@ async fn attempt_observations(
 
 async fn run_jobs(
     State(state): State<AppState>,
+    identity: Identity,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
+    exec::check_adhoc_access(&state, &identity, &id).await?;
     if run::Entity::find_by_id(&id)
         .one(&state.reader)
         .await?
@@ -403,9 +427,15 @@ async fn get_repo(
     identity: Identity,
     Path((owner, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
+    if owner == exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     let repo = database::find_repo(&state.reader, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if repo.id == exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     Ok(Json(public_repo(&state, &identity, repo)?))
 }
 
@@ -448,10 +478,16 @@ pub(crate) async fn delete_repo(
         crate::server::token::Permission::Admin,
     )
     .await?;
+    if owner == exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     let repository = database::find_repo(&state.db, &owner, &name).await?;
     let Some(repository) = repository else {
         return Err(ApiError::NotFound);
     };
+    if repository.id == exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     if !crate::server::roots::delete_repo(&state, &repository.id).await? {
         return Err(ApiError::NotFound);
     }
@@ -477,10 +513,16 @@ pub(crate) async fn update_repo(
         crate::server::token::Permission::Admin,
     )
     .await?;
-    let mut repo = database::find_repo(&state.db, &owner, &name)
+    if owner == exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
+    let found = database::find_repo(&state.db, &owner, &name)
         .await?
-        .ok_or(ApiError::NotFound)?
-        .into_active_model();
+        .ok_or(ApiError::NotFound)?;
+    if found.id == exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
+    let mut repo = found.into_active_model();
     repo.enabled = Set(update.enabled);
     Ok(Json(repo.update(&state.db).await?))
 }

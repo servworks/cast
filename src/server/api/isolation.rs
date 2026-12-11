@@ -85,9 +85,15 @@ pub async fn transfer_to(state: &AppState, key: &str, target: &str) -> Result<()
     let (owner, name) = target
         .split_once('/')
         .ok_or_else(|| ApiError::BadRequest("repository must be OWNER/NAME".into()))?;
+    if owner == super::exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     let target = database::find_repo(&state.db, owner, name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if target.id == super::exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     let current = pin_owner::Entity::find_by_id(key)
         .one(&state.db)
         .await?
@@ -115,9 +121,15 @@ async fn caches(
     identity: Identity,
     Path((owner, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
+    if owner == super::exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     let repo = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if repo.id == super::exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     access::require(
         &identity,
         &state,
@@ -181,9 +193,15 @@ async fn unrestrict(
     Path((owner, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     admin(&state, &identity).await?;
+    if owner == super::exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     let repo = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if repo.id == super::exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     clear_caches(&state, &repo.id).await?;
     caches(State(state), identity, Path((owner, name))).await
 }
@@ -195,9 +213,15 @@ async fn set_caches(
     Json(input): Json<Caches>,
 ) -> Result<Json<Value>, ApiError> {
     admin(&state, &identity).await?;
+    if owner == super::exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     let repo = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if repo.id == super::exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     store_caches(&state, &repo.id, &input.caches).await?;
     caches(State(state), identity, Path((owner, name))).await
 }

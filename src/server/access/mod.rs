@@ -9,6 +9,7 @@ use sea_orm::EntityTrait;
 
 use crate::server::{AppState, api::ApiError, database::entities::token};
 
+pub(crate) mod flows;
 pub(crate) mod oidc;
 mod routes;
 pub(crate) mod sessions;
@@ -19,10 +20,11 @@ pub struct Identity {
     pub sub: String,
     pub name: String,
     pub admin: bool,
+    pub auth_method: &'static str,
     pub csrf: String,
     pub(crate) session_id: Option<String>,
     pub(crate) peer: Option<std::net::IpAddr>,
-    claims: Option<Claims>,
+    pub(crate) claims: Option<Claims>,
 }
 
 impl Identity {
@@ -40,6 +42,20 @@ impl Identity {
                 Some(repo) => claims.allows(repo, permission),
                 None => claims.is_server_admin(),
             },
+            None => self.signed_in() && self.admin,
+        }
+    }
+
+    pub fn allows_exec(&self, repo_hint: Option<&str>) -> bool {
+        match &self.claims {
+            Some(claims) => claims.allows_exec(repo_hint),
+            None => self.signed_in() && self.admin,
+        }
+    }
+
+    pub fn allows_cas(&self) -> bool {
+        match &self.claims {
+            Some(claims) => claims.allows_cas(),
             None => self.signed_in() && self.admin,
         }
     }
@@ -72,9 +88,7 @@ impl FromRequestParts<AppState> for Identity {
 }
 
 pub(crate) fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
+    oath::proxy::get_single_header(headers, name).ok().flatten()
 }
 
 async fn authenticate(
@@ -82,57 +96,59 @@ async fn authenticate(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
 ) -> Result<Identity, ApiError> {
-    if headers.contains_key("authorization") {
-        let bearer = single(headers, "authorization")
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .ok_or(ApiError::Unauthorized)?;
+    if let Some(bearer) = oath::proxy::parse_bearer_header(headers) {
+        let bearer = bearer.map_err(|_| ApiError::Unauthorized)?;
         let claims = state
             .token_key
             .as_ref()
             .ok_or(ApiError::Unauthorized)?
             .verify(bearer)
             .map_err(|_| ApiError::Unauthorized)?;
-        let issued = token::Entity::find_by_id(&claims.jti)
-            .one(&state.db)
-            .await?
-            .ok_or(ApiError::Unauthorized)?;
-        if issued.revoked {
-            return Err(ApiError::Unauthorized);
+        let require_jti = state.config.effective_token().require_registered_jti;
+        if claims.jti.is_empty() {
+            if require_jti {
+                return Err(ApiError::Unauthorized);
+            }
+        } else {
+            match token::Entity::find_by_id(&claims.jti)
+                .one(&state.db)
+                .await?
+            {
+                Some(issued) if issued.revoked => return Err(ApiError::Unauthorized),
+                Some(_) => {}
+                None if require_jti => return Err(ApiError::Unauthorized),
+                None => {}
+            }
         }
         return Ok(Identity {
             sub: claims.sub.clone(),
             name: claims.sub.clone(),
             admin: claims.is_server_admin(),
+            auth_method: "jwt",
             claims: Some(claims),
             ..Default::default()
         });
     }
-    if let Some(proxy) = &state.config.auth.proxy {
-        if !peer.is_some_and(|peer| proxy.trusted_proxies.contains(&peer.ip())) {
-            return Ok(Identity::default());
-        }
-        let Some(name) = single(headers, &proxy.header).filter(|name| {
-            !name.is_empty()
-                && name.len() <= 256
-                && name.trim() == *name
-                && !name.chars().any(char::is_control)
-        }) else {
+    if let Some(proxy_auth) = state.proxy_auth.as_deref() {
+        let Ok(Some(proxy_id)) =
+            oath::proxy::extract_proxy_identity(proxy_auth, headers, peer.map(|p| p.ip()), false)
+        else {
             return Ok(Identity::default());
         };
-        let admin = single(headers, &proxy.groups_header)
-            .filter(|groups| groups.len() <= 8192)
-            .is_some_and(|groups| {
-                groups
-                    .split(',')
-                    .any(|group| group.trim() == proxy.admin_group)
-            });
+        let Some(raw_user) = single(headers, &proxy_auth.header) else {
+            return Ok(Identity::default());
+        };
+        if raw_user.trim() != raw_user || proxy_id.sub.chars().any(char::is_control) {
+            return Ok(Identity::default());
+        }
         let session = sessions::load(state, headers)
             .await?
-            .filter(|session| session.subject == name);
+            .filter(|session| session.subject == proxy_id.sub);
         return Ok(Identity {
-            sub: name.into(),
-            name: name.into(),
-            admin,
+            sub: proxy_id.sub.clone(),
+            name: proxy_id.sub,
+            admin: proxy_id.admin,
+            auth_method: "proxy",
             csrf: session
                 .as_ref()
                 .map(|session| session.csrf.clone())
@@ -149,6 +165,7 @@ async fn authenticate(
             sub: session.subject,
             name: session.name,
             admin: session.admin,
+            auth_method: "oidc",
             csrf: session.csrf,
             session_id: Some(session.id),
             claims: None,
@@ -156,6 +173,29 @@ async fn authenticate(
         });
     }
     Ok(Identity::default())
+}
+
+pub async fn require_cas(identity: &Identity) -> Result<&Identity, ApiError> {
+    if !identity.signed_in() {
+        return Err(ApiError::Unauthorized);
+    }
+    if !identity.allows_cas() {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(identity)
+}
+
+pub async fn require_exec<'a>(
+    identity: &'a Identity,
+    repo_hint: Option<&str>,
+) -> Result<&'a Identity, ApiError> {
+    if !identity.signed_in() {
+        return Err(ApiError::Unauthorized);
+    }
+    if !identity.allows_exec(repo_hint) {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(identity)
 }
 
 pub async fn require<'a>(

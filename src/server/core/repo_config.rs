@@ -50,6 +50,8 @@ impl Default for RepoConfig {
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
     pub flake_dir: PathBuf,
     pub attribute: Option<String>,
     #[serde(default = "default_discovery")]
@@ -198,10 +200,15 @@ impl RepoConfig {
                     .as_str()
                     .context("recipe name must be a string")?
                     .to_owned();
+                let desc = recipe
+                    .as_object_mut()
+                    .and_then(|value| value.remove("desc"))
+                    .and_then(|value| value.as_str().map(str::to_owned));
                 let settings = Self::from_snapshot(recipe)?;
                 ensure!(settings.recipes.is_none(), "nested recipes are not allowed");
                 restored.push(Recipe {
                     name,
+                    desc,
                     flake_dir: settings.flake_dir,
                     attribute: settings.attribute,
                     discovery: settings.discovery,
@@ -456,6 +463,7 @@ mod tests {
         cache.pin_name = "{recipe}-{name}".into();
         let recipe = |name: &str, cache: CacheConfig| Recipe {
             name: name.into(),
+            desc: None,
             flake_dir: ".".into(),
             attribute: None,
             discovery: default_discovery(),

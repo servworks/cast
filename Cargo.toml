@@ -16,9 +16,11 @@ anyhow = "1"
 async-stream = "0.3"
 axum = "0.8"
 base64 = "0.22"
+blake3 = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 cookie = "0.18"
+fips204 = "0.4"
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 glob = "0.3"
@@ -27,9 +29,9 @@ httpdate = "1"
 humantime = "2"
 humantime-serde = "1"
 indexmap = { version = "2", features = ["serde"] }
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 luna = { git = "https://github.com/onix-os/luna", rev = "8b370fc7975cc9a3fbf18c07d9250d63aa2bbca6", default-features = false }
 nix = { version = "0.29", features = ["signal", "process", "fs", "resource", "dir", "user", "term"] }
+oath = { git = "https://github.com/servworks/gate.git", tag = "v0.2.0", features = ["http", "tls"] }
 openidconnect = { version = "4.1", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
 ring = "0.17"
@@ -39,6 +41,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
+tar = "0.4"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
@@ -51,6 +54,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 zstd = "0.13"
 
 [dev-dependencies]
+hex = "0.4"
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 p256 = { version = "0.13", features = ["pem"] }
 
 [profile.release]

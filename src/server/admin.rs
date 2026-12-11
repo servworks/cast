@@ -1,14 +1,18 @@
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use sea_orm::{ActiveModelTrait, Set};
+use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, QueryOrder, Set};
 
 use crate::server::{
     AppState,
     config::Config,
     database::{self, entities::token},
-    token::{Access, Permissions},
+    token::{Access, Permissions, TokenAlg},
 };
 
 #[derive(Subcommand)]
@@ -39,6 +43,11 @@ pub enum AdminCommand {
     Integration {
         #[command(subcommand)]
         command: IntegrationCommand,
+    },
+    #[command(about = "Generate keys and create, list, or revoke API tokens")]
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
     },
     MakeToken {
         #[arg(long)]
@@ -71,6 +80,51 @@ pub enum AdminCommand {
         #[command(subcommand)]
         command: SecretCommand,
     },
+}
+
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
+pub enum TokenCommand {
+    #[command(about = "Generate a post-quantum HS512 or ML-DSA-65 signing key")]
+    Keygen {
+        #[arg(long, default_value = "hs512")]
+        alg: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    #[command(about = "Mint and record a signed API token")]
+    Create {
+        #[arg(long)]
+        sub: String,
+        #[arg(long, default_value = "1y", value_parser = humantime::parse_duration)]
+        validity: Duration,
+        #[arg(long)]
+        read: Vec<String>,
+        #[arg(long)]
+        trigger: Vec<String>,
+        #[arg(long)]
+        control: Vec<String>,
+        #[arg(long)]
+        register: Vec<String>,
+        #[arg(long, help = "Repository patterns granted ad-hoc remote exec")]
+        exec: Vec<String>,
+        #[arg(long, help = "Grant global ad-hoc remote exec permission")]
+        allow_exec: bool,
+        #[arg(long)]
+        admin: Vec<String>,
+        #[arg(long, help = "Grant top-level server administrator privileges")]
+        server_admin: bool,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, help = "Signing algorithm: hs512, mldsa65, or hs256")]
+        alg: Option<String>,
+        #[arg(long, help = "Override token audience; repeatable")]
+        audience: Vec<String>,
+    },
+    #[command(about = "List recorded tokens and revocation tombstones")]
+    List,
+    #[command(about = "Revoke a token JTI (upserts a tombstone even for external tokens)")]
+    Revoke { jti: String },
 }
 
 #[derive(Subcommand)]
@@ -118,7 +172,79 @@ pub enum DbCommand {
     Migrate,
 }
 
+fn write_key_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::{
+        io::Write,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode))?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+fn run_keygen(alg: &str, out: Option<&Path>) -> Result<u8> {
+    match alg.to_ascii_lowercase().as_str() {
+        "hs512" => {
+            let encoded = oath::token::generate_hs512_key_b64();
+            if let Some(path) = out {
+                write_key_file(path, format!("{encoded}\n").as_bytes(), 0o600)?;
+                println!("{}", path.display());
+            } else {
+                println!("{encoded}");
+            }
+        }
+        "mldsa65" | "ml-dsa-65" => {
+            let (seed_b64, pk_b64) = oath::token::generate_mldsa65_keypair_b64();
+            if let Some(path) = out {
+                write_key_file(path, format!("{seed_b64}\n").as_bytes(), 0o600)?;
+                let mut pub_os = path.as_os_str().to_owned();
+                pub_os.push(".pub");
+                let pub_path = PathBuf::from(pub_os);
+                write_key_file(&pub_path, format!("{pk_b64}\n").as_bytes(), 0o644)?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "alg": "ML-DSA-65",
+                        "secret_file": path.display().to_string(),
+                        "pubkey_file": pub_path.display().to_string(),
+                        "public_key": pk_b64,
+                    })
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "alg": "ML-DSA-65",
+                        "seed": seed_b64,
+                        "public_key": pk_b64,
+                    })
+                );
+            }
+        }
+        _ => bail!("unsupported keygen algorithm {alg:?}; expected hs512 or mldsa65"),
+    }
+    Ok(0)
+}
+
 pub async fn execute(config_path: PathBuf, command: AdminCommand) -> Result<u8> {
+    if let AdminCommand::Token {
+        command: TokenCommand::Keygen { alg, out },
+    } = &command
+    {
+        return run_keygen(alg, out.as_deref());
+    }
     if let AdminCommand::CheckRecipes {
         worktree,
         branch,
@@ -212,8 +338,108 @@ pub async fn execute(config_path: PathBuf, command: AdminCommand) -> Result<u8> 
                 .collect();
             let sub = format!("integration:{name}");
             let name = format!("integration {name}");
-            println!("{}", issue(&config, &db, sub, name, validity, repos).await?);
+            println!(
+                "{}",
+                issue(
+                    &config,
+                    &db,
+                    sub,
+                    name,
+                    validity,
+                    false,
+                    Access { repos, exec: false },
+                    None,
+                    None
+                )
+                .await?
+            );
         }
+        AdminCommand::Token { command } => match command {
+            TokenCommand::Keygen { .. } => unreachable!(),
+            TokenCommand::Create {
+                sub,
+                validity,
+                read,
+                trigger,
+                control,
+                register,
+                exec,
+                allow_exec,
+                admin,
+                server_admin,
+                name,
+                alg,
+                audience,
+            } => {
+                let mut repos = BTreeMap::<String, Permissions>::new();
+                for pattern in read {
+                    repos.entry(pattern).or_default().read = true;
+                }
+                for pattern in trigger {
+                    repos.entry(pattern).or_default().trigger = true;
+                }
+                for pattern in control {
+                    repos.entry(pattern).or_default().control = true;
+                }
+                for pattern in register {
+                    repos.entry(pattern).or_default().register = true;
+                }
+                for pattern in exec {
+                    repos.entry(pattern).or_default().exec = true;
+                }
+                for pattern in admin {
+                    repos.entry(pattern).or_default().admin = true;
+                }
+                let is_admin = server_admin || repos.get("*/*").is_some_and(|p| p.admin);
+                let alg = alg.as_deref().map(str::parse::<TokenAlg>).transpose()?;
+                let audiences = (!audience.is_empty()).then_some(audience);
+                let name = name.unwrap_or_else(|| sub.clone());
+                let access = Access {
+                    repos,
+                    exec: allow_exec,
+                };
+                println!(
+                    "{}",
+                    issue(
+                        &config, &db, sub, name, validity, is_admin, access, alg, audiences
+                    )
+                    .await?
+                );
+            }
+            TokenCommand::List => {
+                let rows = token::Entity::find()
+                    .order_by_asc(token::Column::Expiry)
+                    .all(&db)
+                    .await?;
+                for row in rows {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        row.id, row.name, row.subject, row.expiry, row.revoked, row.issued_by
+                    );
+                }
+            }
+            TokenCommand::Revoke { jti } => {
+                anyhow::ensure!(!jti.trim().is_empty(), "jti must not be empty");
+                if let Some(existing) = token::Entity::find_by_id(&jti).one(&db).await? {
+                    let mut active = existing.into_active_model();
+                    active.revoked = Set(true);
+                    active.update(&db).await?;
+                } else {
+                    token::ActiveModel {
+                        id: Set(jti.clone()),
+                        name: Set("revoked-external".into()),
+                        subject: Set("external".into()),
+                        scopes: Set(serde_json::json!({})),
+                        expiry: Set(0),
+                        issued_by: Set("tombstone".into()),
+                        revoked: Set(true),
+                    }
+                    .insert(&db)
+                    .await?;
+                }
+                println!("revoked {jti}");
+            }
+        },
         AdminCommand::CheckBuilders
         | AdminCommand::CheckRecipes { .. }
         | AdminCommand::ImportState { .. }
@@ -243,26 +469,46 @@ pub async fn execute(config_path: PathBuf, command: AdminCommand) -> Result<u8> 
             for pattern in admin {
                 repos.entry(pattern).or_default().admin = true;
             }
+            let is_admin = repos.get("*/*").is_some_and(|p| p.admin);
             let name = name.unwrap_or_else(|| sub.clone());
-            println!("{}", issue(&config, &db, sub, name, validity, repos).await?);
+            println!(
+                "{}",
+                issue(
+                    &config,
+                    &db,
+                    sub,
+                    name,
+                    validity,
+                    is_admin,
+                    Access { repos, exec: false },
+                    None,
+                    None
+                )
+                .await?
+            );
         }
     }
     Ok(0)
 }
 
 /// Signs a token and records it so it can be listed and revoked.
+#[allow(clippy::too_many_arguments)]
 async fn issue(
     config: &Config,
     db: &sea_orm::DatabaseConnection,
     sub: String,
     name: String,
     validity: Duration,
-    repos: BTreeMap<String, Permissions>,
+    admin: bool,
+    access: Access,
+    alg: Option<TokenAlg>,
+    audiences: Option<Vec<String>>,
 ) -> Result<String> {
-    let key = config
-        .token_key()?
-        .context("token.hs256-secret-file is required")?;
-    let (encoded, claims) = key.issue(sub.clone(), validity, Access { repos })?;
+    let key = config.token_key()?.context(
+        "a token signing key (hs512-secret-file, mldsa65-secret-file, or hs256-secret-file) is required",
+    )?;
+    let (encoded, claims, _) =
+        key.issue_with_options(sub.clone(), validity, admin, access, alg, audiences)?;
     token::ActiveModel {
         id: Set(claims.jti),
         name: Set(name),

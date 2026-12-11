@@ -19,14 +19,42 @@ pub enum Command {
         name: String,
         url: url::Url,
         #[arg(
+            conflicts_with_all = ["web", "ssh"],
             help = "Token, or - to read it from stdin; CAST_TOKEN is used when omitted. A literal token is visible in shell history and process listings"
         )]
         token: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "ssh",
+            help = "Sign in via browser redirect flow"
+        )]
+        web: bool,
+        #[arg(
+            long,
+            conflicts_with = "web",
+            help = "Sign in using a registered SSH key"
+        )]
+        ssh: bool,
+        #[arg(
+            long,
+            requires = "ssh",
+            help = "Path to SSH private key identity for --ssh"
+        )]
+        identity: Option<PathBuf>,
         #[arg(long, help = "Allow plain HTTP to a host other than loopback")]
         insecure_http: bool,
+        #[arg(long, help = "Set this server as the default server")]
+        set_default: bool,
     },
     Use {
         name: String,
+    },
+    #[command(about = "Show the authenticated identity on the selected server")]
+    Whoami,
+    #[command(about = "Manage registered SSH keys for --ssh login")]
+    SshKey {
+        #[command(subcommand)]
+        command: SshKeyCommand,
     },
     Repo {
         #[command(subcommand)]
@@ -56,9 +84,51 @@ pub enum Command {
         #[command(subcommand)]
         command: BuilderCommand,
     },
-    #[command(about = "Run a job of this checkout locally, as a worker would")]
+    #[command(about = "Run jobs or recipes from .cast.lua locally or remotely on a Cast server")]
     Exec {
-        job: String,
+        #[arg(help = "Job or recipe names to execute (omit with --list)")]
+        targets: Vec<String>,
+        #[arg(long, help = "List all jobs and recipes declared in .cast.lua")]
+        list: bool,
+        #[arg(long, help = "Emit machine-readable JSON output")]
+        json: bool,
+        #[arg(
+            long,
+            help = "Execute remotely on the configured Cast server (or set CAST_REMOTE=1)"
+        )]
+        remote: bool,
+        #[arg(
+            long,
+            conflicts_with = "remote",
+            help = "Force local execution even if CAST_REMOTE=1"
+        )]
+        local: bool,
+        #[arg(
+            long,
+            help = "Registered OWNER/NAME repo hint for read-only fallback cache seeding"
+        )]
+        repo: Option<String>,
+        #[arg(
+            long,
+            help = "Target system override for remote execution (e.g. aarch64-linux)"
+        )]
+        system: Option<String>,
+        #[arg(
+            long,
+            help = "Atomically extract produced artifacts into this directory (e.g. '.')"
+        )]
+        extract: Option<PathBuf>,
+        #[arg(long, help = "Extract artifacts into DIR/<job>/<artifact>/")]
+        out: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Write Nix recipe output symlink/path for remote recipe builds"
+        )]
+        out_link: Option<PathBuf>,
+        #[arg(long, help = "Bypass remote content-addressed Action Cache")]
+        no_cache: bool,
+        #[arg(long, help = "Watch workspace inputs and re-run on changes")]
+        watch: bool,
         #[arg(long, default_value = "push")]
         event: String,
         #[arg(long)]
@@ -67,9 +137,9 @@ pub enum Command {
         inputs: Vec<(String, String)>,
         #[arg(long = "secret", value_parser = input_pair, help = "NAME=VALUE or NAME=@FILE; repeatable")]
         secrets: Vec<(String, String)>,
-        #[arg(long, help = "Run only this job, not the jobs it needs")]
+        #[arg(long, help = "Run only the requested target(s), skipping needs")]
         only: bool,
-        #[arg(long, help = "Run without the bubblewrap sandbox")]
+        #[arg(long, help = "Run without the bubblewrap sandbox (local mode only)")]
         no_sandbox: bool,
     },
     #[command(about = "Manage job secrets; values are read from stdin and never shown again")]
@@ -82,6 +152,19 @@ pub enum Command {
         command: SystemCommand,
     },
     Health,
+}
+
+#[derive(Subcommand)]
+pub enum SshKeyCommand {
+    Add {
+        name: String,
+        #[arg(help = "Path to OpenSSH public key file, or - to read from stdin")]
+        pubkey: String,
+    },
+    List,
+    Revoke {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]

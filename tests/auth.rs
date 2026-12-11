@@ -44,6 +44,8 @@ async fn app(https: bool) -> Result<(tempfile::TempDir, AppState)> {
         header: "X-Forwarded-Preferred-Username".into(),
         groups_header: "X-Forwarded-Groups".into(),
         trusted_proxies: vec!["127.0.0.1".parse()?],
+        trusted_unix_socket: false,
+        proxy_secret_file: None,
         admin_group: "admin".into(),
     });
     let state = AppState::new(config).await?;
@@ -522,6 +524,7 @@ async fn bearer_auth_never_falls_back_and_never_mints_browser_sessions() -> Resu
                     ..Default::default()
                 },
             )]),
+            exec: false,
         },
     )?;
     let row = token::ActiveModel {
@@ -622,5 +625,786 @@ async fn actual_socket_peer_ignores_forwarded_address() -> Result<()> {
     assert_eq!(response.json::<Value>().await?["admin"], true);
     shutdown.send(()).unwrap();
     server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unified_auth_endpoints_jti_policy_and_ssh_login_work() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let hs512_path = root.path().join("token-hs512");
+    let hs512_secret = [7u8; 64];
+    std::fs::write(&hs512_path, hs512_secret)?;
+    let proxy_secret_path = root.path().join("proxy-secret");
+    std::fs::write(&proxy_secret_path, "top-secret-proxy-token\n")?;
+
+    let mut config = Config::default();
+    config.database.url = format!(
+        "sqlite://{}?mode=rwc",
+        root.path().join("unified.db").display()
+    );
+    config.state.path = root.path().into();
+    config.build.gc_roots = root.path().join("roots");
+    config.auth.token = Some(cast::server::config::Token {
+        hs512_secret_file: Some(hs512_path),
+        issuer: Some("https://auth.servworks.dev/".into()),
+        audience: Some("cast".into()),
+        require_registered_jti: false,
+        ..Default::default()
+    });
+    config.auth.proxy = Some(Proxy {
+        header: "X-Forwarded-Preferred-Username".into(),
+        groups_header: "X-Forwarded-Groups".into(),
+        trusted_proxies: vec!["127.0.0.1".parse()?],
+        trusted_unix_socket: false,
+        proxy_secret_file: Some(proxy_secret_path),
+        admin_group: "servworks_admins".into(),
+    });
+    let mut state = AppState::new(config).await?;
+    let app = router(state.clone());
+
+    // Anonymous whoami -> 401
+    assert_eq!(
+        app.clone()
+            .oneshot(request("GET", "/api/v1/auth/whoami", &[], ""))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Proxy auth requires BOTH trusted IP and X-Proxy-Secret when both are configured
+    let proxy_headers_no_secret = [
+        ("x-forwarded-preferred-username", "alice"),
+        ("x-forwarded-groups", "servworks_admins"),
+    ];
+    assert_eq!(
+        app.clone()
+            .oneshot(trusted(request(
+                "GET",
+                "/api/v1/auth/whoami",
+                &proxy_headers_no_secret,
+                ""
+            )))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let proxy_headers = [
+        ("x-forwarded-preferred-username", "alice"),
+        ("x-forwarded-groups", "servworks_admins"),
+        ("x-proxy-secret", "top-secret-proxy-token"),
+    ];
+    let whoami = app
+        .clone()
+        .oneshot(trusted(request(
+            "GET",
+            "/api/v1/auth/whoami",
+            &proxy_headers,
+            "",
+        )))
+        .await?;
+    assert_eq!(whoami.status(), StatusCode::OK);
+    let whoami_json = json_body(whoami).await?;
+    assert_eq!(whoami_json["sub"], "alice");
+    assert_eq!(whoami_json["admin"], true);
+    assert_eq!(whoami_json["auth_method"], "proxy");
+    assert_eq!(whoami_json["service"], "cast");
+
+    // External unregistered HS512 JWS accepted by default (require-registered-jti = false)
+    let (ext_tok, ext_claims, alg) = state.token_key.as_ref().unwrap().issue_with_options(
+        "bob".into(),
+        Duration::from_secs(60),
+        false,
+        Access {
+            repos: BTreeMap::from([(
+                "team/*".into(),
+                Permissions {
+                    read: true,
+                    ..Default::default()
+                },
+            )]),
+            exec: false,
+        },
+        None,
+        None,
+    )?;
+    assert_eq!(alg.as_str(), "HS512");
+    // Case-insensitive Bearer scheme
+    let bearer_lower = format!("bearer {ext_tok}");
+    let res = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/auth/whoami",
+            &[("authorization", bearer_lower.as_str())],
+            "",
+        ))
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await?;
+    assert_eq!(body["sub"], "bob");
+    assert_eq!(body["auth_method"], "jwt");
+
+    // Unregistered JTI rejected when require-registered-jti = true
+    let mut strict_state = state.clone();
+    Arc::make_mut(&mut strict_state.config)
+        .auth
+        .token
+        .as_mut()
+        .unwrap()
+        .require_registered_jti = true;
+    assert_eq!(
+        router(strict_state)
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/whoami",
+                &[("authorization", bearer_lower.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Revoked tombstone JTI rejected with 401 even when require-registered-jti = false
+    token::ActiveModel {
+        id: Set(ext_claims.jti.clone()),
+        name: Set("revoked-external".into()),
+        subject: Set("external".into()),
+        scopes: Set(json!({})),
+        expiry: Set(0),
+        issued_by: Set("tombstone".into()),
+        revoked: Set(true),
+    }
+    .insert(&state.db)
+    .await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/whoami",
+                &[("authorization", bearer_lower.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Browser --web cli-login & cli-exchange
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/cli-login?callback=http://127.0.0.1:4321/cb&state=0123456789abcdef",
+                &[],
+                ""
+            ))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // Reject non-loopback open redirect
+    assert_eq!(
+        app.clone()
+            .oneshot(trusted(request(
+                "GET",
+                "/api/v1/auth/cli-login?callback=https://evil.example/cb&state=0123456789abcdef",
+                &proxy_headers,
+                ""
+            )))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    // Reject too-short state
+    assert_eq!(
+        app.clone()
+            .oneshot(trusted(request(
+                "GET",
+                "/api/v1/auth/cli-login?callback=http://127.0.0.1:4321/cb&state=short",
+                &proxy_headers,
+                ""
+            )))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let redirect = app
+        .clone()
+        .oneshot(trusted(request(
+            "GET",
+            "/api/v1/auth/cli-login?callback=http://127.0.0.1:4321/cb&state=0123456789abcdef",
+            &proxy_headers,
+            "",
+        )))
+        .await?;
+    assert_eq!(redirect.status(), StatusCode::FOUND);
+    let location = url::Url::parse(redirect.headers()["location"].to_str()?)?;
+    let code = location
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let exchanged = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/auth/cli-exchange",
+            &[("content-type", "application/json")],
+            &json!({"code": code, "state": "0123456789abcdef"}).to_string(),
+        ))
+        .await?;
+    assert_eq!(exchanged.status(), StatusCode::OK);
+    let exchanged_json = json_body(exchanged).await?;
+    assert_eq!(exchanged_json["sub"], "alice");
+    assert_eq!(exchanged_json["alg"], "HS512");
+    let alice_jwt = exchanged_json["token"].as_str().unwrap().to_owned();
+
+    // Replay of single-use code -> 401
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/cli-exchange",
+                &[("content-type", "application/json")],
+                &json!({"code": code, "state": "0123456789abcdef"}).to_string(),
+            ))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // SSH key registration, permission capping, challenge & SSHSIG verify
+    let key_path = root.path().join("id_ed25519");
+    let status = tokio::process::Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-f"])
+        .arg(&key_path)
+        .status()
+        .await?;
+    assert!(status.success());
+    let pubkey = std::fs::read_to_string(root.path().join("id_ed25519.pub"))?;
+
+    let alice_auth = format!("Bearer {alice_jwt}");
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/auth/ssh-keys",
+            &[
+                ("authorization", alice_auth.as_str()),
+                ("content-type", "application/json"),
+            ],
+            &json!({"name": "laptop", "public_key": pubkey.trim()}).to_string(),
+        ))
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json = json_body(created).await?;
+    let key_id = created_json["id"].as_str().unwrap().to_owned();
+    assert_eq!(created_json["subject"], "alice");
+    assert!(
+        created_json["fingerprint"]
+            .as_str()
+            .unwrap()
+            .starts_with("SHA256:")
+    );
+
+    // Non-admin cannot register admin SSH key
+    let (bob_tok, _, _) = state.token_key.as_ref().unwrap().issue_with_options(
+        "bob".into(),
+        Duration::from_secs(60),
+        false,
+        Access::default(),
+        None,
+        None,
+    )?;
+    let bob_auth = format!("Bearer {bob_tok}");
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/ssh-keys",
+                &[
+                    ("authorization", bob_auth.as_str()),
+                    ("content-type", "application/json"),
+                ],
+                &json!({"name": "escalate", "public_key": pubkey.trim(), "admin": true})
+                    .to_string(),
+            ))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // SSH challenge + real ssh-keygen -Y sign + verify
+    let chal = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/auth/ssh/challenge",
+            &[("content-type", "application/json")],
+            r#"{"username":"alice"}"#,
+        ))
+        .await?;
+    assert_eq!(chal.status(), StatusCode::OK);
+    let chal_json = json_body(chal).await?;
+    let challenge_id = chal_json["challenge_id"].as_str().unwrap();
+    let challenge = chal_json["challenge"].as_str().unwrap();
+    assert_eq!(chal_json["namespace"], "servworks-login:cast");
+    assert_eq!(challenge.len(), 64);
+
+    let mut signer = tokio::process::Command::new("ssh-keygen")
+        .args(["-Y", "sign", "-f"])
+        .arg(&key_path)
+        .args(["-n", "servworks-login:cast"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    {
+        use tokio::io::AsyncWriteExt;
+        signer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(challenge.as_bytes())
+            .await?;
+    }
+    let signed = signer.wait_with_output().await?;
+    assert!(signed.status.success());
+    let signature = String::from_utf8(signed.stdout)?;
+
+    let verified = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/auth/ssh/verify",
+            &[("content-type", "application/json")],
+            &json!({
+                "challenge_id": challenge_id,
+                "public_key": pubkey.trim(),
+                "signature": signature,
+            })
+            .to_string(),
+        ))
+        .await?;
+    assert_eq!(verified.status(), StatusCode::OK);
+    let verified_json = json_body(verified).await?;
+    assert_eq!(verified_json["sub"], "alice");
+    assert_eq!(verified_json["alg"], "HS512");
+
+    // Replay of challenge -> 401
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/ssh/verify",
+                &[("content-type", "application/json")],
+                &json!({
+                    "challenge_id": challenge_id,
+                    "public_key": pubkey.trim(),
+                    "signature": signature,
+                })
+                .to_string(),
+            ))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Bob cannot delete Alice's SSH key; Alice can
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "DELETE",
+                &format!("/api/v1/auth/ssh-keys/{key_id}"),
+                &[("authorization", bob_auth.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "DELETE",
+                &format!("/api/v1/auth/ssh-keys/{key_id}"),
+                &[("authorization", alice_auth.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // Non-admin read-only caller cannot escalate to per-repo or global `exec` via SSH keys.
+    for bad_perms in [
+        json!({ "repos": { "team/*": { "read": true, "exec": true } } }),
+        json!({ "exec": true, "repos": {} }),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(request(
+                    "POST",
+                    "/api/v1/auth/ssh-keys",
+                    &[
+                        ("authorization", bob_auth.as_str()),
+                        ("content-type", "application/json"),
+                    ],
+                    &json!({
+                        "name": "esc-attempt",
+                        "public_key": pubkey.trim(),
+                        "permissions": bad_perms,
+                    })
+                    .to_string(),
+                ))
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    let _ = &mut state;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_login_csrf_callback_expiry_cap_proxy_dups_and_ssh_rate_limit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let hs512_path = root.path().join("token-hs512");
+    std::fs::write(&hs512_path, [5u8; 64])?;
+    let proxy_secret_path = root.path().join("proxy-secret");
+    std::fs::write(&proxy_secret_path, "secret-value")?;
+
+    let mut config = Config::default();
+    config.database.url = format!(
+        "sqlite://{}?mode=rwc",
+        root.path().join("hardening.db").display()
+    );
+    config.state.path = root.path().into();
+    config.build.gc_roots = root.path().join("roots");
+    config.auth.token = Some(cast::server::config::Token {
+        hs512_secret_file: Some(hs512_path),
+        issuer: Some("https://auth.servworks.dev/".into()),
+        audience: Some("cast".into()),
+        require_registered_jti: false,
+        ..Default::default()
+    });
+    config.auth.proxy = Some(Proxy {
+        header: "X-Forwarded-Preferred-Username".into(),
+        groups_header: "X-Forwarded-Groups".into(),
+        trusted_proxies: vec!["127.0.0.1".parse()?],
+        trusted_unix_socket: false,
+        proxy_secret_file: Some(proxy_secret_path),
+        admin_group: "admin".into(),
+    });
+    let state = AppState::new(config).await?;
+    let app = router(state.clone());
+
+    // Duplicate X-Proxy-Secret is rejected.
+    let mut dup_secret = trusted(request(
+        "GET",
+        "/api/v1/auth/whoami",
+        &[
+            ("x-forwarded-preferred-username", "alice"),
+            ("x-forwarded-groups", "admin"),
+            ("x-proxy-secret", "secret-value"),
+        ],
+        "",
+    ));
+    dup_secret
+        .headers_mut()
+        .append("x-proxy-secret", "secret-value".parse()?);
+    assert_eq!(
+        app.clone().oneshot(dup_secret).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Sec-Fetch-Site: cross-site on cli-login -> 403 Forbidden.
+    let proxy_headers = [
+        ("x-forwarded-preferred-username", "alice"),
+        ("x-forwarded-groups", "admin"),
+        ("x-proxy-secret", "secret-value"),
+        ("sec-fetch-site", "cross-site"),
+    ];
+    assert_eq!(
+        app.clone()
+            .oneshot(trusted(request(
+                "GET",
+                "/api/v1/auth/cli-login?callback=http://127.0.0.1:4321/cb&state=0123456789abcdef",
+                &proxy_headers,
+                ""
+            )))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Port 0, query, fragment, and credentials in callback URL -> 400 BadRequest.
+    let ok_proxy = [
+        ("x-forwarded-preferred-username", "alice"),
+        ("x-forwarded-groups", "admin"),
+        ("x-proxy-secret", "secret-value"),
+    ];
+    for bad_cb in [
+        "http://127.0.0.1:0/cb",
+        "http://127.0.0.1:4321/cb?x=1",
+        "http://127.0.0.1:4321/cb#frag",
+        "http://user:pass@127.0.0.1:4321/cb",
+    ] {
+        let mut uri = url::Url::parse("http://localhost/api/v1/auth/cli-login")?;
+        uri.query_pairs_mut()
+            .append_pair("callback", bad_cb)
+            .append_pair("state", "0123456789abcdef");
+        let path_and_query = format!("{}?{}", uri.path(), uri.query().unwrap());
+        assert_eq!(
+            app.clone()
+                .oneshot(trusted(request("GET", &path_and_query, &ok_proxy, "")))
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{bad_cb}"
+        );
+    }
+
+    // JWT-authenticated cli-login caps minted token expiry to <= caller_exp.
+    let (short_tok, short_claims, _) = state.token_key.as_ref().unwrap().issue_with_options(
+        "bob".into(),
+        Duration::from_secs(120),
+        false,
+        Access::default(),
+        None,
+        None,
+    )?;
+    let auth_hdr = format!("Bearer {short_tok}");
+    let redirect = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/auth/cli-login?callback=http://127.0.0.1:4321/cb&state=0123456789abcdef",
+            &[("authorization", auth_hdr.as_str())],
+            "",
+        ))
+        .await?;
+    assert_eq!(redirect.status(), StatusCode::FOUND);
+    assert_eq!(redirect.headers()["cache-control"], "no-store");
+    assert_eq!(redirect.headers()["referrer-policy"], "no-referrer");
+    let location = url::Url::parse(redirect.headers()["location"].to_str()?)?;
+    let code = location
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let exchanged = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/auth/cli-exchange",
+            &[("content-type", "application/json")],
+            &json!({"code": code, "state": "0123456789abcdef"}).to_string(),
+        ))
+        .await?;
+    assert_eq!(exchanged.status(), StatusCode::OK);
+    let minted = json_body(exchanged).await?;
+    assert!(
+        minted["expires_at"].as_u64().unwrap() <= short_claims.exp,
+        "minted cli-login token must not extend beyond caller JWT exp"
+    );
+
+    // SSH challenge per-IP rate limiting shares bucket between IPv4 and IPv4-mapped IPv6.
+    for i in 0..20 {
+        let mut req = request(
+            "POST",
+            "/api/v1/auth/ssh/challenge",
+            &[("content-type", "application/json")],
+            "{}",
+        );
+        let addr: SocketAddr = if i % 2 == 0 {
+            "203.0.113.5:5000".parse()?
+        } else {
+            "[::ffff:203.0.113.5]:5001".parse()?
+        };
+        req.extensions_mut().insert(ConnectInfo(addr));
+        assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::OK);
+    }
+    let mut limited = request(
+        "POST",
+        "/api/v1/auth/ssh/challenge",
+        &[("content-type", "application/json")],
+        "{}",
+    );
+    limited
+        .extensions_mut()
+        .insert(ConnectInfo("203.0.113.5:5002".parse::<SocketAddr>()?));
+    assert_eq!(
+        app.clone().oneshot(limited).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Trusted proxy resolves real client IP from X-Forwarded-For for SSH challenge rate limiting.
+    for i in 0..20 {
+        let xff = if i % 2 == 0 {
+            "198.51.100.44"
+        } else {
+            "198.51.100.99, ::ffff:198.51.100.44, 127.0.0.1"
+        };
+        let req = trusted(request(
+            "POST",
+            "/api/v1/auth/ssh/challenge",
+            &[
+                ("content-type", "application/json"),
+                ("x-forwarded-for", xff),
+            ],
+            "{}",
+        ));
+        assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::OK);
+    }
+    let proxied_limited = trusted(request(
+        "POST",
+        "/api/v1/auth/ssh/challenge",
+        &[
+            ("content-type", "application/json"),
+            ("x-forwarded-for", "198.51.100.44"),
+        ],
+        "{}",
+    ));
+    assert_eq!(
+        app.clone().oneshot(proxied_limited).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let other_proxied = trusted(request(
+        "POST",
+        "/api/v1/auth/ssh/challenge",
+        &[
+            ("content-type", "application/json"),
+            ("x-forwarded-for", "198.51.100.45"),
+        ],
+        "{}",
+    ));
+    assert_eq!(
+        app.clone().oneshot(other_proxied).await?.status(),
+        StatusCode::OK
+    );
+
+    // Non-admin JWT cannot register SSH keys; low-priv JWT for alice cannot delete alice's admin key;
+    // per-subject SSH key registration caps at 32 keys.
+    let (alice_admin_tok, _, _) = state.token_key.as_ref().unwrap().issue_with_options(
+        "alice".into(),
+        Duration::from_secs(3600),
+        true,
+        Access::default(),
+        None,
+        None,
+    )?;
+    let (alice_read_tok, _, _) = state.token_key.as_ref().unwrap().issue_with_options(
+        "alice".into(),
+        Duration::from_secs(600),
+        false,
+        Access {
+            repos: BTreeMap::from([(
+                "team/app".into(),
+                Permissions {
+                    read: true,
+                    ..Default::default()
+                },
+            )]),
+            exec: false,
+        },
+        None,
+        None,
+    )?;
+    let alice_admin_hdr = format!("Bearer {alice_admin_tok}");
+    let alice_read_hdr = format!("Bearer {alice_read_tok}");
+
+    let gen_pubkey = |idx: usize| -> Result<String> {
+        let kp = root.path().join(format!("cap_key_{idx}"));
+        let st = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&kp)
+            .status()?;
+        assert!(st.success());
+        Ok(std::fs::read_to_string(kp.with_extension("pub"))?
+            .trim()
+            .to_owned())
+    };
+
+    let first_pub = gen_pubkey(0)?;
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/ssh-keys",
+                &[
+                    ("authorization", alice_read_hdr.as_str()),
+                    ("content-type", "application/json"),
+                ],
+                &json!({"name": "short-lived", "public_key": first_pub}).to_string(),
+            ))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/auth/ssh-keys",
+            &[
+                ("authorization", alice_admin_hdr.as_str()),
+                ("content-type", "application/json"),
+            ],
+            &json!({"name": "admin-key-0", "public_key": first_pub}).to_string(),
+        ))
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let admin_key_id = json_body(created).await?["id"].as_str().unwrap().to_owned();
+
+    // Scoped read-only JWT for alice must NOT delete alice's admin SSH key.
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "DELETE",
+                &format!("/api/v1/auth/ssh-keys/{admin_key_id}"),
+                &[("authorization", alice_read_hdr.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Fill remaining 31 slots for alice (total 32) and verify 33rd is rejected.
+    for i in 1..32 {
+        let pk = gen_pubkey(i)?;
+        let res = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/ssh-keys",
+                &[
+                    ("authorization", alice_admin_hdr.as_str()),
+                    ("content-type", "application/json"),
+                ],
+                &json!({"name": format!("k-{i}"), "public_key": pk}).to_string(),
+            ))
+            .await?;
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+    let extra_pub = gen_pubkey(32)?;
+    let over_cap = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/auth/ssh-keys",
+            &[
+                ("authorization", alice_admin_hdr.as_str()),
+                ("content-type", "application/json"),
+            ],
+            &json!({"name": "k-32", "public_key": extra_pub}).to_string(),
+        ))
+        .await?;
+    assert_eq!(over_cap.status(), StatusCode::BAD_REQUEST);
     Ok(())
 }

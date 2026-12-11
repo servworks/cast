@@ -63,6 +63,11 @@ impl AddRepo {
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_repo_component(&self.owner)?;
         validate_repo_component(&self.name)?;
+        anyhow::ensure!(
+            self.owner != crate::server::api::exec::ADHOC_REPO_OWNER,
+            "repository owner {:?} is reserved",
+            crate::server::api::exec::ADHOC_REPO_OWNER
+        );
         let url = crate::server::core::git::remote_url(&self.url)?;
         anyhow::ensure!(
             matches!(url.scheme(), "https" | "http" | "ssh" | "git" | "file"),

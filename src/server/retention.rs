@@ -175,10 +175,21 @@ fn removable(state: &AppState, id: &str, path: &Path) -> bool {
 async fn delete_runs(state: &AppState, ids: &[String]) -> Result<()> {
     for chunk in ids.chunks(BATCH) {
         let transaction = state.db.begin().await?;
+        let removable: Vec<String> = run::Entity::find()
+            .select_only()
+            .column(run::Column::Id)
+            .filter(run::Column::Id.is_in(chunk.iter().cloned()))
+            .filter(run::Column::Status.is_in(FINISHED))
+            .into_tuple()
+            .all(&transaction)
+            .await?;
+        if removable.is_empty() {
+            continue;
+        }
         let jobs: Vec<String> = job::Entity::find()
             .select_only()
             .column(job::Column::Id)
-            .filter(job::Column::RunId.is_in(chunk.iter().cloned()))
+            .filter(job::Column::RunId.is_in(removable.iter().cloned()))
             .into_tuple()
             .all(&transaction)
             .await?;
@@ -190,13 +201,17 @@ async fn delete_runs(state: &AppState, ids: &[String]) -> Result<()> {
                 .await?;
         }
         run::Entity::delete_many()
-            .filter(run::Column::Id.is_in(chunk.iter().cloned()))
+            .filter(run::Column::Id.is_in(removable.iter().cloned()))
             .filter(run::Column::Status.is_in(FINISHED))
             .exec(&transaction)
             .await?;
         transaction.commit().await?;
-        for id in chunk {
+        for id in &removable {
             remove(&crate::server::ci::artifacts_directory(state, id)).await;
+            remove(&crate::server::cas::adhoc_dir(&state.config.state.path, id)).await;
+            if let Ok(mut secrets) = state.ephemeral_secrets.lock() {
+                secrets.remove(id);
+            }
         }
     }
     Ok(())
@@ -219,6 +234,41 @@ pub async fn collect(state: &AppState, dry_run: bool) -> Result<Report> {
     report.artifacts = expire_artifacts(state, config.artifact_age, dry_run).await?;
     if !dry_run {
         delete_runs(state, &runs).await?;
+        let now = database::now();
+        let expired_ids: Vec<String> = crate::server::database::entities::adhoc_run::Entity::find()
+            .select_only()
+            .column(crate::server::database::entities::adhoc_run::Column::Id)
+            .filter(crate::server::database::entities::adhoc_run::Column::ExpiresAt.lt(now))
+            .into_tuple()
+            .all(&state.db)
+            .await?;
+        let mut expired_adhoc = Vec::new();
+        for chunk in expired_ids.chunks(BATCH) {
+            let finished: Vec<String> = run::Entity::find()
+                .select_only()
+                .column(run::Column::Id)
+                .filter(run::Column::Id.is_in(chunk.iter().cloned()))
+                .filter(run::Column::Status.is_in(FINISHED))
+                .into_tuple()
+                .all(&state.db)
+                .await?;
+            expired_adhoc.extend(finished);
+        }
+        if !expired_adhoc.is_empty() {
+            delete_runs(state, &expired_adhoc).await?;
+        }
+        let _ = crate::server::cas::gc_lru(
+            &state.db,
+            &state.config.state.path,
+            state.config.cas.max_bytes()?,
+        )
+        .await;
+        let _ = crate::server::action_cache::gc(
+            &state.db,
+            state.config.exec.action_cache_age,
+            state.config.exec.action_cache_max_bytes()?,
+        )
+        .await;
     }
     if !config.orphans {
         return Ok(report);
@@ -508,6 +558,107 @@ mod tests {
                 .one(&state.db)
                 .await?
                 .is_some()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_active_adhoc_runs_are_preserved_while_finished_ones_are_deleted() -> Result<()>
+    {
+        use crate::server::database::entities::{adhoc_run, repo};
+        let root = tempfile::tempdir()?;
+        let mut config = crate::server::config::Config::default();
+        config.state.path = root.path().into();
+        config.build.gc_roots = root.path().join("roots");
+        config.database.url = "sqlite::memory:".into();
+        let state = AppState::new(config).await?;
+
+        repo::ActiveModel {
+            id: Set(crate::server::api::exec::ADHOC_REPO_ID.into()),
+            url: Set("adhoc://local".into()),
+            owner: Set(crate::server::api::exec::ADHOC_REPO_OWNER.into()),
+            name: Set(crate::server::api::exec::ADHOC_REPO_NAME.into()),
+            default_branch: Set("adhoc".into()),
+            enabled: Set(false),
+            poll_interval: Set(0),
+            credentials_ref: Set(None),
+            added_by: Set("system".into()),
+            created_at: Set(database::now()),
+        }
+        .insert(&state.db)
+        .await?;
+
+        let past = database::now() - 10_000;
+        for (id, status) in [("adhoc-active", "building"), ("adhoc-done", "succeeded")] {
+            run::ActiveModel {
+                id: Set(id.into()),
+                repo_id: Set(crate::server::api::exec::ADHOC_REPO_ID.into()),
+                branch: Set(format!("adhoc/{id}")),
+                commit: Set("a".repeat(40)),
+                tree_hash: Set(None),
+                status: Set(status.into()),
+                priority: Set(10),
+                created_at: Set(past),
+                started_at: Set(Some(past)),
+                finished_at: Set((status == "succeeded").then_some(past)),
+                eval_log_id: Set(None),
+                config: Set(serde_json::json!({})),
+                error: Set(None),
+            }
+            .insert(&state.db)
+            .await?;
+            adhoc_run::ActiveModel {
+                id: Set(id.into()),
+                owner_sub: Set("alice".into()),
+                project_key: Set("demo".into()),
+                repo_hint_id: Set(None),
+                targets_json: Set("{}".into()),
+                manifest_hash: Set("a".repeat(64)),
+                system_override: Set(None),
+                no_cache: Set(false),
+                expires_at: Set(past),
+            }
+            .insert(&state.db)
+            .await?;
+            let adhoc_path = crate::server::cas::adhoc_dir(&state.config.state.path, id);
+            std::fs::create_dir_all(&adhoc_path)?;
+            std::fs::write(adhoc_path.join("manifest.json"), b"{}")?;
+            state.ephemeral_secrets.lock().unwrap().insert(
+                id.into(),
+                std::collections::BTreeMap::from([("K".into(), "V".into())]),
+            );
+        }
+
+        collect(&state, false).await?;
+
+        assert!(
+            run::Entity::find_by_id("adhoc-active")
+                .one(&state.db)
+                .await?
+                .is_some()
+        );
+        assert!(crate::server::cas::adhoc_dir(&state.config.state.path, "adhoc-active").exists());
+        assert!(
+            state
+                .ephemeral_secrets
+                .lock()
+                .unwrap()
+                .contains_key("adhoc-active")
+        );
+
+        assert!(
+            run::Entity::find_by_id("adhoc-done")
+                .one(&state.db)
+                .await?
+                .is_none()
+        );
+        assert!(!crate::server::cas::adhoc_dir(&state.config.state.path, "adhoc-done").exists());
+        assert!(
+            !state
+                .ephemeral_secrets
+                .lock()
+                .unwrap()
+                .contains_key("adhoc-done")
         );
         Ok(())
     }

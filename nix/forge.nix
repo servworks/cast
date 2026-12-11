@@ -23,6 +23,12 @@ in {
     };
   };
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = lib.all (path: lib.hasPrefix "/" path && !lib.hasPrefix "/nix/store/" path) (builtins.attrValues cfg.credentials);
+        message = "cast-forge credential source files must be absolute runtime paths outside the Nix store.";
+      }
+    ];
     services.cast-forge.settings.state-directory = lib.mkDefault "/var/lib/cast-forge";
     systemd.services.cast-forge = {
       description = "cast-forge integration";
@@ -43,12 +49,19 @@ in {
         ProtectHome = true;
         ProtectControlGroups = true;
         ProtectKernelModules = true;
+        ProtectKernelTunables = true;
+        ProtectKernelLogs = true;
+        ProtectClock = true;
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
         RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
         LockPersonality = true;
         MemoryDenyWriteExecute = true;
         SystemCallArchitectures = "native";
+        SystemCallFilter = [ "@system-service" ];
         CapabilityBoundingSet = "";
+        UMask = "0077";
         MemoryMax = "1G";
         TasksMax = 256;
       };

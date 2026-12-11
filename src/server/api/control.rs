@@ -8,6 +8,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait,
     sea_query::{Expr, OnConflict},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ApiError;
@@ -17,7 +18,8 @@ use crate::server::{
     database::{
         self,
         entities::{
-            job, job_restart, job_reuse, job_runtime, publish_queue, repo, run, run_policy,
+            adhoc_run, job, job_restart, job_reuse, job_runtime, publish_queue, repo, run,
+            run_policy,
         },
     },
     scheduler,
@@ -26,9 +28,89 @@ use crate::server::{
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/runs/{id}/cancel", post(cancel))
+        .route("/api/v1/runs/{id}/priority", post(set_priority))
         .route("/api/v1/runs/{id}/restart", post(restart))
         .route("/api/v1/jobs/{id}/restart", post(restart_job))
         .route("/api/v1/publications/{id}/retry", post(retry_publication))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PriorityRequest {
+    priority: i32,
+}
+
+const MIN_PRIORITY: i32 = -100;
+const MAX_PRIORITY: i32 = 100;
+
+pub(crate) async fn set_priority(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+    Json(body): Json<PriorityRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if super::exec::check_adhoc_access(&state, &identity, &id).await? {
+        if !identity.allows(None, crate::server::token::Permission::Admin)
+            && !identity.allows(Some("*/*"), crate::server::token::Permission::Control)
+        {
+            return Err(ApiError::Forbidden);
+        }
+    } else {
+        authorize(&state, &identity, &id).await?;
+    }
+    if !(MIN_PRIORITY..=MAX_PRIORITY).contains(&body.priority) {
+        return Err(ApiError::BadRequest(format!(
+            "priority must be between {MIN_PRIORITY} and {MAX_PRIORITY}"
+        )));
+    }
+    let tx = state.db.begin().await?;
+    let changed = run::Entity::update_many()
+        .col_expr(run::Column::Priority, Expr::value(body.priority))
+        .filter(run::Column::Id.eq(&id))
+        .filter(run::Column::Status.is_in(["queued", "evaluating", "building"]))
+        .exec(&tx)
+        .await?;
+    if changed.rows_affected == 0 {
+        return Err(ApiError::Conflict);
+    }
+    crate::server::feed::record_run(&tx, &id).await?;
+    tx.commit().await?;
+    state.feed.notify();
+    state.dispatch.notify_one();
+    Ok(Json(json!({"id": id, "priority": body.priority})))
+}
+
+async fn adhoc_repo_hint(state: &AppState, run_id: &str) -> Result<Option<String>, ApiError> {
+    let Some(adhoc) = adhoc_run::Entity::find_by_id(run_id).one(&state.db).await? else {
+        return Ok(None);
+    };
+    let Some(hint_id) = adhoc.repo_hint_id else {
+        return Ok(None);
+    };
+    Ok(repo::Entity::find_by_id(&hint_id)
+        .one(&state.db)
+        .await?
+        .map(|repo| format!("{}/{}", repo.owner, repo.name)))
+}
+
+async fn authorize_adhoc_restart(
+    state: &AppState,
+    identity: &Identity,
+    parent: &run::Model,
+) -> Result<(), ApiError> {
+    let is_adhoc = parent.repo_id == super::exec::ADHOC_REPO_ID
+        || adhoc_run::Entity::find_by_id(&parent.id)
+            .one(&state.db)
+            .await?
+            .is_some();
+    if !is_adhoc {
+        return Ok(());
+    }
+    if !state.config.exec.enabled {
+        return Err(ApiError::Forbidden);
+    }
+    let hint = adhoc_repo_hint(state, &parent.id).await?;
+    access::require_exec(identity, hint.as_deref()).await?;
+    Ok(())
 }
 
 async fn authorize(
@@ -40,6 +122,15 @@ async fn authorize(
         .one(&state.db)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if super::exec::check_adhoc_access(state, identity, id).await? {
+        let hint = adhoc_repo_hint(state, id).await?;
+        if !identity.allows_exec(hint.as_deref())
+            && !identity.allows(Some("*/*"), crate::server::token::Permission::Control)
+        {
+            return Err(ApiError::Forbidden);
+        }
+        return Ok(parent);
+    }
     let repo = repo::Entity::find_by_id(&parent.repo_id)
         .one(&state.db)
         .await?
@@ -91,6 +182,9 @@ pub(crate) async fn cancel_run(state: &AppState, id: &str) -> anyhow::Result<boo
     crate::server::ci::cancel_queued(&tx, id, "run cancelled").await?;
     crate::server::feed::record_run(&tx, id).await?;
     tx.commit().await?;
+    if let Ok(mut secrets) = state.ephemeral_secrets.lock() {
+        secrets.remove(id);
+    }
     state.feed.notify();
     scheduler::finish_run(state, id).await?;
     state.dispatch.notify_one();
@@ -149,7 +243,8 @@ pub(crate) async fn restart_job(
         .await?
         .ok_or(ApiError::NotFound)?;
     if job.status == "interrupted" {
-        authorize(&state, &identity, &job.run_id).await?;
+        let parent = authorize(&state, &identity, &job.run_id).await?;
+        authorize_adhoc_restart(&state, &identity, &parent).await?;
         let requeued = job::Entity::update_many()
             .col_expr(job::Column::Status, Expr::value("queued"))
             .col_expr(job::Column::Error, Expr::value(Option::<String>::None))
@@ -178,7 +273,8 @@ async fn schedule_restart(
     require_enabled: bool,
     event: Option<&crate::server::rules::Event>,
 ) -> Result<Json<Value>, ApiError> {
-    authorize(state, identity, id).await?;
+    let parent = authorize(state, identity, id).await?;
+    authorize_adhoc_restart(state, identity, &parent).await?;
     let _guard = state.run_control.lock().await;
     if state
         .evaluating

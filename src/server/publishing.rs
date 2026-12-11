@@ -130,6 +130,13 @@ pub async fn enqueue(
     if !crate::server::rules::trusted(state, &parent.id).await? {
         return Ok(false);
     }
+    if crate::server::database::entities::adhoc_run::Entity::find_by_id(&parent.id)
+        .one(&state.db)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
     let repo = repo::Entity::find_by_id(&parent.repo_id)
         .one(&state.db)
         .await?
@@ -665,7 +672,7 @@ pub async fn disallowed_caches(
         .default
         .clone()
         .unwrap_or_else(|| state.config.publish.default_cache.clone());
-    let used = config
+    let mut used = config
         .recipes
         .iter()
         .flatten()
@@ -677,6 +684,13 @@ pub async fn disallowed_caches(
                 .collect::<Vec<_>>()
         })
         .collect::<std::collections::BTreeSet<_>>();
+    if let Some(jobs) = &config.jobs {
+        for job in jobs {
+            if let Some(publish) = &job.publish {
+                used.insert(publish.cache.clone());
+            }
+        }
+    }
     Ok(used
         .into_iter()
         .filter(|cache| !allowed.contains(cache))
@@ -796,7 +810,14 @@ async fn publish(
         let primary = snapshot
             .primary()
             .map_err(crate::server::core::publish::permanent)?;
-        let pin_token = token(config.pin_token_file.as_ref(), "pin")
+        let pin_token_file = config.pin_token_file.as_ref().or_else(|| {
+            config
+                .pin_endpoint
+                .is_none()
+                .then_some(config.bank_token_file.as_ref())
+                .flatten()
+        });
+        let pin_token = token(pin_token_file, "pin")
             .await
             .map_err(crate::server::core::publish::permanent)?;
         if !cancelled(state, queued, snapshot).await?
@@ -810,9 +831,195 @@ async fn publish(
             )
             .await?
         {
-            publisher.pin(name, primary, &pin_token).await?;
+            publisher
+                .pin_in_cache(Some(&queued.target_cache), name, primary, &pin_token)
+                .await?;
         }
     }
+    Ok(())
+}
+
+/// Publishes a succeeded trusted CI job's portable artifacts to Bank when `spec.publish` is set.
+pub async fn publish_job_artifacts(
+    state: &AppState,
+    parent: &run::Model,
+    spec: &crate::server::core::jobs::JobSpec,
+) -> Result<()> {
+    let Some(pub_cfg) = &spec.publish else {
+        return Ok(());
+    };
+    let Some(bank) = &state.config.publish.bank_endpoint else {
+        return Ok(());
+    };
+    if !crate::server::rules::trusted(state, &parent.id).await? {
+        return Ok(());
+    }
+    if crate::server::database::entities::adhoc_run::Entity::find_by_id(&parent.id)
+        .one(&state.db)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let repo = repo::Entity::find_by_id(&parent.repo_id)
+        .one(&state.db)
+        .await?
+        .context("publication repository removed")?;
+    let allowed = permitted_caches(state, &repo.id).await?;
+    anyhow::ensure!(
+        allowed.contains(&pub_cfg.cache),
+        "cache {} is not allowed for {}/{}; allowed: {}",
+        pub_cfg.cache,
+        repo.owner,
+        repo.name,
+        allowed.join(", ")
+    );
+
+    let config = &state.config.publish;
+    let publisher = Publisher::new(
+        Endpoints {
+            bank: bank.clone(),
+            direct: config.direct_endpoint.clone(),
+            upstream: config.upstream.clone(),
+            pins: config.pin_endpoint.clone(),
+        },
+        token(config.bank_token_file.as_ref(), "bank").await?,
+    )?;
+
+    let artifacts = crate::server::ci::artifact_index(state, &parent.id, &spec.name);
+    let tag = crate::server::rules::event(state, &parent.id)
+        .await?
+        .and_then(|event| event.tag);
+    let git_ref = match &tag {
+        Some(tag) => tag.strip_prefix("refs/tags/").unwrap_or(tag).to_owned(),
+        None => parent
+            .branch
+            .strip_prefix("refs/tags/")
+            .or_else(|| parent.branch.strip_prefix("refs/heads/"))
+            .unwrap_or(&parent.branch)
+            .to_owned(),
+    };
+    let mut uploaded_any = false;
+    let mut seen_filenames = std::collections::HashSet::<String>::new();
+
+    struct StagedEntry {
+        rel: String,
+        file: tempfile::NamedTempFile,
+        size: u64,
+        sha256: String,
+        blake3: String,
+    }
+
+    for artifact in artifacts {
+        if !pub_cfg.allow_nix_linked && !artifact.nix_linked.is_empty() {
+            anyhow::bail!(
+                "refusing to publish nix-linked artifact {:?} (set publish.allow_nix_linked = true to override)",
+                artifact.name
+            );
+        }
+        let tar_path =
+            crate::server::ci::artifact_file(state, &parent.id, &spec.name, &artifact.name);
+        let scratch = state.config.state.path.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<StagedEntry>>(1);
+        let reader_task = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let run = || -> Result<()> {
+                let file = std::fs::File::open(&tar_path)?;
+                let mut archive = tar::Archive::new(file);
+                let mut buf = [0u8; 64 * 1024];
+                for entry in archive.entries()? {
+                    let mut entry = entry?;
+                    if !entry.header().entry_type().is_file() {
+                        continue;
+                    }
+                    let rel = entry.path()?.to_string_lossy().into_owned();
+                    let mut tmp = tempfile::NamedTempFile::new_in(&scratch)?;
+                    let mut sha = Sha256::new();
+                    let mut b3 = blake3::Hasher::new();
+                    let mut size = 0u64;
+                    loop {
+                        let n = entry.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        let chunk = &buf[..n];
+                        sha.update(chunk);
+                        b3.update(chunk);
+                        tmp.write_all(chunk)?;
+                        size += n as u64;
+                    }
+                    tmp.flush()?;
+                    let staged = StagedEntry {
+                        rel,
+                        file: tmp,
+                        size,
+                        sha256: format!("{:x}", sha.finalize()),
+                        blake3: b3.finalize().to_hex().to_string(),
+                    };
+                    if tx.blocking_send(Ok(staged)).is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            };
+            if let Err(err) = run() {
+                let _ = tx.blocking_send(Err(err));
+            }
+        });
+
+        while let Some(entry_res) = rx.recv().await {
+            let staged = entry_res?;
+            let filename = staged
+                .rel
+                .rsplit('/')
+                .next()
+                .unwrap_or(&staged.rel)
+                .to_owned();
+            ensure!(
+                seen_filenames.insert(filename.clone()),
+                "duplicate flattened artifact filename {filename:?}"
+            );
+            let remote_path = match &pub_cfg.path {
+                Some(tmpl) => tmpl
+                    .replace("{repo}", &format!("{}/{}", repo.owner, repo.name))
+                    .replace("{tag}", &git_ref)
+                    .replace("{branch}", &parent.branch)
+                    .replace("{job}", &spec.name)
+                    .replace("{file}", &filename),
+                None => format!(
+                    "ci/{}/{}/{}/{}/{}",
+                    repo.owner, repo.name, git_ref, spec.name, filename
+                ),
+            };
+            crate::server::core::publish::validate_remote_path(&remote_path)?;
+            publisher
+                .publish_job_artifact(
+                    &pub_cfg.cache,
+                    &pub_cfg.kind,
+                    &repo.owner,
+                    &repo.name,
+                    &git_ref,
+                    &remote_path,
+                    &filename,
+                    pub_cfg.platform.as_deref(),
+                    staged.file.path(),
+                    staged.size,
+                    &staged.sha256,
+                    &staged.blake3,
+                )
+                .await?;
+            uploaded_any = true;
+        }
+        reader_task.await?;
+    }
+
+    if uploaded_any && pub_cfg.kind == "release" && pub_cfg.latest {
+        publisher
+            .set_release_latest(&pub_cfg.cache, &repo.owner, &repo.name, &git_ref)
+            .await?;
+    }
+
     Ok(())
 }
 
@@ -949,9 +1156,36 @@ pub async fn run_loop(state: AppState, mut stopped: watch::Receiver<bool>) {
             }
             _ = tick.tick() => {
                 let result = async {
-                    for queued in publish_queue::Entity::find().filter(publish_queue::Column::Status.is_in(PENDING)).order_by_asc(publish_queue::Column::NextAttemptAt).order_by_asc(publish_queue::Column::Id).all(&state.db).await? {
+                    let pending = publish_queue::Entity::find()
+                        .filter(publish_queue::Column::Status.is_in(PENDING))
+                        .order_by_asc(publish_queue::Column::NextAttemptAt)
+                        .order_by_asc(publish_queue::Column::Id)
+                        .all(&state.db)
+                        .await?;
+                    let mut items = Vec::with_capacity(pending.len());
+                    let mut run_ids = BTreeSet::new();
+                    for queued in pending {
                         let payload = publish_payload::Entity::find_by_id(&queued.id).one(&state.db).await?.context("publication payload missing")?;
                         let snapshot: Snapshot = serde_json::from_value(payload.snapshot.clone())?;
+                        run_ids.insert(snapshot.run_id.clone());
+                        items.push((queued, payload, snapshot));
+                    }
+                    let priorities: HashMap<String, i32> = if run_ids.is_empty() {
+                        HashMap::new()
+                    } else {
+                        run::Entity::find()
+                            .filter(run::Column::Id.is_in(run_ids))
+                            .all(&state.db)
+                            .await?
+                            .into_iter()
+                            .map(|row| (row.id, row.priority))
+                            .collect()
+                    };
+                    items.sort_by_key(|(queued, _, snapshot)| {
+                        let prio = priorities.get(&snapshot.run_id).copied().unwrap_or(0);
+                        (std::cmp::Reverse(prio), queued.next_attempt_at, queued.id.clone())
+                    });
+                    for (queued, payload, snapshot) in items {
                         if cancelled(&state, &queued, &snapshot).await? {
                             if let Some(running) = active.remove(&queued.id) {
                                 running.task.abort();

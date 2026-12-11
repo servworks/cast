@@ -13,13 +13,16 @@ pub struct Api {
 
 impl Api {
     pub fn new(server: &Server) -> Result<Self> {
+        crate::client::config::ensure_transport(&server.url, server.insecure_http)?;
+        let mut resolved = Server::new(server.url.clone(), server.resolve_token()?)?;
+        resolved.insecure_http = server.insecure_http;
         Ok(Self {
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
                 .read_timeout(Duration::from_secs(60))
                 .build()?,
-            server: Server::new(server.url.clone(), server.token.clone())?,
+            server: resolved,
         })
     }
 
@@ -70,6 +73,38 @@ impl Api {
         body: Option<Value>,
     ) -> Result<Value> {
         let response = self.response(method, path, query, body, false).await?;
+        let body = bounded(response, 16 * 1024 * 1024).await?;
+        if body.is_empty() {
+            Ok(Value::Null)
+        } else {
+            Ok(serde_json::from_slice(&body).context("invalid server JSON")?)
+        }
+    }
+
+    pub async fn upload_bytes(
+        &self,
+        path: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Value> {
+        let mut request = self
+            .client
+            .post(self.server.url.join(&format!("api/v1/{path}"))?)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .timeout(Duration::from_secs(300))
+            .body(bytes);
+        if let Some(token) = &self.server.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.context("uploading CAS batch")?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = bounded(response, 16 * 1024).await?;
+            anyhow::bail!(
+                "server returned {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
         let body = bounded(response, 16 * 1024 * 1024).await?;
         if body.is_empty() {
             Ok(Value::Null)

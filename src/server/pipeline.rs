@@ -130,6 +130,21 @@ impl Pipeline {
     }
 }
 
+fn worktree_path(state: &AppState, run: &run::Model) -> PathBuf {
+    let key = if run.repo_id == crate::server::api::exec::ADHOC_REPO_ID {
+        run.id.as_str()
+    } else {
+        run.commit.as_str()
+    };
+    state
+        .config
+        .state
+        .path
+        .join("worktrees")
+        .join(&run.repo_id)
+        .join(key)
+}
+
 async fn recover(state: &AppState) -> Result<()> {
     for interrupted in run::Entity::find()
         .filter(run::Column::Status.eq("evaluating"))
@@ -140,17 +155,13 @@ async fn recover(state: &AppState) -> Result<()> {
         if let Some(id) = &interrupted.eval_log_id {
             crate::server::logs::recover(state, id).await?;
         }
-        if crate::server::core::git::validate_object_id(&interrupted.commit).is_ok() {
-            let _ = tokio::fs::remove_dir_all(
-                state
-                    .config
-                    .state
-                    .path
-                    .join("worktrees")
-                    .join(&interrupted.repo_id)
-                    .join(&interrupted.commit),
-            )
-            .await;
+        let valid_key = if interrupted.repo_id == crate::server::api::exec::ADHOC_REPO_ID {
+            crate::server::core::api::validate_repo_component(&interrupted.id).is_ok()
+        } else {
+            crate::server::core::git::validate_object_id(&interrupted.commit).is_ok()
+        };
+        if valid_key {
+            let _ = tokio::fs::remove_dir_all(worktree_path(state, &interrupted)).await;
         }
         let _ = tokio::fs::remove_dir_all(
             state
@@ -395,6 +406,7 @@ async fn enqueue_inner(
         commit: Set(commit.into()),
         tree_hash: Set(None),
         status: Set("queued".into()),
+        priority: Set(0),
         created_at: Set(database::now()),
         started_at: Set(None),
         finished_at: Set(None),
@@ -471,7 +483,7 @@ async fn eval_loop(
     mut stopped: watch::Receiver<bool>,
 ) {
     let mut tasks = JoinSet::new();
-    let mut repositories = HashMap::<tokio::task::Id, String>::new();
+    let mut active = HashMap::<tokio::task::Id, (String, String)>::new();
     loop {
         tokio::select! {
             _ = stopped.changed() => break,
@@ -483,14 +495,22 @@ async fn eval_loop(
                         error.id()
                     }
                 };
-                repositories.remove(&id);
+                active.remove(&id);
                 continue;
             }
             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
         while tasks.len() < state.config.eval.concurrency {
-            let busy = repositories.values().cloned().collect::<Vec<_>>();
-            let run = match next_evaluation(&state, busy).await {
+            let busy = active
+                .values()
+                .filter(|(repo_id, _)| repo_id != crate::server::api::exec::ADHOC_REPO_ID)
+                .map(|(repo_id, _)| repo_id.clone())
+                .collect::<Vec<_>>();
+            let active_runs = active
+                .values()
+                .map(|(_, run_id)| run_id.clone())
+                .collect::<Vec<_>>();
+            let run = match next_evaluation_excluding(&state, busy, active_runs).await {
                 Ok(Some(run)) => run,
                 Ok(None) => break,
                 Err(error) => {
@@ -499,24 +519,44 @@ async fn eval_loop(
                 }
             };
             let repository = run.repo_id.clone();
+            let run_id = run.id.clone();
             let task = tasks.spawn(evaluate_one(
                 state.clone(),
                 cgroups.clone(),
                 run,
                 stopped.clone(),
             ));
-            repositories.insert(task.id(), repository);
+            active.insert(task.id(), (repository, run_id));
         }
     }
     while tasks.join_next().await.is_some() {}
 }
 
-/// The oldest queued run of a repository that has no evaluation running.
+/// The highest-priority oldest queued run of a repository that has no evaluation running.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn next_evaluation(state: &AppState, busy: Vec<String>) -> Result<Option<run::Model>> {
-    Ok(run::Entity::find()
+    next_evaluation_excluding(state, busy, Vec::new()).await
+}
+
+async fn next_evaluation_excluding(
+    state: &AppState,
+    busy: Vec<String>,
+    active_runs: Vec<String>,
+) -> Result<Option<run::Model>> {
+    let busy: Vec<String> = busy
+        .into_iter()
+        .filter(|repo_id| repo_id != crate::server::api::exec::ADHOC_REPO_ID)
+        .collect();
+    let mut query = run::Entity::find()
         .filter(run::Column::Status.eq("queued"))
-        .filter(run::Column::RepoId.is_not_in(busy))
+        .filter(run::Column::RepoId.is_not_in(busy));
+    if !active_runs.is_empty() {
+        query = query.filter(run::Column::Id.is_not_in(active_runs));
+    }
+    Ok(query
+        .order_by_desc(run::Column::Priority)
         .order_by_asc(run::Column::CreatedAt)
+        .order_by_asc(run::Column::Id)
         .one(&state.db)
         .await?)
 }
@@ -626,13 +666,7 @@ async fn evaluate(
         .one(&state.db)
         .await?
         .context("repository removed")?;
-    let worktree = state
-        .config
-        .state
-        .path
-        .join("worktrees")
-        .join(&run.repo_id)
-        .join(&run.commit);
+    let worktree = worktree_path(state, run);
     let roots = state.config.state.path.join("gcroots").join(&run.id);
     let result = evaluate_inner(state, run, &repository, &worktree, &roots, cgroups, stopped).await;
     let _ = tokio::fs::remove_dir_all(&worktree).await;
@@ -693,11 +727,26 @@ async fn evaluate_inner(
             .map(|row| (row.attr, row.id))
             .collect::<HashMap<_, _>>()
     });
-    let fetcher = fetcher(repository)?;
-    let checkout = fetcher.checkout(&repository.url, &run.commit, worktree);
-    let tree = tokio::select! {
-        result = checkout => result?,
-        _ = stopped.changed() => anyhow::bail!("server stopped during checkout"),
+    let adhoc = crate::server::database::entities::adhoc_run::Entity::find_by_id(&run.id)
+        .one(&state.db)
+        .await?;
+    let (tree, eval_revision) = if let Some(adhoc_row) = &adhoc {
+        let manifest = crate::server::cas::load_run_manifest(&state.config.state.path, &run.id)?;
+        let synth_commit = crate::server::cas::materialize_worktree(
+            state.config.state.path.clone(),
+            manifest,
+            worktree.to_path_buf(),
+        )
+        .await?;
+        (adhoc_row.manifest_hash.clone(), synth_commit)
+    } else {
+        let fetcher = fetcher(repository)?;
+        let checkout = fetcher.checkout(&repository.url, &run.commit, worktree);
+        let tree = tokio::select! {
+            result = checkout => result?,
+            _ = stopped.changed() => anyhow::bail!("server stopped during checkout"),
+        };
+        (tree, run.commit.clone())
     };
     let log_id = uuid::Uuid::new_v4().to_string();
     let log_path = state.config.state.path.join("logs").join(&log_id);
@@ -724,7 +773,22 @@ async fn evaluate_inner(
         .await?;
     let mut group = None;
     let result = async {
-    let config = recipe_plan::load(state, run, repository, worktree, stopped, &capture).await?;
+    let mut config = recipe_plan::load(state, run, repository, worktree, stopped, &capture).await?;
+    if let Some(adhoc_row) = &adhoc {
+        #[derive(serde::Deserialize)]
+        struct TargetsPayload {
+            targets: Vec<String>,
+            #[serde(default)]
+            only: bool,
+        }
+        let parsed: TargetsPayload = serde_json::from_str(&adhoc_row.targets_json)?;
+        crate::server::api::exec::filter_config_for_targets(
+            &mut config,
+            &parsed.targets,
+            parsed.only,
+            adhoc_row.system_override.as_deref(),
+        )?;
+    }
     if state.config.publish.bank_endpoint.is_some() {
         for cache in crate::server::publishing::disallowed_caches(state, &repository.id, &config).await? {
             capture
@@ -742,7 +806,7 @@ async fn evaluate_inner(
     tokio::fs::create_dir_all(roots).await?;
     let (substituters, trusted_public_keys) = safe_nix_options(state).await?;
     let settings = EvalSettings {
-        revision: run.commit.clone(),
+        revision: eval_revision,
         workers: state.config.eval.workers,
         max_memory_size: state.config.eval.max_memory_size,
         sandbox: state.config.eval.sandbox,
@@ -1061,6 +1125,9 @@ async fn fail_run(state: &AppState, id: &str, error: &str) -> Result<()> {
         .await?;
     crate::server::feed::record_run(&transaction, id).await?;
     transaction.commit().await?;
+    if let Ok(mut secrets) = state.ephemeral_secrets.lock() {
+        secrets.remove(id);
+    }
     state.feed.notify();
     Ok(())
 }
@@ -1564,6 +1631,68 @@ mod tests {
                 .await?
                 .is_none()
         );
+
+        let adhoc_repo = repo::ActiveModel {
+            id: Set(crate::server::api::exec::ADHOC_REPO_ID.into()),
+            url: Set("adhoc://local".into()),
+            owner: Set(crate::server::api::exec::ADHOC_REPO_OWNER.into()),
+            name: Set(crate::server::api::exec::ADHOC_REPO_NAME.into()),
+            default_branch: Set("adhoc".into()),
+            enabled: Set(false),
+            poll_interval: Set(0),
+            credentials_ref: Set(None),
+            added_by: Set("system".into()),
+            created_at: Set(database::now()),
+        }
+        .insert(&state.db)
+        .await?;
+        let mut adhoc_ids = Vec::new();
+        for idx in 0..2 {
+            let id = format!("adhoc-run-{idx}");
+            let r = run::ActiveModel {
+                id: Set(id.clone()),
+                repo_id: Set(adhoc_repo.id.clone()),
+                branch: Set(format!("adhoc/{id}")),
+                commit: Set("d".repeat(40)),
+                tree_hash: Set(Some("d".repeat(40))),
+                status: Set("queued".into()),
+                priority: Set(10),
+                created_at: Set(database::now() + idx),
+                started_at: Set(None),
+                finished_at: Set(None),
+                eval_log_id: Set(None),
+                config: Set(json!({})),
+                error: Set(None),
+            }
+            .insert(&state.db)
+            .await?;
+            assert!(worktree_path(&state, &r).ends_with(&id));
+            adhoc_ids.push(id);
+        }
+        let first_adhoc = next_evaluation_excluding(
+            &state,
+            vec![
+                first.id.clone(),
+                second.id.clone(),
+                crate::server::api::exec::ADHOC_REPO_ID.into(),
+            ],
+            Vec::new(),
+        )
+        .await?
+        .unwrap();
+        assert_eq!(first_adhoc.id, adhoc_ids[0]);
+        let second_adhoc = next_evaluation_excluding(
+            &state,
+            vec![
+                first.id.clone(),
+                second.id.clone(),
+                crate::server::api::exec::ADHOC_REPO_ID.into(),
+            ],
+            vec![first_adhoc.id.clone()],
+        )
+        .await?
+        .unwrap();
+        assert_eq!(second_adhoc.id, adhoc_ids[1]);
         Ok(())
     }
 

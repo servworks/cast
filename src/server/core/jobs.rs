@@ -16,6 +16,8 @@ const MAX_SCRIPT: usize = 64 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct JobSpec {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
     pub run: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
@@ -29,6 +31,10 @@ pub struct JobSpec {
     pub when: When,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cacheable: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -49,6 +55,56 @@ pub struct JobSpec {
     pub network: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<JobPublish>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobPublish {
+    pub cache: String,
+    #[serde(default = "default_publish_kind")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub latest: bool,
+    #[serde(default)]
+    pub allow_nix_linked: bool,
+}
+
+fn default_publish_kind() -> String {
+    "file".into()
+}
+
+impl JobPublish {
+    pub fn validate(&self) -> Result<()> {
+        crate::server::core::publish::validate_cache_name(&self.cache)?;
+        ensure!(
+            matches!(self.kind.as_str(), "file" | "release"),
+            "publish.kind must be \"file\" or \"release\""
+        );
+        if let Some(p) = &self.path {
+            ensure!(
+                !p.is_empty()
+                    && p.len() <= 256
+                    && !p.starts_with('/')
+                    && !p.ends_with('/')
+                    && !p.contains(['%', '?', '#', '\\'])
+                    && !p.chars().any(|c| c.is_control() || c.is_whitespace())
+                    && !p
+                        .split('/')
+                        .any(|seg| seg.is_empty() || seg == "." || seg == ".."),
+                "publish.path must be a normalized relative template"
+            );
+        }
+        if let Some(pl) = &self.platform {
+            crate::server::core::builder::validate_word(pl)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +264,7 @@ impl JobSpec {
             ensure!(
                 [
                     "name",
+                    "desc",
                     "run",
                     "shell",
                     "packages",
@@ -216,6 +273,8 @@ impl JobSpec {
                     "needs",
                     "when",
                     "optional",
+                    "inputs",
+                    "cacheable",
                     "artifacts",
                     "secrets",
                     "function",
@@ -225,13 +284,14 @@ impl JobSpec {
                     "labels",
                     "features",
                     "network",
-                    "resources"
+                    "resources",
+                    "publish"
                 ]
                 .contains(&key.as_str()),
                 "unknown job field {key:?}"
             );
         }
-        for key in ["name", "shell", "system", "concurrency"]
+        for key in ["name", "desc", "shell", "system", "concurrency"]
             .into_iter()
             .chain((!function).then_some("run"))
         {
@@ -265,11 +325,17 @@ impl JobSpec {
         };
         let spec = Self {
             needs: strings(merged.get("needs"), "needs")?,
+            inputs: strings(merged.get("inputs"), "inputs")?,
+            cacheable: match merged.get("cacheable") {
+                None => None,
+                Some(value) => Some(value.as_bool().context("cacheable must be a boolean")?),
+            },
             artifacts: strings(merged.get("artifacts"), "artifacts")?,
             secrets: strings(merged.get("secrets"), "secrets")?,
             when,
             optional,
             name: text("name").context("job requires a string name")?,
+            desc: text("desc"),
             run: if function {
                 String::new()
             } else {
@@ -297,6 +363,11 @@ impl JobSpec {
                 .map(|value| serde_json::from_value(value.clone()))
                 .transpose()
                 .context("resources must be { memory = \"8G\", cpus = 4 }")?,
+            publish: merged
+                .get("publish")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .context("publish must be { cache = \"...\", kind = \"file\"|\"release\", ... }")?,
             shell: text("shell"),
             packages,
             system: text("system").unwrap_or_else(|| default_system.to_owned()),
@@ -347,6 +418,21 @@ impl JobSpec {
             self.name
         );
         crate::server::core::builder::validate_word(&self.system)?;
+        if let Some(desc) = &self.desc {
+            ensure!(
+                !desc.is_empty() && desc.len() <= 256 && !desc.chars().any(char::is_control),
+                "job {}: desc must be 1 to 256 single-line characters",
+                self.name
+            );
+        }
+        ensure!(
+            self.inputs.len() <= 64,
+            "job {}: at most 64 input patterns",
+            self.name
+        );
+        for pattern in &self.inputs {
+            crate::server::core::step::validate_pattern(pattern)?;
+        }
         ensure!(
             self.artifacts.len() <= 32,
             "job {}: at most 32 artifact patterns",
@@ -386,6 +472,11 @@ impl JobSpec {
                 .validate()
                 .with_context(|| format!("job {}: invalid resources", self.name))?;
         }
+        if let Some(publish) = &self.publish {
+            publish
+                .validate()
+                .with_context(|| format!("job {}: invalid publish", self.name))?;
+        }
         if let Some(group) = &self.concurrency {
             crate::server::core::repo_config::validate_recipe_name(group)
                 .with_context(|| format!("job {}: invalid concurrency group", self.name))?;
@@ -414,6 +505,18 @@ impl JobSpec {
             "{:x}",
             sha2::Sha256::digest(serde_json::to_vec(self)?)
         ))
+    }
+
+    pub fn is_action_cacheable(&self) -> bool {
+        if self.network
+            || !self.secrets.is_empty()
+            || self.cache.is_some()
+            || self.inputs.is_empty()
+            || self.publish.is_some()
+        {
+            return false;
+        }
+        self.cacheable.unwrap_or(true)
     }
 }
 
@@ -575,6 +678,40 @@ mod tests {
         }
         let twice = vec![job.clone(), job];
         assert!(validate_all(&twice, &[]).is_err());
+
+        for bad_path in [
+            "",
+            "/abs/path",
+            "trailing/",
+            "a//b",
+            "a/./b",
+            "a/../b",
+            "a%2fb",
+            "a?q=1",
+            "a#frag",
+            "a\\b",
+            "a b",
+            "a\nb",
+        ] {
+            let pub_cfg = JobPublish {
+                cache: "releases".into(),
+                kind: "file".into(),
+                path: Some(bad_path.into()),
+                platform: None,
+                latest: false,
+                allow_nix_linked: false,
+            };
+            assert!(pub_cfg.validate().is_err(), "{bad_path:?}");
+        }
+        let good_pub = JobPublish {
+            cache: "releases".into(),
+            kind: "file".into(),
+            path: Some("ci/{repo}/{tag}/{file}".into()),
+            platform: Some("x86_64-linux".into()),
+            latest: true,
+            allow_nix_linked: false,
+        };
+        good_pub.validate()?;
         Ok(())
     }
 }

@@ -1,3 +1,12 @@
+-- index action_cache_lru
+CREATE INDEX "action_cache_lru" ON "action_cache" ("last_hit_at");
+
+-- index adhoc_run_expiry
+CREATE INDEX "adhoc_run_expiry" ON "adhoc_run" ("expires_at");
+
+-- index adhoc_run_owner
+CREATE INDEX "adhoc_run_owner" ON "adhoc_run" ("owner_sub");
+
 -- index attempt_job_lookup
 CREATE INDEX "attempt_job_lookup" ON "build_attempt" ("job_id");
 
@@ -6,6 +15,9 @@ CREATE UNIQUE INDEX "builder_name_unique" ON "builder" ("name");
 
 -- index capability_builder_system_unique
 CREATE UNIQUE INDEX "capability_builder_system_unique" ON "worker_capability" ("builder_id", "system");
+
+-- index cas_blob_lru
+CREATE INDEX "cas_blob_lru" ON "cas_blob" ("last_used_at");
 
 -- index feed_created_lookup
 CREATE INDEX "feed_created_lookup" ON "feed" ("created_at");
@@ -55,11 +67,20 @@ CREATE INDEX "run_created_lookup" ON "run" ("created_at");
 -- index run_event_unique
 CREATE UNIQUE INDEX "run_event_unique" ON "run_event" ("key");
 
+-- index run_queue_priority
+CREATE INDEX "run_queue_priority" ON "run" ("status", "priority", "created_at");
+
 -- index run_status_lookup
 CREATE INDEX "run_status_lookup" ON "run" ("status");
 
 -- index run_tree_lookup
 CREATE INDEX "run_tree_lookup" ON "run" ("repo_id", "tree_hash");
+
+-- index ssh_key_fingerprint_unique
+CREATE UNIQUE INDEX "ssh_key_fingerprint_unique" ON "ssh_key" ("fingerprint");
+
+-- index ssh_key_subject_lookup
+CREATE INDEX "ssh_key_subject_lookup" ON "ssh_key" ("subject");
 
 -- index system_unique
 CREATE UNIQUE INDEX "system_unique" ON "system_map" ("system");
@@ -73,6 +94,12 @@ CREATE INDEX "trigger_delivery_received" ON "trigger_delivery" ("received_at");
 -- index web_session_expiry
 CREATE INDEX "web_session_expiry" ON "web_session" ("expires_at");
 
+-- table action_cache
+CREATE TABLE "action_cache" ( "id" varchar NOT NULL PRIMARY KEY, "env_path" varchar NOT NULL, "system" varchar NOT NULL, "job_name" varchar NOT NULL, "status" varchar NOT NULL, "outputs_json" varchar NOT NULL, "artifacts_json" varchar NOT NULL, "artifact_dir" varchar NOT NULL, "total_bytes" bigint NOT NULL, "created_at" bigint NOT NULL, "last_hit_at" bigint NOT NULL );
+
+-- table adhoc_run
+CREATE TABLE "adhoc_run" ( "id" varchar NOT NULL PRIMARY KEY, "owner_sub" varchar NOT NULL, "project_key" varchar NOT NULL, "repo_hint_id" varchar, "targets_json" varchar NOT NULL, "manifest_hash" varchar NOT NULL, "system_override" varchar, "no_cache" boolean NOT NULL, "expires_at" bigint NOT NULL, FOREIGN KEY ("id") REFERENCES "run" ("id") ON DELETE CASCADE );
+
 -- table build_attempt
 CREATE TABLE "build_attempt" ( "id" varchar NOT NULL PRIMARY KEY, "job_id" varchar NOT NULL, "log_id" varchar NOT NULL, "ordinal" integer NOT NULL, "mode" varchar NOT NULL, "status" varchar NOT NULL, "started_at" bigint NOT NULL, "finished_at" bigint, "dispatch" json_text NOT NULL, "observations_complete" boolean NOT NULL, "error" varchar, FOREIGN KEY ("job_id") REFERENCES "job" ("id") ON DELETE CASCADE );
 
@@ -81,6 +108,9 @@ CREATE TABLE "build_observation" ( "id" varchar NOT NULL PRIMARY KEY, "attempt_i
 
 -- table builder
 CREATE TABLE "builder" ( "id" varchar NOT NULL PRIMARY KEY, "name" varchar NOT NULL, "address" varchar NOT NULL, "user" varchar NOT NULL, "jobs" integer NOT NULL, "speed" integer NOT NULL, "features" json_text NOT NULL, "host_key" varchar NOT NULL, "enabled" boolean NOT NULL, "last_check" bigint, "last_error" varchar );
+
+-- table cas_blob
+CREATE TABLE "cas_blob" ( "id" varchar NOT NULL PRIMARY KEY, "size" bigint NOT NULL, "created_at" bigint NOT NULL, "last_used_at" bigint NOT NULL );
 
 -- table feed
 CREATE TABLE "feed" ( "seq" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "repo_id" varchar NOT NULL, "run_id" varchar, "kind" varchar NOT NULL, "data" json_text NOT NULL, "created_at" bigint NOT NULL, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE );
@@ -134,7 +164,7 @@ CREATE TABLE "root_record" ( "id" varchar NOT NULL PRIMARY KEY, "run_created_at"
 CREATE TABLE "root_snapshot" ( "id" varchar NOT NULL PRIMARY KEY, "generation" varchar NOT NULL, "outputs" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "root_record" ("id") ON DELETE CASCADE );
 
 -- table run
-CREATE TABLE "run" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar NOT NULL, "branch" varchar NOT NULL, "commit" varchar NOT NULL, "tree_hash" varchar, "status" varchar NOT NULL, "created_at" bigint NOT NULL, "started_at" bigint, "finished_at" bigint, "eval_log_id" varchar, "config" json_text NOT NULL, "error" varchar, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE, FOREIGN KEY ("eval_log_id") REFERENCES "log" ("id") ON DELETE SET NULL );
+CREATE TABLE "run" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar NOT NULL, "branch" varchar NOT NULL, "commit" varchar NOT NULL, "tree_hash" varchar, "status" varchar NOT NULL, "created_at" bigint NOT NULL, "started_at" bigint, "finished_at" bigint, "eval_log_id" varchar, "config" json_text NOT NULL, "error" varchar, "priority" integer NOT NULL DEFAULT 0, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE, FOREIGN KEY ("eval_log_id") REFERENCES "log" ("id") ON DELETE SET NULL );
 
 -- table run_context
 CREATE TABLE "run_context" ( "id" varchar NOT NULL PRIMARY KEY, "context" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "run" ("id") ON DELETE CASCADE );
@@ -156,6 +186,9 @@ CREATE TABLE "secret" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar, "n
 
 -- table setting
 CREATE TABLE "setting" ( "id" varchar NOT NULL PRIMARY KEY, "value" varchar NOT NULL );
+
+-- table ssh_key
+CREATE TABLE "ssh_key" ( "id" varchar NOT NULL PRIMARY KEY, "subject" varchar NOT NULL, "name" varchar NOT NULL, "public_key" varchar NOT NULL, "fingerprint" varchar NOT NULL, "permissions_json" varchar NOT NULL, "admin" boolean NOT NULL, "created_at" bigint NOT NULL );
 
 -- table system_map
 CREATE TABLE "system_map" ( "id" varchar NOT NULL PRIMARY KEY, "system" varchar NOT NULL, "builder_name" varchar NOT NULL, FOREIGN KEY ("builder_name") REFERENCES "builder" ("name") ON DELETE CASCADE ON UPDATE CASCADE );

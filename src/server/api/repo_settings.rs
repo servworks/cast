@@ -32,9 +32,15 @@ pub(crate) async fn read(
         crate::server::token::Permission::Admin,
     )
     .await?;
+    if owner == super::exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     let repo = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if repo.id == super::exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     let record = rules::settings(&state, &repo).await?;
     Ok(Json(
         json!({ "config": record.config, "effective": record.resolved,
@@ -82,9 +88,15 @@ pub(crate) async fn write(
     config
         .validate_source()
         .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?;
+    if owner == super::exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     let repo = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if repo.id == super::exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     let _source = tokio::time::timeout(
         crate::server::pipeline::SOURCE_WAIT,
         state.source_locks.lock(&repo.id),

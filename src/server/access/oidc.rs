@@ -102,15 +102,16 @@ impl OidcState {
     }
 }
 
-/// The browser's address: the socket peer, or behind a trusted proxy the nearest
-/// `X-Forwarded-For` address that is not itself a trusted proxy.
-pub(crate) fn client_address(
-    trusted: &[std::net::IpAddr],
+/// Resolves the client IP from the socket peer, consulting `X-Forwarded-For` from right to left
+/// when `peer` is a trusted proxy, normalizing IPv4-mapped IPv6 addresses.
+pub(crate) fn resolve_client_ip(
+    is_trusted: impl Fn(std::net::IpAddr) -> bool,
     peer: Option<std::net::IpAddr>,
     headers: &HeaderMap,
 ) -> Option<std::net::IpAddr> {
-    let peer = peer?;
-    if !trusted.contains(&peer) {
+    use crate::server::config::normalize_ip;
+    let peer = normalize_ip(peer?);
+    if !is_trusted(peer) {
         return Some(peer);
     }
     let forwarded: Vec<std::net::IpAddr> = headers
@@ -118,13 +119,28 @@ pub(crate) fn client_address(
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .filter_map(|address| address.trim().parse().ok())
+        .filter_map(|address| address.trim().parse().ok().map(normalize_ip))
         .collect();
     forwarded
         .into_iter()
         .rev()
-        .find(|address| !trusted.contains(address))
+        .find(|address| !is_trusted(*address))
         .or(Some(peer))
+}
+
+/// The browser's address: the socket peer, or behind a trusted proxy the nearest
+/// `X-Forwarded-For` address that is not itself a trusted proxy.
+pub(crate) fn client_address(
+    trusted: &[std::net::IpAddr],
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Option<std::net::IpAddr> {
+    use crate::server::config::normalize_ip;
+    resolve_client_ip(
+        |ip| trusted.iter().any(|t| normalize_ip(*t) == ip),
+        peer,
+        headers,
+    )
 }
 type ClaimsToken = IdToken<
     ExtraClaims,
@@ -541,6 +557,16 @@ mod tests {
         assert_eq!(
             client_address(&[proxy], Some(proxy), &HeaderMap::new()),
             Some(proxy)
+        );
+        let mapped_proxy: std::net::IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        assert_eq!(
+            client_address(&[proxy], Some(mapped_proxy), &headers),
+            browser
+        );
+        let mapped_direct: std::net::IpAddr = "::ffff:192.0.2.5".parse().unwrap();
+        assert_eq!(
+            client_address(&[proxy], Some(mapped_direct), &headers),
+            direct
         );
     }
 }

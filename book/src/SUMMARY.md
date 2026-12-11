@@ -3,6 +3,7 @@
 - [Cast](index.md)
 - [Project status](status.md)
 - [First remote build](tutorial.md)
+- [Generic remote builder](generic-builder.md)
 - [Administration](administration.md)
   - [Worker enrollment](workers.md)
   - [Authentication](authentication.md)

@@ -59,6 +59,7 @@ async fn issue(
         Duration::from_secs(60),
         Access {
             repos: BTreeMap::from([(pattern.to_owned(), permissions)]),
+            exec: false,
         },
     )?;
     token::ActiveModel {

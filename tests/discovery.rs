@@ -395,6 +395,7 @@ async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result
     let job =
         |name: &str, shell: Option<&str>, packages: &[&str]| cast::server::core::jobs::JobSpec {
             name: name.into(),
+            desc: None,
             run: "hello".into(),
             shell: shell.map(str::to_owned),
             packages: packages
@@ -407,6 +408,8 @@ async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result
             when: Default::default(),
             optional: false,
             artifacts: Vec::new(),
+            inputs: Vec::new(),
+            cacheable: None,
             secrets: Vec::new(),
             function: false,
             cache: None,
@@ -416,6 +419,7 @@ async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result
             features: Vec::new(),
             network: true,
             resources: None,
+            publish: None,
         };
     let jobs = [
         job("shell", Some(".#ci"), &[]),

@@ -16,7 +16,12 @@ pub struct Config {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Server {
     pub url: url::Url,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure_http: bool,
 }
 
 pub fn default_path() -> Result<PathBuf> {
@@ -66,6 +71,29 @@ impl Config {
         self.servers
             .get(name)
             .with_context(|| format!("unknown server {name}"))
+    }
+
+    pub fn resolve(&self, name: Option<&str>) -> Result<Server> {
+        let env_token = std::env::var("CAST_TOKEN")
+            .ok()
+            .filter(|value| !value.is_empty());
+        if let Some(raw_url) = std::env::var("CAST_URL")
+            .ok()
+            .filter(|value| !value.is_empty())
+        {
+            let url = url::Url::parse(&raw_url).context("parsing CAST_URL")?;
+            ensure_transport(&url, false)?;
+            return Server::new(url, env_token);
+        }
+        let server = self.selected(name)?;
+        ensure_transport(&server.url, server.insecure_http)?;
+        let token = match env_token {
+            Some(token) => Some(token),
+            None => server.resolve_token()?,
+        };
+        let mut resolved = Server::new(server.url.clone(), token)?;
+        resolved.insecure_http = server.insecure_http;
+        Ok(resolved)
     }
 }
 
@@ -141,7 +169,29 @@ impl Server {
         if !url.path().ends_with('/') {
             url.set_path(&format!("{}/", url.path()));
         }
-        Ok(Self { url, token })
+        Ok(Self {
+            url,
+            token,
+            token_file: None,
+            insecure_http: false,
+        })
+    }
+
+    pub fn resolve_token(&self) -> Result<Option<String>> {
+        if let Some(token) = &self.token {
+            return Ok(Some(token.clone()));
+        }
+        let Some(path) = &self.token_file else {
+            return Ok(None);
+        };
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading token_file {}", path.display()))?;
+        let token = raw.trim_end_matches(['\r', '\n']).to_owned();
+        ensure!(
+            !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+            "token_file must contain nonempty printable ASCII without whitespace"
+        );
+        Ok(Some(token))
     }
 }
 
@@ -192,6 +242,19 @@ mod transport_tests {
         }
         assert_eq!(read_token(&b"secret-token\n"[..])?, "secret-token");
         assert!(read_token(&b"\n"[..]).is_err());
+
+        // Stored non-loopback HTTP server requires explicit insecure_http = true on resolve.
+        let mut cfg = Config {
+            default_server: Some("plain".into()),
+            ..Default::default()
+        };
+        cfg.servers.insert(
+            "plain".into(),
+            Server::new("http://ci.example.org/".parse()?, Some("tok".into()))?,
+        );
+        assert!(cfg.resolve(None).is_err());
+        cfg.servers.get_mut("plain").unwrap().insecure_http = true;
+        assert!(cfg.resolve(None)?.insecure_http);
         Ok(())
     }
 

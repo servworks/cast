@@ -60,9 +60,15 @@ pub(crate) async fn start(
         crate::server::token::Permission::Control,
     )
     .await?;
+    if owner == super::exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     let repository = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if repository.id == super::exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     let _source = tokio::time::timeout(
         crate::server::pipeline::SOURCE_WAIT,
         state.source_locks.lock(&repository.id),

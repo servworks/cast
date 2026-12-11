@@ -29,6 +29,9 @@ async fn badge(
     Query(options): Query<Options>,
 ) -> Result<Response, ApiError> {
     let name = name.strip_suffix(".svg").ok_or(ApiError::NotFound)?;
+    if owner == crate::server::api::exec::ADHOC_REPO_OWNER {
+        return Err(ApiError::NotFound);
+    }
     crate::server::core::api::validate_repo_component(&owner)
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
     crate::server::core::api::validate_repo_component(name)
@@ -36,6 +39,9 @@ async fn badge(
     let repository = database::find_repo(&state.db, &owner, name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if repository.id == crate::server::api::exec::ADHOC_REPO_ID {
+        return Err(ApiError::NotFound);
+    }
     let branch = options
         .branch
         .as_deref()

@@ -52,6 +52,19 @@ post-build = [] # argv arrays, executed after publishing
 # max-size = "2GiB"      # one artifact of a CI job
 # max-run-size = "10GiB" # all artifacts of one run
 
+[cas]
+# max-size = "50GiB"        # total BLAKE3 content-addressed blob cache budget
+# max-blob-size = "128MiB"  # single uploaded workspace file limit
+# max-upload-size = "256MiB" # compressed batch upload body limit on /api/v1/cas/upload
+
+[exec]
+# enabled = true               # accept remote ad-hoc runs via /api/v1/exec
+# max-concurrent = 4           # cap concurrent ad-hoc jobs across all users
+# priority = 10                # queue priority (lower than default CI runs at 0)
+# adhoc-age = "24h"            # retention for finished ad-hoc runs and worktrees
+# action-cache-age = "30d"     # retention for remote Action Cache entries
+# action-cache-max-size = "50GiB" # Action Cache disk budget
+
 [jobs.cast-step]
 # CI jobs run only on workers whose native system has a cast-step; cast's own
 # system uses the one installed next to cast. Build others from the same cast.

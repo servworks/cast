@@ -206,6 +206,7 @@ struct Active {
     cancellable: bool,
     group: Option<(String, String)>,
     worker: String,
+    adhoc: bool,
 }
 
 pub fn outputs_path(state: &AppState, run: &str, job: &str) -> PathBuf {
@@ -220,7 +221,7 @@ async fn read_outputs(state: &AppState, run: &str, job: &str) -> Result<BTreeMap
     }
 }
 
-async fn named_outputs(state: &AppState, row: &job::Model) -> Result<serde_json::Value> {
+pub(crate) async fn named_outputs(state: &AppState, row: &job::Model) -> Result<serde_json::Value> {
     let built = crate::server::scheduler::output_paths(&row.outputs);
     let evaluated = crate::server::database::entities::job_eval::Entity::find_by_id(&row.id)
         .one(&state.db)
@@ -495,23 +496,23 @@ async fn dispatch(
             let _ = entry.cancel.send(true);
         }
     }
-    let runs: Vec<String> = run::Entity::find()
+    let active_runs = run::Entity::find()
         .filter(run::Column::Status.eq("building"))
+        .order_by_desc(run::Column::Priority)
         .order_by_asc(run::Column::CreatedAt)
+        .order_by_asc(run::Column::Id)
         .all(&state.db)
-        .await?
-        .into_iter()
-        .map(|run| run.id)
-        .collect();
+        .await?;
+    let run_ids: Vec<String> = active_runs.iter().map(|run| run.id.clone()).collect();
     let queued = job::Entity::find()
         .filter(job::Column::Status.eq("queued"))
-        .filter(job::Column::RunId.is_in(runs.clone()))
+        .filter(job::Column::RunId.is_in(run_ids))
         .filter(job::Column::Attr.like(format!("{JOB}::%")))
         .order_by_asc(job::Column::Id)
         .all(&state.db)
         .await?;
-    let queued = rotate(&runs, queued, last.as_deref());
-    let mut plans = HashMap::<String, (Vec<JobSpec>, Vec<job::Model>)>::new();
+    let queued = rotate_prioritized(&active_runs, queued, last.as_deref());
+    let mut plans = HashMap::<String, (run::Model, Vec<JobSpec>, Vec<job::Model>)>::new();
     for target in queued {
         if active.len() >= state.config.build.max_concurrent {
             break;
@@ -522,16 +523,16 @@ async fn dispatch(
                 .one(&state.db)
                 .await?
                 .context("run removed")?;
-            let specs = RepoConfig::from_snapshot(parent.config)?
+            let specs = RepoConfig::from_snapshot(parent.config.clone())?
                 .jobs
                 .unwrap_or_default();
             let siblings = job::Entity::find()
                 .filter(job::Column::RunId.eq(&target.run_id))
                 .all(&state.db)
                 .await?;
-            plans.insert(target.run_id.clone(), (specs, siblings));
+            plans.insert(target.run_id.clone(), (parent, specs, siblings));
         }
-        let (specs, siblings) = &plans[&target.run_id];
+        let (parent, specs, siblings) = &plans[&target.run_id];
         let Some(spec) = specs.iter().find(|spec| spec.name == name) else {
             terminal(
                 state,
@@ -584,25 +585,90 @@ async fn dispatch(
             }
             _ => continue,
         }
-        let group = match &spec.concurrency {
-            Some(group) => {
-                let repository = run::Entity::find_by_id(&target.run_id)
-                    .one(&state.db)
-                    .await?
-                    .context("run removed")?
-                    .repo_id;
-                Some((repository, group.clone()))
-            }
-            None => None,
-        };
+        let group = spec
+            .concurrency
+            .as_ref()
+            .map(|group| (parent.repo_id.clone(), group.clone()));
         if group.is_some() && active.values().any(|entry| entry.group == group) {
             continue;
         }
-        let trusted_run = crate::server::rules::trusted(state, &target.run_id).await?;
+        let adhoc =
+            crate::server::database::entities::adhoc_run::Entity::find_by_id(&target.run_id)
+                .one(&state.db)
+                .await?;
+        let is_adhoc = adhoc.is_some() || parent.repo_id == crate::server::api::exec::ADHOC_REPO_ID;
+        if is_adhoc
+            && active.values().filter(|entry| entry.adhoc).count()
+                >= state.config.exec.max_concurrent
+        {
+            continue;
+        }
+        if spec.is_action_cacheable()
+            && !adhoc.as_ref().is_some_and(|row| row.no_cache)
+            && let Ok(action_key) = compute_job_action_key(state, parent, &environment, spec).await
+            && let Ok(Some(hit)) = crate::server::action_cache::lookup_and_materialize(
+                state,
+                &action_key,
+                &target.run_id,
+                &spec.name,
+            )
+            .await
+        {
+            let log_id = uuid::Uuid::new_v4().to_string();
+            let log_path = state.config.state.path.join("logs").join(&log_id);
+            if let Ok(capture) = state
+                .logs
+                .create(
+                    &log_id,
+                    log_path.clone(),
+                    state.config.log_cap_bytes()?.try_into()?,
+                )
+                .await
+            {
+                let _ = log::ActiveModel {
+                    id: Set(log_id.clone()),
+                    path: Set(log_path.to_string_lossy().into_owned()),
+                    size: Set(0),
+                    truncated: Set(false),
+                }
+                .insert(&state.db)
+                .await;
+                let _ = job::Entity::update_many()
+                    .col_expr(job::Column::LogId, Expr::value(log_id.clone()))
+                    .filter(job::Column::Id.eq(&target.id))
+                    .exec(&state.db)
+                    .await;
+                let _ = capture
+                    .append(
+                        format!(
+                            "[cast: action cache hit ({}, {} artifact(s))]\n",
+                            &hit.action_key[..12],
+                            hit.artifacts.len()
+                        )
+                        .into_bytes(),
+                    )
+                    .await;
+                let _ = crate::server::logs::finish(state, &log_id, &capture).await;
+            }
+            terminal(state, &target.id, "cached", None).await?;
+            crate::server::scheduler::finish_run(state, &target.run_id).await?;
+            continue;
+        }
+        let trusted_run = !is_adhoc && crate::server::rules::trusted(state, &target.run_id).await?;
         let avoid = (target.attempts > 0)
             .then_some(target.builder.as_deref())
             .flatten();
-        let binding = match select_worker(state, spec, trusted_run, active, probing, avoid).await? {
+        let binding = match select_worker(
+            state,
+            spec,
+            trusted_run,
+            is_adhoc,
+            active,
+            probing,
+            avoid,
+        )
+        .await?
+        {
             Selection::Found(binding) => *binding,
             Selection::Busy => continue,
             Selection::Missing(reason) => {
@@ -631,6 +697,7 @@ async fn dispatch(
                 cancellable: spec.cancel,
                 worker: binding.machine.name.clone(),
                 group,
+                adhoc: is_adhoc,
             },
         );
         let state = state.clone();
@@ -651,6 +718,31 @@ async fn dispatch(
         });
     }
     Ok(())
+}
+
+fn rotate_prioritized(
+    runs: &[run::Model],
+    queued: Vec<job::Model>,
+    last: Option<&str>,
+) -> Vec<job::Model> {
+    let mut tiers: Vec<i32> = runs.iter().map(|run| run.priority).collect();
+    tiers.sort_unstable_by(|a, b| b.cmp(a));
+    tiers.dedup();
+    let mut ordered = Vec::with_capacity(queued.len());
+    for tier in tiers {
+        let tier_runs: Vec<String> = runs
+            .iter()
+            .filter(|run| run.priority == tier)
+            .map(|run| run.id.clone())
+            .collect();
+        let tier_jobs: Vec<job::Model> = queued
+            .iter()
+            .filter(|job| tier_runs.contains(&job.run_id))
+            .cloned()
+            .collect();
+        ordered.extend(rotate(&tier_runs, tier_jobs, last));
+    }
+    ordered
 }
 
 /// Orders queued jobs round-robin across runs, oldest run first, starting with the
@@ -693,7 +785,7 @@ fn outcome(siblings: &[job::Model], need: &str) -> Option<bool> {
     if let Some(row) = siblings.iter().find(|row| row.attr == job) {
         return match row.status.as_str() {
             "queued" | "building" => None,
-            status => Some(matches!(status, "succeeded" | "unneeded")),
+            status => Some(matches!(status, "succeeded" | "cached" | "unneeded")),
         };
     }
     let prefix = format!("{need}::");
@@ -840,6 +932,25 @@ async fn cache_scopes(
     if spec.cache.is_none() {
         return Ok(("-".into(), "-".into()));
     }
+    if let Some(adhoc) =
+        crate::server::database::entities::adhoc_run::Entity::find_by_id(&parent.id)
+            .one(&state.db)
+            .await?
+    {
+        let own = cache_scope(&format!("user:{}", adhoc.owner_sub), &adhoc.project_key);
+        let fallback = if let Some(hint_id) = &adhoc.repo_hint_id {
+            match crate::server::database::entities::repo::Entity::find_by_id(hint_id)
+                .one(&state.db)
+                .await?
+            {
+                Some(repo) => cache_scope(&repo.id, &repo.default_branch),
+                None => "-".into(),
+            }
+        } else {
+            "-".into()
+        };
+        return Ok((own, fallback));
+    }
     let repository = crate::server::database::entities::repo::Entity::find_by_id(&parent.repo_id)
         .one(&state.db)
         .await?
@@ -853,6 +964,42 @@ async fn cache_scopes(
         own,
         cache_scope(&parent.repo_id, &repository.default_branch),
     ))
+}
+
+async fn compute_job_action_key(
+    state: &AppState,
+    parent: &run::Model,
+    environment: &job::Model,
+    spec: &JobSpec,
+) -> Result<String> {
+    let adhoc = crate::server::database::entities::adhoc_run::Entity::find_by_id(&parent.id)
+        .one(&state.db)
+        .await?;
+    let tenant = if let Some(adhoc) = &adhoc {
+        format!("adhoc:{}", adhoc.owner_sub)
+    } else {
+        let trusted = crate::server::rules::trusted(state, &parent.id).await?;
+        format!("repo:{}:trusted={trusted}", parent.repo_id)
+    };
+    let manifest = crate::server::cas::load_run_manifest(&state.config.state.path, &parent.id)?;
+    let env_path = environment_path(environment)?;
+    let mut needs_outputs = BTreeMap::new();
+    for need in &spec.needs {
+        needs_outputs.insert(need.clone(), read_outputs(state, &parent.id, need).await?);
+    }
+    let (recipes, _) = recipe_outputs(state, parent, spec).await?;
+    let run_context = crate::server::pipeline::recipe_plan::stored_context(state, &parent.id)
+        .await?
+        .unwrap_or_default();
+    crate::server::action_cache::compute_key(
+        &tenant,
+        &env_path,
+        spec,
+        &manifest,
+        &needs_outputs,
+        &recipes,
+        &run_context,
+    )
 }
 
 #[derive(Debug)]
@@ -1081,11 +1228,13 @@ async fn select_worker(
     state: &AppState,
     spec: &JobSpec,
     trusted_run: bool,
+    is_adhoc: bool,
     active: &HashMap<String, Active>,
     probing: &Probing,
     avoid: Option<&str>,
 ) -> Result<Selection> {
-    if !trusted_run && !spec.secrets.is_empty() {
+    let needs_server_secrets = !is_adhoc && !spec.secrets.is_empty();
+    if !trusted_run && needs_server_secrets {
         return Ok(Selection::Missing(
             "secrets are never granted to untrusted changes".into(),
         ));
@@ -1109,7 +1258,7 @@ async fn select_worker(
             .as_ref()
             .and_then(|policy| serde_json::from_value(policy.labels.clone()).ok())
             .unwrap_or_default();
-        if (!spec.secrets.is_empty() && !trusted_worker)
+        if (needs_server_secrets && !trusted_worker)
             || (!trusted_run && trusted_worker)
             || !spec
                 .worker_labels()
@@ -1285,10 +1434,160 @@ async fn handshake(
     Ok(())
 }
 
+struct KillOnDrop(Option<std::process::Child>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct StreamChunkWriter {
+    tx: tokio::sync::mpsc::Sender<Result<Vec<u8>>>,
+    buf: Vec<u8>,
+    chunk_size: usize,
+}
+
+impl StreamChunkWriter {
+    fn new(tx: tokio::sync::mpsc::Sender<Result<Vec<u8>>>, chunk_size: usize) -> Self {
+        Self {
+            tx,
+            buf: Vec::with_capacity(chunk_size),
+            chunk_size,
+        }
+    }
+
+    fn flush_buf(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(self.chunk_size));
+        self.tx
+            .blocking_send(Ok(chunk))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver closed"))
+    }
+}
+
+impl std::io::Write for StreamChunkWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            let space = self.chunk_size.saturating_sub(self.buf.len());
+            if space == 0 {
+                self.flush_buf()?;
+                continue;
+            }
+            let take = remaining.len().min(space);
+            self.buf.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.buf.len() >= self.chunk_size {
+                self.flush_buf()?;
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_buf()
+    }
+}
+
+async fn archive_filtered(
+    input: &mut tokio::process::ChildStdin,
+    mirror: &std::path::Path,
+    commit: &str,
+    kind: Frame,
+    patterns: &[String],
+) -> Result<()> {
+    let mirror = mirror.to_path_buf();
+    let commit = commit.to_owned();
+    let patterns = patterns.to_vec();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>>>(4);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let run = || -> Result<()> {
+            let compiled: Vec<glob::Pattern> = patterns
+                .iter()
+                .map(|p| glob::Pattern::new(p).with_context(|| format!("invalid glob {p:?}")))
+                .collect::<Result<_>>()?;
+            let opts = glob::MatchOptions {
+                case_sensitive: true,
+                require_literal_separator: false,
+                require_literal_leading_dot: false,
+            };
+            let child = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&mirror)
+                .args(["archive", "--format=tar", &commit])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let mut guard = KillOnDrop(Some(child));
+            let stdout = guard
+                .0
+                .as_mut()
+                .expect("git child")
+                .stdout
+                .take()
+                .context("git archive stdout")?;
+            let mut reader = tar::Archive::new(stdout);
+            let mut builder = tar::Builder::new(StreamChunkWriter::new(tx.clone(), SOURCE_CHUNK));
+            for entry in reader.entries()? {
+                let mut entry = entry?;
+                let rel = entry.path()?.into_owned();
+                let rel_str = rel.to_string_lossy();
+                if !compiled.iter().any(|p| p.matches_with(&rel_str, opts)) {
+                    continue;
+                }
+                let entry_type = entry.header().entry_type();
+                if entry_type.is_file() {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_size(entry.size());
+                    header.set_mode(entry.header().mode().unwrap_or(0o644));
+                    header.set_mtime(0);
+                    header.set_uid(0);
+                    header.set_gid(0);
+                    header.set_cksum();
+                    builder.append_data(&mut header, &rel, &mut entry)?;
+                } else if entry_type.is_symlink()
+                    && let Some(link) = entry.link_name()?
+                {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    header.set_size(0);
+                    header.set_mode(0o777);
+                    header.set_mtime(0);
+                    header.set_uid(0);
+                    header.set_gid(0);
+                    builder.append_link(&mut header, &rel, link)?;
+                }
+            }
+            builder.finish()?;
+            let mut writer = builder.into_inner()?;
+            writer.flush()?;
+            let mut child = guard.0.take().expect("git child");
+            ensure!(child.wait()?.success(), "git archive of {commit} failed");
+            Ok(())
+        };
+        if let Err(err) = run() {
+            let _ = tx.blocking_send(Err(err));
+        }
+    });
+    while let Some(chunk) = rx.recv().await {
+        let piece = chunk?;
+        job_protocol::write(input, &kind, &piece).await?;
+    }
+    job_protocol::write(input, &kind, b"").await
+}
+
 async fn session(
     state: &AppState,
     target: &job::Model,
-    environment: &job::Model,
+    environment_row: &job::Model,
     binding: crate::server::workers::VerifiedBuilder,
     capture: &Arc<LiveLog>,
     mut cancelled: watch::Receiver<bool>,
@@ -1305,15 +1604,19 @@ async fn session(
         .into_iter()
         .find(|job| job.name == name)
         .with_context(|| format!("job {name} is absent from the run plan"))?;
-    let environment = environment_path(environment)?;
+    let environment = environment_path(environment_row)?;
     let step = step_path(state, &spec.system)?;
     let event = crate::server::rules::event(state, &parent.id).await?;
-    let trusted_run = event.as_ref().is_none_or(|event| event.trusted());
+    let adhoc = crate::server::database::entities::adhoc_run::Entity::find_by_id(&parent.id)
+        .one(&state.db)
+        .await?;
+    let is_adhoc = adhoc.is_some() || parent.repo_id == crate::server::api::exec::ADHOC_REPO_ID;
+    let trusted_run = !is_adhoc && event.as_ref().is_none_or(|event| event.trusted());
     ensure!(
-        trusted_run || spec.secrets.is_empty(),
+        trusted_run || is_adhoc || spec.secrets.is_empty(),
         "secrets are never granted to untrusted changes"
     );
-    let base = if trusted_run || !spec.function {
+    let base = if trusted_run || is_adhoc || !spec.function {
         None
     } else {
         Some(
@@ -1323,7 +1626,24 @@ async fn session(
                 .context("an untrusted change has no base commit")?,
         )
     };
-    let secrets = crate::server::secrets::grant(state, &parent, &spec.secrets, true).await?;
+    let secrets = if is_adhoc {
+        let provided = state
+            .ephemeral_secrets
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&parent.id).cloned())
+            .unwrap_or_default();
+        let mut granted = BTreeMap::new();
+        for key in &spec.secrets {
+            let value = provided
+                .get(key)
+                .with_context(|| format!("ad-hoc job {} requires --secret {key}=...", spec.name))?;
+            granted.insert(key.clone(), value.clone());
+        }
+        granted
+    } else {
+        crate::server::secrets::grant(state, &parent, &spec.secrets, true).await?
+    };
     let mut masker = crate::server::secrets::Masker::new(&secrets);
     let key = crate::server::builders::prepare_key(state)
         .await?
@@ -1428,9 +1748,40 @@ async fn session(
         if let Some(lua) = &lua {
             job_protocol::write(&mut input, &Frame::Context, lua).await?;
         }
-        archive(&mut input, &mirror, &parent.commit, Frame::Source).await?;
-        if let Some(base) = &base {
-            archive(&mut input, &mirror, base, Frame::Base).await?;
+        if is_adhoc {
+            let manifest =
+                crate::server::cas::load_run_manifest(&state.config.state.path, &parent.id)?;
+            let manifest = if spec.is_action_cacheable() && !spec.inputs.is_empty() {
+                manifest.filter_inputs(&spec.inputs)?
+            } else {
+                manifest
+            };
+            let mut rx = crate::server::cas::stream_source_tar(
+                state.config.state.path.clone(),
+                manifest,
+                SOURCE_CHUNK,
+            );
+            while let Some(chunk) = rx.recv().await {
+                let piece = chunk?;
+                job_protocol::write(&mut input, &Frame::Source, &piece).await?;
+            }
+            job_protocol::write(&mut input, &Frame::Source, b"").await?;
+        } else {
+            if spec.is_action_cacheable() && !spec.inputs.is_empty() {
+                archive_filtered(
+                    &mut input,
+                    &mirror,
+                    &parent.commit,
+                    Frame::Source,
+                    &spec.inputs,
+                )
+                .await?;
+            } else {
+                archive(&mut input, &mirror, &parent.commit, Frame::Source).await?;
+            }
+            if let Some(base) = &base {
+                archive(&mut input, &mirror, base, Frame::Base).await?;
+            }
         }
         let mut chunk = vec![0; SOURCE_CHUNK];
         for (_, path) in &inputs {
@@ -1531,6 +1882,33 @@ async fn session(
         tokio::fs::write(&path, serde_json::to_vec(&outputs)?).await?;
     }
     if matches!(result, Ok(Some(0))) {
+        if spec.is_action_cacheable()
+            && !adhoc.as_ref().is_some_and(|row| row.no_cache)
+            && let Ok(action_key) =
+                compute_job_action_key(state, &parent, environment_row, &spec).await
+            && let Err(error) = crate::server::action_cache::record(
+                state,
+                &action_key,
+                &environment,
+                &spec.system,
+                &parent.id,
+                &spec.name,
+                &outputs,
+            )
+            .await
+        {
+            tracing::warn!(%error, "recording action cache entry");
+        }
+        if spec.publish.is_some()
+            && adhoc.is_none()
+            && let Err(error) =
+                crate::server::publishing::publish_job_artifacts(state, &parent, &spec).await
+        {
+            let _ = capture
+                .append(format!("\n[cast: bank artifact publish failed: {error:#}]\n").into_bytes())
+                .await;
+            return Err(error);
+        }
         for (event, data) in emits {
             let mut fields = serde_json::Map::new();
             fields.insert("job".into(), serde_json::json!(spec.name));
@@ -1604,6 +1982,7 @@ mod tests {
     fn spec(needs: &[&str], when: crate::server::core::jobs::When) -> JobSpec {
         JobSpec {
             name: "dependent".into(),
+            desc: None,
             run: "true".into(),
             shell: None,
             packages: Vec::new(),
@@ -1612,6 +1991,8 @@ mod tests {
             needs: needs.iter().map(|need| (*need).to_owned()).collect(),
             when,
             optional: false,
+            inputs: Vec::new(),
+            cacheable: None,
             artifacts: Vec::new(),
             secrets: Vec::new(),
             function: false,
@@ -1622,6 +2003,7 @@ mod tests {
             features: Vec::new(),
             network: true,
             resources: None,
+            publish: None,
         }
     }
 
@@ -1653,6 +2035,15 @@ mod tests {
             readiness(&spec(&["build", "static"], When::Success), &passed),
             Readiness::Run
         );
+        let cached_job = [row("@job::build", "cached")];
+        assert_eq!(
+            readiness(&spec(&["build"], When::Success), &cached_job),
+            Readiness::Run
+        );
+        assert!(matches!(
+            readiness(&spec(&["build"], When::Failure), &cached_job),
+            Readiness::Skip("unneeded", _)
+        ));
         let failed = [
             row("@job::build", "failed"),
             row("static::pkg", "succeeded"),
@@ -1679,5 +2070,173 @@ mod tests {
             Readiness::Skip("skipped", _)
         ));
         assert_eq!(readiness(&spec(&[], When::Success), &[]), Readiness::Run);
+    }
+
+    #[tokio::test]
+    async fn adhoc_runs_are_untrusted_and_never_select_trusted_workers() -> Result<()> {
+        use crate::server::core::{
+            builder::Builder,
+            worker::{ExecutionMode, ProbeRequest, WorkerProfile},
+        };
+        use crate::server::database::entities::{adhoc_run, repo, worker_jobs, worker_policy};
+        use sea_orm::IntoActiveModel;
+
+        let dir = tempfile::tempdir()?;
+        let mut config = crate::server::config::Config::default();
+        config.state.path = dir.path().join("state");
+        config.build.gc_roots = dir.path().join("roots");
+        config.build.ssh_key_runtime_dir = dir.path().join("ssh");
+        config.build.ssh_key_file = Some(dir.path().join("key"));
+        config.build.probe_expression = Some(dir.path().join("probe.nix"));
+        std::fs::write(dir.path().join("key"), "fixture credential")?;
+        config.database.url = "sqlite::memory:".into();
+        let state = AppState::new(config).await?;
+
+        repo::ActiveModel {
+            id: Set(crate::server::api::exec::ADHOC_REPO_ID.into()),
+            url: Set("adhoc://local".into()),
+            owner: Set(crate::server::api::exec::ADHOC_REPO_OWNER.into()),
+            name: Set(crate::server::api::exec::ADHOC_REPO_NAME.into()),
+            default_branch: Set("adhoc".into()),
+            enabled: Set(false),
+            poll_interval: Set(0),
+            credentials_ref: Set(None),
+            added_by: Set("system".into()),
+            created_at: Set(0),
+        }
+        .insert(&state.db)
+        .await?;
+        run::ActiveModel {
+            id: Set("adhoc-untrusted".into()),
+            repo_id: Set(crate::server::api::exec::ADHOC_REPO_ID.into()),
+            branch: Set("adhoc/adhoc-untrusted".into()),
+            commit: Set("a".repeat(40)),
+            tree_hash: Set(None),
+            status: Set("building".into()),
+            priority: Set(10),
+            created_at: Set(0),
+            started_at: Set(None),
+            finished_at: Set(None),
+            eval_log_id: Set(None),
+            config: Set(serde_json::json!({})),
+            error: Set(None),
+        }
+        .insert(&state.db)
+        .await?;
+        adhoc_run::ActiveModel {
+            id: Set("adhoc-untrusted".into()),
+            owner_sub: Set("alice".into()),
+            project_key: Set("demo".into()),
+            repo_hint_id: Set(None),
+            targets_json: Set(r#"{"targets":["build"],"only":false}"#.into()),
+            manifest_hash: Set("a".repeat(64)),
+            system_override: Set(None),
+            no_cache: Set(false),
+            expires_at: Set(database::now() + 3_600_000),
+        }
+        .insert(&state.db)
+        .await?;
+
+        assert!(!crate::server::rules::trusted(&state, "adhoc-untrusted").await?);
+
+        const HOST_KEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let add_verified_worker =
+            |state: AppState, name: &'static str, addr: &'static str, trusted: bool| async move {
+                let machine: Builder = serde_json::from_value(serde_json::json!({
+                    "name": name,
+                    "address": addr,
+                    "systems": ["x86_64-linux"],
+                    "host_key": HOST_KEY,
+                    "enabled": true,
+                }))?;
+                crate::server::builders::save(&state, machine).await?;
+                let row = crate::server::workers::enqueue(
+                    &state,
+                    name,
+                    ProbeRequest {
+                        system: "x86_64-linux".into(),
+                        native_system: "x86_64-linux".into(),
+                        mode: ExecutionMode::Native,
+                    },
+                )
+                .await?;
+                let mut profile: WorkerProfile = serde_json::from_value(serde_json::json!({
+                    "protocol": "cast-worker-v2",
+                    "policy": "local-only",
+                    "package_system": "x86_64-linux",
+                    "nix_version": "2.31.4",
+                    "cores": 1,
+                    "max_jobs": 2,
+                    "profile_id": ""
+                }))?;
+                profile.profile_id = profile.identity()?;
+                let proof = serde_json::json!({
+                    "probe_schema": 4,
+                    "execution_verified": true,
+                    "report": {
+                        "schema_version": 1,
+                        "nonce": row.generation,
+                        "system": "x86_64-linux",
+                        "bash_hosttype": "x86_64",
+                        "build_cores": 1
+                    },
+                    "profile": profile
+                });
+                let builder_id = row.builder_id.clone();
+                let mut active = row.into_active_model();
+                active.status = Set("verified".into());
+                active.verified_at = Set(Some(1));
+                active.proof = Set(proof);
+                active.update(&state.db).await?;
+                worker_policy::ActiveModel {
+                    id: Set(builder_id.clone()),
+                    trusted: Set(trusted),
+                    labels: Set(serde_json::json!([])),
+                }
+                .insert(&state.db)
+                .await?;
+                worker_jobs::ActiveModel {
+                    id: Set(builder_id),
+                    slots: Set(4),
+                    probe: Set(Some(serde_json::json!({"ok": true, "at": database::now()}))),
+                }
+                .insert(&state.db)
+                .await?;
+                Ok::<_, anyhow::Error>(())
+            };
+
+        add_verified_worker(state.clone(), "trusted-w", "10.0.0.1", true).await?;
+
+        let mut job_spec = spec(&[], crate::server::core::jobs::When::Success);
+        job_spec.system = "x86_64-linux".into();
+        job_spec.secrets = vec!["USER_SECRET".into()];
+        let active = HashMap::new();
+        let probing = Probing::default();
+
+        // Ad-hoc job must NOT select the trusted worker.
+        let sel = select_worker(&state, &job_spec, false, true, &active, &probing, None).await?;
+        assert!(matches!(sel, Selection::Missing(_)));
+
+        // Non-adhoc untrusted job with secrets must always be rejected.
+        let sel = select_worker(&state, &job_spec, false, false, &active, &probing, None).await?;
+        assert!(
+            matches!(sel, Selection::Missing(msg) if msg.contains("secrets are never granted"))
+        );
+
+        // Adding an untrusted worker allows the ad-hoc job with ephemeral secrets to be selected.
+        add_verified_worker(state.clone(), "untrusted-w", "10.0.0.2", false).await?;
+        let sel = select_worker(&state, &job_spec, false, true, &active, &probing, None).await?;
+        match sel {
+            Selection::Found(b) => assert_eq!(b.machine.name, "untrusted-w"),
+            Selection::Missing(msg) => {
+                assert!(
+                    msg.contains("installed from the Nix store"),
+                    "unexpected missing reason: {msg}"
+                );
+            }
+            Selection::Busy => panic!("unexpected Busy"),
+        }
+        Ok(())
     }
 }

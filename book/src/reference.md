@@ -17,7 +17,9 @@ cast repo add URL [--owner OWNER] [--name NAME] [--branch main]
 cast repo list|enable OWNER/NAME|disable OWNER/NAME|remove OWNER/NAME
 cast repo run OWNER/NAME [--input NAME=VALUE]...
 cast repo caches OWNER/NAME [CACHE...]
-cast exec JOB [--event push|tag|manual|schedule] [--tag TAG]
+cast exec [TARGET...] [--list] [--json] [--remote | --local]
+  [--repo OWNER/NAME] [--system SYSTEM] [--extract DIR] [--out DIR] [--out-link PATH]
+  [--no-cache] [--watch] [--event push|tag|manual|schedule] [--tag TAG]
   [--input NAME=VALUE]... [--secret NAME=VALUE|NAME=@FILE]... [--only] [--no-sandbox]
 cast secret set NAME [--repo OWNER/NAME] [--ref PATTERN]...   (value on stdin)
 cast secret list|rm NAME [--repo OWNER/NAME]
@@ -44,7 +46,7 @@ cast builder add NAME --address HOST[:PORT] [--user nix-ssh] [--jobs 4]
 cast system list
 cast system set SYSTEM BUILDER
 cast admin -f CONFIG make-token --sub SUBJECT [--validity 1y] [--name NAME]
-  [--read PATTERN] [--control PATTERN] [--admin PATTERN]
+  [--read PATTERN] [--control PATTERN] [--exec PATTERN] [--admin PATTERN]
 cast admin -f CONFIG integration add NAME --repos PATTERN... [--scope trigger,feed,register]
 cast admin -f CONFIG secret set NAME [--repo OWNER/NAME] [--ref PATTERN]... < VALUE
 cast admin -f CONFIG secret list [--repo OWNER/NAME]
@@ -106,6 +108,10 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/jobs/{id}/log/stream`, `/runs/{id}/log/stream` | GET SSE build/evaluation logs |
 | `/jobs/{id}/artifacts` | GET a CI job's artifacts: `name`, `size`, `files` and `nix_linked` paths |
 | `/jobs/{id}/artifacts/{name}` | GET one artifact as a tar archive |
+| `/jobs/{id}/nar` | GET a Nix recipe job's outputs as a zstd-compressed `tar` or `nar` (`?format=tar\|nar&output=out`) |
+| `/cas/missing` | POST a list of BLAKE3 hashes; returns which blobs the CAS does not yet store (`exec`) |
+| `/cas/upload` | POST a zstd-framed batch of raw blobs into the CAS (`exec`) |
+| `/exec` | POST a workspace `TreeManifest` and target list to trigger a remote ad-hoc run (`exec`) |
 | `/repos/{owner}/{name}/dispatch` | POST start a default-branch run with `cast.input` values (control) |
 | `/repos/{owner}/{name}/triggers` | POST a push or tag hint from an [integration](integrations.md) (control) |
 | `/repos/{owner}/{name}/caches` | GET, PUT the caches a repository may publish to (default: `publish.default-cache`); DELETE resets to the default (admin) |

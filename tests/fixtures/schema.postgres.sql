@@ -1,3 +1,23 @@
+column action_cache.artifact_dir character varying NO 
+column action_cache.artifacts_json character varying NO 
+column action_cache.created_at bigint NO 
+column action_cache.env_path character varying NO 
+column action_cache.id character varying NO 
+column action_cache.job_name character varying NO 
+column action_cache.last_hit_at bigint NO 
+column action_cache.outputs_json character varying NO 
+column action_cache.status character varying NO 
+column action_cache.system character varying NO 
+column action_cache.total_bytes bigint NO 
+column adhoc_run.expires_at bigint NO 
+column adhoc_run.id character varying NO 
+column adhoc_run.manifest_hash character varying NO 
+column adhoc_run.no_cache boolean NO 
+column adhoc_run.owner_sub character varying NO 
+column adhoc_run.project_key character varying NO 
+column adhoc_run.repo_hint_id character varying YES 
+column adhoc_run.system_override character varying YES 
+column adhoc_run.targets_json character varying NO 
 column build_attempt.dispatch json NO 
 column build_attempt.error character varying YES 
 column build_attempt.finished_at bigint YES 
@@ -29,6 +49,10 @@ column builder.last_error character varying YES
 column builder.name character varying NO 
 column builder.speed integer NO 
 column builder.user character varying NO 
+column cas_blob.created_at bigint NO 
+column cas_blob.id character varying NO 
+column cas_blob.last_used_at bigint NO 
+column cas_blob.size bigint NO 
 column feed.created_at bigint NO 
 column feed.data json NO 
 column feed.kind character varying NO 
@@ -130,6 +154,7 @@ column run.error character varying YES
 column run.eval_log_id character varying YES 
 column run.finished_at bigint YES 
 column run.id character varying NO 
+column run.priority integer NO 0
 column run.repo_id character varying NO 
 column run.started_at bigint YES 
 column run.status character varying NO 
@@ -156,6 +181,14 @@ column secret.refs json NO
 column secret.repo_id character varying YES 
 column setting.id character varying NO 
 column setting.value character varying NO 
+column ssh_key.admin boolean NO 
+column ssh_key.created_at bigint NO 
+column ssh_key.fingerprint character varying NO 
+column ssh_key.id character varying NO 
+column ssh_key.name character varying NO 
+column ssh_key.permissions_json character varying NO 
+column ssh_key.public_key character varying NO 
+column ssh_key.subject character varying NO 
 column system_map.builder_name character varying NO 
 column system_map.id character varying NO 
 column system_map.system character varying NO 
@@ -202,11 +235,15 @@ column worker_jobs.slots integer NO
 column worker_policy.id character varying NO 
 column worker_policy.labels json NO 
 column worker_policy.trusted boolean NO 
+constraint action_cache.action_cache_pkey PRIMARY KEY (id)
+constraint adhoc_run.adhoc_run_fk FOREIGN KEY (id) REFERENCES run(id) ON DELETE CASCADE
+constraint adhoc_run.adhoc_run_pkey PRIMARY KEY (id)
 constraint build_attempt.build_attempt_job_id_fkey FOREIGN KEY (job_id) REFERENCES job(id) ON DELETE CASCADE
 constraint build_attempt.build_attempt_pkey PRIMARY KEY (id)
 constraint build_observation.build_observation_attempt_id_fkey FOREIGN KEY (attempt_id) REFERENCES build_attempt(id) ON DELETE CASCADE
 constraint build_observation.build_observation_pkey PRIMARY KEY (id)
 constraint builder.builder_pkey PRIMARY KEY (id)
+constraint cas_blob.cas_blob_pkey PRIMARY KEY (id)
 constraint feed.feed_pkey PRIMARY KEY (seq)
 constraint feed.feed_repo_id_fkey FOREIGN KEY (repo_id) REFERENCES repo(id) ON DELETE CASCADE
 constraint job.job_log_fk FOREIGN KEY (log_id) REFERENCES log(id) ON DELETE SET NULL
@@ -252,6 +289,7 @@ constraint run_policy.run_policy_pkey PRIMARY KEY (id)
 constraint secret.secret_pkey PRIMARY KEY (id)
 constraint secret.secret_repo_id_fkey FOREIGN KEY (repo_id) REFERENCES repo(id) ON DELETE CASCADE
 constraint setting.setting_pkey PRIMARY KEY (id)
+constraint ssh_key.ssh_key_pkey PRIMARY KEY (id)
 constraint system_map.system_builder_fk FOREIGN KEY (builder_name) REFERENCES builder(name) ON UPDATE CASCADE ON DELETE CASCADE
 constraint system_map.system_map_pkey PRIMARY KEY (id)
 constraint token.token_pkey PRIMARY KEY (id)
@@ -263,12 +301,19 @@ constraint worker_jobs.worker_jobs_id_fkey FOREIGN KEY (id) REFERENCES builder(i
 constraint worker_jobs.worker_jobs_pkey PRIMARY KEY (id)
 constraint worker_policy.worker_policy_id_fkey FOREIGN KEY (id) REFERENCES builder(id) ON DELETE CASCADE
 constraint worker_policy.worker_policy_pkey PRIMARY KEY (id)
+index action_cache_lru CREATE INDEX action_cache_lru ON action_cache USING btree (last_hit_at)
+index action_cache_pkey CREATE UNIQUE INDEX action_cache_pkey ON action_cache USING btree (id)
+index adhoc_run_expiry CREATE INDEX adhoc_run_expiry ON adhoc_run USING btree (expires_at)
+index adhoc_run_owner CREATE INDEX adhoc_run_owner ON adhoc_run USING btree (owner_sub)
+index adhoc_run_pkey CREATE UNIQUE INDEX adhoc_run_pkey ON adhoc_run USING btree (id)
 index attempt_job_lookup CREATE INDEX attempt_job_lookup ON build_attempt USING btree (job_id)
 index build_attempt_pkey CREATE UNIQUE INDEX build_attempt_pkey ON build_attempt USING btree (id)
 index build_observation_pkey CREATE UNIQUE INDEX build_observation_pkey ON build_observation USING btree (id)
 index builder_name_unique CREATE UNIQUE INDEX builder_name_unique ON builder USING btree (name)
 index builder_pkey CREATE UNIQUE INDEX builder_pkey ON builder USING btree (id)
 index capability_builder_system_unique CREATE UNIQUE INDEX capability_builder_system_unique ON worker_capability USING btree (builder_id, system)
+index cas_blob_lru CREATE INDEX cas_blob_lru ON cas_blob USING btree (last_used_at)
+index cas_blob_pkey CREATE UNIQUE INDEX cas_blob_pkey ON cas_blob USING btree (id)
 index feed_created_lookup CREATE INDEX feed_created_lookup ON feed USING btree (created_at)
 index feed_pkey CREATE UNIQUE INDEX feed_pkey ON feed USING btree (seq)
 index hook_delivery_pkey CREATE UNIQUE INDEX hook_delivery_pkey ON trigger_delivery USING btree (id)
@@ -309,10 +354,14 @@ index run_lock_pkey CREATE UNIQUE INDEX run_lock_pkey ON run_lock USING btree (i
 index run_manifest_pkey CREATE UNIQUE INDEX run_manifest_pkey ON run_manifest USING btree (id)
 index run_pkey CREATE UNIQUE INDEX run_pkey ON run USING btree (id)
 index run_policy_pkey CREATE UNIQUE INDEX run_policy_pkey ON run_policy USING btree (id)
+index run_queue_priority CREATE INDEX run_queue_priority ON run USING btree (status, priority, created_at)
 index run_status_lookup CREATE INDEX run_status_lookup ON run USING btree (status)
 index run_tree_lookup CREATE INDEX run_tree_lookup ON run USING btree (repo_id, tree_hash)
 index secret_pkey CREATE UNIQUE INDEX secret_pkey ON secret USING btree (id)
 index setting_pkey CREATE UNIQUE INDEX setting_pkey ON setting USING btree (id)
+index ssh_key_fingerprint_unique CREATE UNIQUE INDEX ssh_key_fingerprint_unique ON ssh_key USING btree (fingerprint)
+index ssh_key_pkey CREATE UNIQUE INDEX ssh_key_pkey ON ssh_key USING btree (id)
+index ssh_key_subject_lookup CREATE INDEX ssh_key_subject_lookup ON ssh_key USING btree (subject)
 index system_map_pkey CREATE UNIQUE INDEX system_map_pkey ON system_map USING btree (id)
 index system_unique CREATE UNIQUE INDEX system_unique ON system_map USING btree (system)
 index token_pkey CREATE UNIQUE INDEX token_pkey ON token USING btree (id)

@@ -26,7 +26,7 @@ entity!(repo, "repo", {
 });
 entity!(run, "run", {
     repo_id: String, branch: String, commit: String, tree_hash: Option<String>,
-    status: String, created_at: i64, started_at: Option<i64>, finished_at: Option<i64>,
+    status: String, priority: i32, created_at: i64, started_at: Option<i64>, finished_at: Option<i64>,
     eval_log_id: Option<String>, config: Json, error: Option<String>,
 });
 entity!(job, "job", {
@@ -103,6 +103,23 @@ entity!(secret, "secret", {
 entity!(worker_policy, "worker_policy", { trusted: bool, labels: Json });
 entity!(run_context, "run_context", { context: Json });
 entity!(worker_jobs, "worker_jobs", { slots: i32, probe: Option<Json> });
+entity!(ssh_key, "ssh_key", {
+    subject: String, name: String, public_key: String, fingerprint: String,
+    permissions_json: String, admin: bool, created_at: i64,
+});
+entity!(cas_blob, "cas_blob", {
+    size: i64, created_at: i64, last_used_at: i64,
+});
+entity!(adhoc_run, "adhoc_run", {
+    owner_sub: String, project_key: String, repo_hint_id: Option<String>,
+    targets_json: String, manifest_hash: String, system_override: Option<String>,
+    no_cache: bool, expires_at: i64,
+});
+entity!(action_cache, "action_cache", {
+    env_path: String, system: String, job_name: String, status: String,
+    outputs_json: String, artifacts_json: String, artifact_dir: String,
+    total_bytes: i64, created_at: i64, last_hit_at: i64,
+});
 
 pub mod feed {
     use sea_orm::entity::prelude::*;
