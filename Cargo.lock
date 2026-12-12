@@ -349,7 +349,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cast"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2191,6 +2191,7 @@ dependencies = [
 [[package]]
 name = "oath"
 version = "0.3.0"
+source = "git+https://github.com/servworks/gate.git?tag=v0.3.0#fa43ad389b2e5b1fcc036eef173cf788e4887a20"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

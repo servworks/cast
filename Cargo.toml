@@ -1,6 +1,6 @@
 [package]
 name = "cast"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -32,7 +32,7 @@ humantime-serde = "1"
 indexmap = { version = "2", features = ["serde"] }
 luna = { git = "https://github.com/onix-os/luna", rev = "8b370fc7975cc9a3fbf18c07d9250d63aa2bbca6", default-features = false }
 nix = { version = "0.29", features = ["signal", "process", "fs", "resource", "dir", "user"] }
-oath = { path = "../gate/oath", features = ["full"] }
+oath = { git = "https://github.com/servworks/gate.git", tag = "v0.3.0", features = ["full"] }
 openidconnect = { version = "4.1", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
 ring = "0.17"
