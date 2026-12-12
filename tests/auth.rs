@@ -222,7 +222,7 @@ async fn cookies_are_host_only_random_hashed_and_reused_until_expiry() -> Result
         let rows = web_session::Entity::find().all(&state.db).await?;
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
-        assert_eq!(row.id, format!("{:x}", Sha256::digest(raw.as_bytes())));
+        assert_eq!(row.id, hex::encode(Sha256::digest(raw.as_bytes())));
         assert_ne!(row.id, raw);
         assert_eq!(row.csrf, body["csrf"]);
         assert_ne!(row.csrf, raw);

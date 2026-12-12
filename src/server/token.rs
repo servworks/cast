@@ -10,7 +10,7 @@ use fips204::{
     traits::{SerDes, Signer},
 };
 use glob::{MatchOptions, Pattern};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use oath::token::TokenVerifier;
 use serde::Deserialize;
 use sha2::Sha256;

@@ -56,7 +56,7 @@ async fn promote_generation(
     {
         return Ok(());
     }
-    let key = format!("{}/{:x}", run.repo_id, Sha256::digest(job.attr.as_bytes()));
+    let key = format!("{}/{}", run.repo_id, hex::encode(Sha256::digest(job.attr.as_bytes())));
     if root_record::Entity::find_by_id(&key)
         .one(&state.db)
         .await?
@@ -367,7 +367,7 @@ mod tests {
             .gc_roots
             .join("latest")
             .join(&repository.id)
-            .join(format!("{:x}", Sha256::digest(job.attr.as_bytes())));
+            .join(hex::encode(Sha256::digest(job.attr.as_bytes())));
         assert_eq!(
             tokio::fs::read_link(directory.join("first-0")).await?,
             PathBuf::from(&first)

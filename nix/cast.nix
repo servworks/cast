@@ -10,11 +10,26 @@ let
   graceParts = builtins.match "([0-9]+)(s|m|min|h)" grace;
   graceSeconds = if graceParts == null then 0 else
     lib.toInt (builtins.elemAt graceParts 0) * { s = 1; m = 60; min = 60; h = 3600; }.${builtins.elemAt graceParts 1};
+  allowedHosts = cfg.settings.allowed-hosts or [ ];
+  healthHost = if allowedHosts != [ ] then builtins.head allowedHosts else "localhost";
   health = pkgs.writeShellScript "cast-health" ''
     exec ${pkgs.curl}/bin/curl --fail --silent --show-error \
       --retry 30 --retry-delay 1 --retry-connrefused \
-      --header ${lib.escapeShellArg "Host: ${builtins.head cfg.settings.allowed-hosts}"} \
+      --header ${lib.escapeShellArg "Host: ${healthHost}"} \
       ${lib.escapeShellArg cfg.healthCheckUrl}
+  '';
+  castAdminWrapper = pkgs.writeShellScriptBin "cast-admin" ''
+    io_flag="--pipe"
+    if [ -t 0 ] && [ -t 1 ]; then
+      io_flag="--pty"
+    fi
+    exec systemd-run \
+      "$io_flag" \
+      --quiet --wait --collect --service-type=exec \
+      -p User=cast -p Group=cast \
+      -p StateDirectory=cast -p WorkingDirectory=${lib.escapeShellArg state} \
+      ${lib.concatMapStringsSep " " (c: "-p LoadCredential=${lib.escapeShellArg c}") (lib.mapAttrsToList (n: p: "${n}:${p}") cfg.credentials)} \
+      -- ${cfg.package}/bin/cast -f ${configFile} admin "$@"
   '';
 in {
   options.services.cast = {
@@ -43,6 +58,11 @@ in {
       type = lib.types.enum [ "monolithic" ];
       default = "monolithic";
       description = "Daemon operating mode.";
+    };
+    logFormat = lib.mkOption {
+      type = lib.types.enum [ "pretty" "json" ];
+      default = "pretty";
+      description = "Structured log output format for cast (sets CAST_LOG_FORMAT).";
     };
     database.createLocally = lib.mkEnableOption "a local PostgreSQL database with peer authentication";
     healthCheckUrl = lib.mkOption {
@@ -90,8 +110,33 @@ in {
         message = "services.cast.settings.build.shutdown-grace must be a whole number of s, m, min or h, so the module can give systemd a longer stop timeout.";
       }
       {
+        assertion = allowedHosts != [ ];
+        message = "services.cast.settings.allowed-hosts must contain at least one hostname.";
+      }
+      {
         assertion = lib.all (path: lib.hasPrefix "/" path && !lib.hasPrefix "/nix/store/" path) (builtins.attrValues cfg.credentials);
         message = "cast credential source files must be absolute runtime paths outside the Nix store.";
+      }
+      {
+        assertion =
+          let
+            tokenCfg = cfg.settings.auth.token or { };
+            proxyCfg = cfg.settings.auth.proxy or { };
+            s3Cfg = cfg.settings.storage.s3 or { };
+            secretFiles = lib.filter (p: p != null) [
+              (tokenCfg.hs512-secret-file or null)
+              (tokenCfg.mldsa65-secret-file or null)
+              (tokenCfg.hs256-secret-file or null)
+              (tokenCfg.revocations-bearer-token-file or null)
+              (tokenCfg.revocation-webhook-secret-file or null)
+              (proxyCfg.proxy-secret-file or null)
+              (s3Cfg.access-key-file or null)
+              (s3Cfg.secret-key-file or null)
+              (s3Cfg.token-file or null)
+            ];
+          in
+          lib.all (p: !lib.hasPrefix "/nix/store/" (toString p)) secretFiles;
+        message = "services.cast secret file paths must not point into /nix/store/.";
       }
     ];
     services.cast.settings = {
@@ -114,6 +159,7 @@ in {
     };
     users.groups.cast = { };
     users.users.cast = { isSystemUser = true; group = "cast"; home = state; };
+    environment.systemPackages = [ cfg.package castAdminWrapper ];
     nix.settings = {
       trusted-users = [ "cast" ];
       max-jobs = lib.mkForce 0;
@@ -139,7 +185,10 @@ in {
       after = [ "network-online.target" "nix-daemon.socket" ] ++ lib.optional localPostgres "postgresql.target";
       requires = lib.optional localPostgres "postgresql.target";
       path = with pkgs; [ nix nix-eval-jobs bubblewrap git openssh zstd bash ];
-      environment.HOME = state;
+      environment = {
+        HOME = state;
+        CAST_LOG_FORMAT = cfg.logFormat;
+      };
       serviceConfig = {
         User = "cast";
         Group = "cast";

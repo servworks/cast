@@ -171,6 +171,7 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn allowed_host(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let trace_ctx = oath::observability::TraceContext::from_headers_or_new(request.headers());
     let host = access::single(request.headers(), "host")
         .and_then(|h| h.parse::<axum::http::uri::Authority>().ok());
     if !host.is_some_and(|h| {
@@ -182,20 +183,19 @@ async fn allowed_host(State(state): State<AppState>, request: Request, next: Nex
     }) {
         return ApiError::BadRequest("host is not allowed".into()).into_response();
     }
-    next.run(request).await
+    let mut resp = next.run(request).await;
+    if let Ok(tp) = axum::http::HeaderValue::from_str(&trace_ctx.to_header_value()) {
+        resp.headers_mut().insert("traceparent", tp);
+    }
+    resp
 }
 
-async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    state
-        .db
-        .execute(Statement::from_string(
-            state.db.get_database_backend(),
-            "SELECT 1",
-        ))
-        .await?;
-    Ok(Json(
-        json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}),
-    ))
+async fn health() -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "service": "cast",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 async fn healthz() -> Json<Value> {
@@ -215,33 +215,27 @@ async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
         ))
         .await
         .is_ok();
-    if ok {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ready",
-                "service": "cast",
-                "version": env!("CARGO_PKG_VERSION"),
-                "database": "ok",
-            })),
-        )
+    let mut checks = std::collections::BTreeMap::new();
+    checks.insert("database".into(), if ok { "ok" } else { "error" }.into());
+    let (ready, payload) =
+        oath::observability::ReadyzResponse::new("cast", env!("CARGO_PKG_VERSION"), checks);
+    let status = if ready {
+        StatusCode::OK
     } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "degraded",
-                "service": "cast",
-                "version": env!("CARGO_PKG_VERSION"),
-                "database": "error",
-            })),
-        )
-    }
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(serde_json::to_value(payload).unwrap_or_else(|_| json!({"status": "degraded"}))),
+    )
 }
 
-async fn metrics(State(state): State<AppState>, identity: Identity) -> Result<Response, ApiError> {
-    let is_loopback = identity
-        .peer
-        .is_some_and(|ip| crate::server::config::normalize_ip(ip).is_loopback());
+async fn metrics(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    identity: Identity,
+) -> Result<Response, ApiError> {
+    let is_loopback = oath::observability::is_direct_loopback(identity.peer, &headers);
     let is_admin = identity.allows(None, crate::server::token::Permission::Admin);
     if !is_loopback && !is_admin {
         return Err(if identity.signed_in() {

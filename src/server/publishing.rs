@@ -689,10 +689,9 @@ pub fn pin_key(endpoint: &url::Url, name: &str) -> Result<(url::Url, String)> {
     if !base.path().ends_with('/') {
         base.set_path(&format!("{}/", base.path()));
     }
-    let key = format!(
-        "{:x}",
-        Sha256::digest(base.join(&format!("-/pins/{name}"))?.as_str().as_bytes())
-    );
+    let key = hex::encode(Sha256::digest(
+        base.join(&format!("-/pins/{name}"))?.as_str().as_bytes(),
+    ));
     Ok((base, key))
 }
 
@@ -999,7 +998,7 @@ pub async fn publish_job_artifacts(
                         rel,
                         file: tmp,
                         size,
-                        sha256: format!("{:x}", sha.finalize()),
+                        sha256: hex::encode(sha.finalize()),
                         blake3: b3.finalize().to_hex().to_string(),
                     };
                     if tx.blocking_send(Ok(staged)).is_err() {

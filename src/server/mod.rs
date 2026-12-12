@@ -18,6 +18,7 @@ pub mod locks;
 pub mod logs;
 pub mod manifests;
 pub mod pipeline;
+pub mod provenance;
 pub mod publishing;
 pub mod recipes;
 pub mod retention;

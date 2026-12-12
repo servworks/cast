@@ -501,10 +501,7 @@ impl JobSpec {
 impl JobSpec {
     pub fn digest(&self) -> Result<String> {
         use sha2::Digest;
-        Ok(format!(
-            "{:x}",
-            sha2::Sha256::digest(serde_json::to_vec(self)?)
-        ))
+        Ok(hex::encode(sha2::Sha256::digest(serde_json::to_vec(self)?)))
     }
 
     pub fn is_action_cacheable(&self) -> bool {

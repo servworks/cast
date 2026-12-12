@@ -34,7 +34,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 pub fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 pub fn ignored() -> Response {
@@ -130,6 +130,8 @@ pub async fn admit(state: &AppState, delivery: Delivery<'_>) -> Result<Response,
         )
             .into_response());
     }
+    let repo_owner = delivery.repository.owner.clone();
+    let repo_name = delivery.repository.name.clone();
     let inserted = trigger_delivery::Entity::insert(trigger_delivery::ActiveModel {
         id: Set(delivery.id.clone()),
         provider: Set(delivery.source.into()),
@@ -162,9 +164,18 @@ pub async fn admit(state: &AppState, delivery: Delivery<'_>) -> Result<Response,
         return Err(ApiError::Conflict);
     }
     tx.commit().await?;
+    let runs_url = format!(
+        "{}/repos/{repo_owner}/{repo_name}/runs",
+        state.config.api_endpoint.as_str().trim_end_matches('/'),
+    );
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({"queued": !duplicate, "duplicate": duplicate})),
+        Json(json!({
+            "queued": !duplicate,
+            "duplicate": duplicate,
+            "delivery_id": delivery.id,
+            "runs_url": runs_url,
+        })),
     )
         .into_response())
 }

@@ -647,6 +647,8 @@ pub struct Token {
     pub jwks_refresh_secs: u64,
     #[serde(alias = "revocations_url")]
     pub revocations_url: Option<String>,
+    #[serde(alias = "revocations_bearer_token_file")]
+    pub revocations_bearer_token_file: Option<PathBuf>,
     #[serde(
         default = "default_revocations_poll_secs",
         alias = "revocations_poll_secs"
@@ -678,6 +680,7 @@ impl Default for Token {
             jwks_url: None,
             jwks_refresh_secs: default_jwks_refresh_secs(),
             revocations_url: None,
+            revocations_bearer_token_file: None,
             revocations_poll_secs: default_revocations_poll_secs(),
             revocation_webhook_secret_file: None,
             issuer: None,
@@ -1086,6 +1089,10 @@ impl Config {
                     .revocations_url
                     .clone()
                     .or_else(|| self.token.revocations_url.clone()),
+                revocations_bearer_token_file: auth
+                    .revocations_bearer_token_file
+                    .clone()
+                    .or_else(|| self.token.revocations_bearer_token_file.clone()),
                 revocations_poll_secs: if auth.revocations_url.is_some() {
                     auth.revocations_poll_secs
                 } else {

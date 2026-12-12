@@ -955,7 +955,7 @@ async fn execute(
 pub fn cache_scope(repository: &str, reference: &str) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(format!("{repository}\0{reference}").as_bytes());
-    format!("{digest:x}")[..32].to_owned()
+    hex::encode(digest)[..32].to_owned()
 }
 
 async fn cache_scopes(

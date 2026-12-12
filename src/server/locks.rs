@@ -129,7 +129,7 @@ pub async fn resolve(
         if let Some(lock) = lock {
             let bytes = serde_json::to_vec(&lock)?;
             std::fs::write(&output, &bytes)?;
-            digests.insert(name.clone(), format!("{:x}", Sha256::digest(&bytes)));
+            digests.insert(name.clone(), hex::encode(Sha256::digest(&bytes)));
             overrides.insert(name, output);
         }
     }

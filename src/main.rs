@@ -17,7 +17,7 @@ use cast::{
         serve::{self, Mode},
     },
 };
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(version, about = "Remote Nix build server and CLI")]
@@ -185,6 +185,10 @@ enum Command {
         command: SystemCommand,
     },
     Health,
+    #[command(about = "Generate shell completion scripts", alias = "completions")]
+    GenCompletions {
+        shell: clap_complete::Shell,
+    },
 }
 
 fn main() -> ExitCode {
@@ -199,6 +203,11 @@ fn main() -> ExitCode {
         };
     }
     let args = Args::parse();
+    if let Command::GenCompletions { shell } = args.command {
+        let mut cmd = Args::command();
+        clap_complete::generate(shell, &mut cmd, "cast", &mut std::io::stdout());
+        return ExitCode::SUCCESS;
+    }
     if let Command::Step(step_args) = args.command {
         return client::step::run(step_args);
     }
@@ -328,7 +337,8 @@ async fn dispatch(args: Args) -> ExitCode {
                 Command::Serve { .. }
                 | Command::Admin { .. }
                 | Command::Forge
-                | Command::Step(_) => unreachable!(),
+                | Command::Step(_)
+                | Command::GenCompletions { .. } => unreachable!(),
             };
             let client_config = args
                 .config

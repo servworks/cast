@@ -56,7 +56,7 @@ pub fn input_locks(worktree: &Path, config: &RepoConfig) -> Result<Value> {
                 );
                 let bytes = std::fs::read(&path)?;
                 serde_json::from_slice::<Value>(&bytes).context("invalid input lock file")?;
-                Some(format!("{:x}", Sha256::digest(&bytes)))
+                Some(hex::encode(Sha256::digest(&bytes)))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -144,7 +144,7 @@ pub async fn record(
             let entry = json!({"job_id": job.id, "attribute": job.attr, "derivation": job.drv_path,
             "system": job.system, "named_outputs": evaluated.outputs, "cache_status": job.cache_status,
             "requirements": evaluated.extra_value, "candidates": candidates, "blocked_reason": blocked,
-            "alias_of": alias, "error_sha256": evaluated.error.map(|error| format!("{:x}", Sha256::digest(error.as_bytes())))});
+            "alias_of": alias, "error_sha256": evaluated.error.map(|error| hex::encode(Sha256::digest(error.as_bytes())))});
             bytes += serde_json::to_vec(&entry)?.len();
             if bytes > MANIFEST_BYTES {
                 truncated = true;

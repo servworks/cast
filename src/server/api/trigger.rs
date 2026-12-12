@@ -123,7 +123,7 @@ pub(crate) async fn start(
             ))
             .map_err(|error| ApiError::Internal(error.into()))?,
         );
-        candidate.event.key = format!("{digest:x}");
+        candidate.event.key = hex::encode(digest);
     }
     if let Some(id) = pipeline::enqueue_event(&state, &repository.id, &candidate).await? {
         return Ok(Json(

@@ -268,12 +268,9 @@ pub fn configuration_file(worktree: &std::path::Path) -> Result<bool> {
 }
 
 pub(crate) fn key(repo: &str, branch: &str, kind: &str, tag: Option<&str>, commit: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&(repo, branch, kind, tag, commit)).expect("string tuple")
-        )
-    )
+    hex::encode(Sha256::digest(
+        serde_json::to_vec(&(repo, branch, kind, tag, commit)).expect("string tuple"),
+    ))
 }
 
 fn candidate(
@@ -502,10 +499,7 @@ pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
     );
     let mut observed: BTreeMap<String, String> =
         serde_json::from_value(policy.record.observed.clone())?;
-    let scan = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(&policy.refs, &rules))?)
-    );
+    let scan = hex::encode(Sha256::digest(serde_json::to_vec(&(&policy.refs, &rules))?));
     if observed.get("scan") == Some(&scan) {
         return Ok(());
     }
@@ -535,12 +529,12 @@ pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {
         if matches!(rules.mode, Mode::Tag | Mode::PushOrTag) {
             let eligible = tags(repository, &policy, &branch).await?;
             let epoch = format!(
-                "tags:{branch}:{:x}",
-                Sha256::digest(serde_json::to_vec(&(
+                "tags:{branch}:{}",
+                hex::encode(Sha256::digest(serde_json::to_vec(&(
                     &rules.mode,
                     &rules.tags,
                     &rules.tags_ignore
-                ))?)
+                ))?))
             );
             if !observed.contains_key(&epoch) {
                 for (_, tag, commit) in eligible.iter().take(eligible.len().saturating_sub(1)) {

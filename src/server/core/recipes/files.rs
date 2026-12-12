@@ -145,7 +145,7 @@ impl Files {
             digest.update((bytes.len() as u64).to_le_bytes());
             digest.update(&bytes);
         }
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(hex::encode(digest.finalize()))
     }
 
     fn read_bytes(&self, path: &str) -> Result<Vec<u8>> {

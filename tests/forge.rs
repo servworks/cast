@@ -452,6 +452,7 @@ async fn issue(state: &AppState, subject: &str, permissions: Permissions) -> Res
 }
 
 fn signed(kind: Kind, id: &str, event: &str, body: &[u8], secret: &[u8]) -> Request<Body> {
+    use hmac::KeyInit;
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
     mac.update(body);
     let hash = mac

@@ -22,7 +22,7 @@ pub(super) fn random() -> Result<String, ApiError> {
 }
 
 pub(super) fn digest(raw: &str) -> String {
-    format!("{:x}", Sha256::digest(raw.as_bytes()))
+    hex::encode(Sha256::digest(raw.as_bytes()))
 }
 
 fn name(state: &AppState) -> &'static str {

@@ -31,7 +31,7 @@ let
 in {
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
-    doCheck = false;
+    doCheck = true;
     meta.mainProgram = "cast";
   });
 }

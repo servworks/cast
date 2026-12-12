@@ -132,10 +132,7 @@ impl WorkerProfile {
                 fields.insert(key.clone(), value.clone());
             }
         }
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&fields)?)
-        ))
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&fields)?)))
     }
 
     pub fn program(&self, probe: bool) -> Result<String> {
@@ -386,7 +383,7 @@ mod tests {
         let nix = r#"{"cores":3,"jobs":{"cpus_max":4,"features":["kvm"],"memory_max":"8G","tasks_max":4096,"timeout_max":3600},"max_jobs":2,"nix_version":"2.31.4","package_system":"x86_64-linux","policy":"local-only","protocol":"cast-worker-v3"}"#;
         assert_eq!(
             v3.identity()?,
-            format!("{:x}", Sha256::digest(nix)),
+            hex::encode(Sha256::digest(nix)),
             "matches builtins.toJSON"
         );
         v3.profile_id = v3.identity()?;

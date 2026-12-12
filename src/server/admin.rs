@@ -52,7 +52,7 @@ pub enum AdminCommand {
     MakeToken {
         #[arg(long)]
         sub: String,
-        #[arg(long, default_value = "1y", value_parser = humantime::parse_duration)]
+        #[arg(long, alias = "ttl", default_value = "1y", value_parser = humantime::parse_duration)]
         validity: Duration,
         #[arg(long)]
         read: Vec<String>,
@@ -96,7 +96,7 @@ pub enum TokenCommand {
     Create {
         #[arg(long)]
         sub: String,
-        #[arg(long, default_value = "1y", value_parser = humantime::parse_duration)]
+        #[arg(long, alias = "ttl", default_value = "1y", value_parser = humantime::parse_duration)]
         validity: Duration,
         #[arg(long)]
         read: Vec<String>,
@@ -118,7 +118,7 @@ pub enum TokenCommand {
         name: Option<String>,
         #[arg(long, help = "Signing algorithm: hs512, mldsa65, or hs256")]
         alg: Option<String>,
-        #[arg(long, help = "Override token audience; repeatable")]
+        #[arg(long, alias = "aud", help = "Override token audience; repeatable")]
         audience: Vec<String>,
     },
     #[command(about = "List recorded tokens and revocation tombstones")]
@@ -155,7 +155,7 @@ pub enum IntegrationCommand {
         repos: Vec<String>,
         #[arg(long, value_delimiter = ',', default_value = "trigger,feed")]
         scope: Vec<String>,
-        #[arg(long, default_value = "1y", value_parser = humantime::parse_duration)]
+        #[arg(long, alias = "ttl", default_value = "1y", value_parser = humantime::parse_duration)]
         validity: Duration,
     },
 }

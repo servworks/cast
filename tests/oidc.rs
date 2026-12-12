@@ -379,7 +379,7 @@ async fn oidc_pkce_es256_roles_sessions_restart_and_logout() -> Result<()> {
             .unwrap();
         assert_eq!(
             pending.id,
-            format!("{:x}", Sha256::digest(flow.state.as_bytes()))
+            hex::encode(Sha256::digest(flow.state.as_bytes()))
         );
         assert_ne!(pending.browser_hash, flow.cookie.split_once('=').unwrap().1);
         let path = authorize_login(&flow).await?;

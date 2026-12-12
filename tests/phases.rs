@@ -347,7 +347,7 @@ async fn healthz_readyz_and_metrics_observability_endpoints() -> Result<()> {
     assert_eq!(resp.status(), StatusCode::OK);
     let readyz = json_body(resp).await?;
     assert_eq!(readyz["status"], "ready");
-    assert_eq!(readyz["database"], "ok");
+    assert_eq!(readyz["checks"]["database"], "ok");
 
     // GET /metrics without loopback peer or admin token -> 401
     let resp = app

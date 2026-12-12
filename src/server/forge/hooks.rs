@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -53,6 +53,35 @@ pub fn router(hooks: Hooks) -> Router {
                     "service": "cast-forge",
                     "version": env!("CARGO_PKG_VERSION"),
                 }))
+            }),
+        )
+        .route(
+            "/readyz",
+            get(|| async {
+                let mut checks = std::collections::BTreeMap::new();
+                checks.insert("hooks".into(), "ok".into());
+                let (_, payload) = oath::observability::ReadyzResponse::new(
+                    "cast-forge",
+                    env!("CARGO_PKG_VERSION"),
+                    checks,
+                );
+                Json(payload)
+            }),
+        )
+        .route(
+            "/metrics",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/plain; version=0.0.4; charset=utf-8",
+                    )],
+                    format!(
+                        "# TYPE cast_forge_build_info gauge\ncast_forge_build_info{{version=\"{}\"}} 1\n",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                )
             }),
         )
         .with_state(hooks)

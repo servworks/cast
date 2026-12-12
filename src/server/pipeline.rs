@@ -137,11 +137,12 @@ impl Pipeline {
         {
             let db = state.db.clone();
             let handle = oath::revocation::spawn_revocation_poller(
-                oath::revocation::RevocationPollerConfig {
-                    url: revocations_url,
-                    bearer_token: None,
-                    interval: Duration::from_secs(effective_token.revocations_poll_secs),
-                },
+                oath::revocation::RevocationPollerConfig::new(
+                    revocations_url,
+                    None,
+                    effective_token.revocations_bearer_token_file.clone(),
+                    Duration::from_secs(effective_token.revocations_poll_secs),
+                ),
                 move |entries| {
                     let db = db.clone();
                     async move {

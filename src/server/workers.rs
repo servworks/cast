@@ -26,13 +26,10 @@ use crate::server::{
 };
 
 pub fn fingerprint(machine: &Builder, system: &str) -> Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&json!({
-            "address": machine.address, "user": machine.user, "host_key": machine.host_key,
-            "features": machine.features, "system": system, "probe_schema": 4,
-        }))?)
-    ))
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&json!({
+        "address": machine.address, "user": machine.user, "host_key": machine.host_key,
+        "features": machine.features, "system": system, "probe_schema": 4,
+    }))?)))
 }
 
 pub async fn inspect(state: &AppState, machine: &Builder) -> Result<WorkerInspection> {

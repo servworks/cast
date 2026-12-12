@@ -1,6 +1,6 @@
 # Local development configuration for `oslo make run`.
 # Copy to server.toml and adjust; server.toml is ignored by Git.
-# server/src/config-template.toml documents every key for production.
+# src/server/config-template.toml documents every key for production.
 
 listen = "127.0.0.1:8090"
 api-endpoint = "http://localhost:8090/"
@@ -17,3 +17,24 @@ sandbox = false # cgroup delegation is only available under the NixOS service
 
 [build]
 gc-roots = "/tmp/cast-dev/roots"
+
+# Optional federated PQ JWT + revocation feed verification:
+# [auth.token]
+# mldsa65-secret-file = "/run/credentials/cast.service/token-mldsa65"
+# jwks-url = "https://auth.servworks.dev/.well-known/servworks-pq-jwks.json"
+# jwks-refresh-secs = 300
+# revocations-url = "https://auth.servworks.dev/api/v1/revocations"
+# revocations-bearer-token-file = "/run/credentials/cast.service/revocations-token"
+# revocation-webhook-secret-file = "/run/credentials/cast.service/revocation-webhook-secret"
+# issuer = "https://auth.servworks.dev/"
+# audience = "cast"
+
+# Optional generic S3-compatible artifact & log offload (works with silo or any S3 store):
+# [storage.s3]
+# endpoint = "https://silo.example.com:9000"
+# bucket = "cast-artifacts"
+# prefix = "cast"
+# region = "us-east-1"
+# force-path-style = true
+# credentials-url = "https://silo.example.com:9000/api/v1/auth/s3-credentials"
+# token-file = "/run/credentials/cast.service/s3-token"
