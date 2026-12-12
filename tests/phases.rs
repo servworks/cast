@@ -15,14 +15,18 @@ use axum::{
     routing::{get, post, put},
 };
 use cast::server::{
-    AppState, api,
+    AppState, api, cas,
     config::{Config, S3Storage},
-    database::{self, entities::run},
+    database::{
+        self,
+        entities::{job, log, run},
+    },
     forge::{
         cast::Cast,
         config::{Config as ForgeConfig, Instance, Kind},
         status::Follower,
     },
+    logs,
     s3::S3Client,
     token::{Access, Permissions, TokenAlg},
 };
@@ -953,5 +957,335 @@ token-exchange-ttl-secs = 300
 "#;
     let pub_cfg: Config = toml::from_str(pub_toml)?;
     pub_cfg.validate()?;
+
+    // 5. Nested badges work via both %2F and unencoded multi-segment paths
+    for uri in ["/badge/alice%2Fteam/app.svg", "/badge/alice/team/app.svg"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/svg+xml");
+    }
+
+    // 6. Uniform ErrorEnvelope shape and normalized GET /api/v1/auth/ssh-keys
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/ssh-keys")
+                .header("host", "localhost")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let err_body = json_body(unauth).await?;
+    assert_eq!(err_body["error"], "unauthorized");
+    assert!(err_body["message"].as_str().is_some_and(|m| !m.is_empty()));
+
+    let keys_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/ssh-keys")
+                .header("host", "localhost")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_jwt}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(keys_resp.status(), StatusCode::OK);
+    assert_eq!(json_body(keys_resp).await?, json!({ "ssh_keys": [] }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn s3_artifact_log_and_cas_eviction_fallback_and_hydration() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ak_path = root.path().join("s3-ak");
+    let sk_path = root.path().join("s3-sk");
+    let hs512_path = root.path().join("token-hs512");
+    std::fs::write(&ak_path, "EVICTTESTKEY1234\n")?;
+    std::fs::write(&sk_path, "evict-test-secret-key-0123456789abcdef\n")?;
+    std::fs::write(&hs512_path, oath::token::generate_hs512_key_b64())?;
+
+    let mock = MockS3::default();
+    let s3_router = Router::new()
+        .route(
+            "/{bucket}/{*key}",
+            put(
+                |State(store): State<MockS3>,
+                 Path((bucket, key)): Path<(String, String)>,
+                 body: Bytes| async move {
+                    store
+                        .objects
+                        .lock()
+                        .unwrap()
+                        .insert(format!("{bucket}/{key}"), body.to_vec());
+                    StatusCode::OK
+                },
+            )
+            .get(
+                |State(store): State<MockS3>, Path((bucket, key)): Path<(String, String)>| async move {
+                    match store
+                        .objects
+                        .lock()
+                        .unwrap()
+                        .get(&format!("{bucket}/{key}"))
+                        .cloned()
+                    {
+                        Some(data) => (StatusCode::OK, data).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, s3_router).await;
+    });
+
+    let mut cfg = test_config(root.path());
+    cfg.auth.token = Some(cast::server::config::Token {
+        hs512_secret_file: Some(hs512_path),
+        ..Default::default()
+    });
+    cfg.storage.s3 = Some(S3Storage {
+        endpoint: format!("http://{addr}").parse()?,
+        bucket: "cast-store".into(),
+        prefix: "env".into(),
+        region: "us-east-1".into(),
+        force_path_style: true,
+        access_key_file: Some(ak_path),
+        secret_key_file: Some(sk_path),
+        credentials_url: None,
+        token_file: None,
+    });
+    let state = AppState::connect(cfg).await?;
+    let (admin_jwt, _, _) = state.token_key.as_ref().unwrap().issue_with_options(
+        "admin".into(),
+        Duration::from_secs(600),
+        true,
+        Access::default(),
+        Some(TokenAlg::Hs512),
+        None,
+    )?;
+
+    // Seed repo, run, job, and log
+    let repo_row = database::add_repo(
+        &state.db,
+        serde_json::from_value(json!({
+            "url": "https://forge.example/team/app.git",
+            "owner": "team",
+            "name": "app",
+        }))?,
+        "admin",
+    )
+    .await?;
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let log_id = uuid::Uuid::new_v4().to_string();
+    let log_path = state.config.state.path.join("logs").join(&log_id);
+    let capture = state
+        .logs
+        .create(&log_id, log_path.clone(), 64 * 1024)
+        .await?;
+    log::ActiveModel {
+        id: Set(log_id.clone()),
+        path: Set(log_path.to_string_lossy().into_owned()),
+        size: Set(0),
+        truncated: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+    run::ActiveModel {
+        id: Set(run_id.clone()),
+        repo_id: Set(repo_row.id.clone()),
+        branch: Set("main".into()),
+        commit: Set("c".repeat(40)),
+        tree_hash: Set(None),
+        status: Set("succeeded".into()),
+        priority: Set(0),
+        created_at: Set(database::now()),
+        started_at: Set(None),
+        finished_at: Set(None),
+        eval_log_id: Set(None),
+        config: Set(json!({})),
+        error: Set(None),
+    }
+    .insert(&state.db)
+    .await?;
+    job::ActiveModel {
+        id: Set(job_id.clone()),
+        run_id: Set(run_id.clone()),
+        attr: Set("@job::package".into()),
+        system: Set("x86_64-linux".into()),
+        drv_path: Set(String::new()),
+        outputs: Set(json!([])),
+        cache_status: Set("local".into()),
+        status: Set("succeeded".into()),
+        builder: Set(None),
+        started_at: Set(None),
+        finished_at: Set(None),
+        log_id: Set(Some(log_id.clone())),
+        error: Set(None),
+        attempts: Set(1),
+    }
+    .insert(&state.db)
+    .await?;
+
+    // 1. Log mirror on finish -> delete local log dir -> verify GET /log and SSE /log/stream from S3
+    capture
+        .append(b"line one from s3\nline two\n".to_vec())
+        .await?;
+    logs::finish(&state, &log_id, &capture).await?;
+    drop(capture);
+    std::fs::remove_dir_all(&log_path)?;
+    assert!(!log_path.exists());
+
+    let app = api::router(state.clone());
+    let log_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/jobs/{job_id}/log"))
+                .header("host", "localhost")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(log_resp.status(), StatusCode::OK);
+    let log_bytes = axum::body::to_bytes(log_resp.into_body(), 1024 * 1024).await?;
+    assert_eq!(log_bytes.as_ref(), b"line one from s3\nline two\n");
+
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/jobs/{job_id}/log/stream"))
+                .header("host", "localhost")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_text = String::from_utf8(
+        axum::body::to_bytes(sse_resp.into_body(), 1024 * 1024)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(sse_text.contains("event: reset"));
+    assert!(sse_text.contains("event: data"));
+    assert!(sse_text.contains("event: done"));
+
+    // 2. Artifact mirror -> delete local artifacts dir -> verify list + download from S3
+    let s3 = state.s3.as_ref().unwrap();
+    let archive_bytes = b"mock-tar-payload-from-s3".to_vec();
+    let index_json = serde_json::to_vec(&json!([
+        { "name": "dist", "size": archive_bytes.len(), "files": 1 }
+    ]))?;
+    s3.put_object(
+        &format!("artifacts/{run_id}/package/dist.tar"),
+        archive_bytes.clone(),
+        "application/x-tar",
+    )
+    .await?;
+    s3.put_object(
+        &format!("artifacts/{run_id}/package/index.json"),
+        index_json,
+        "application/json",
+    )
+    .await?;
+    let local_art_dir = state.config.state.path.join("artifacts");
+    if local_art_dir.exists() {
+        std::fs::remove_dir_all(&local_art_dir)?;
+    }
+
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/jobs/{job_id}/artifacts"))
+                .header("host", "localhost")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let listed = json_body(list_resp).await?;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["name"], "dist");
+
+    let dl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/jobs/{job_id}/artifacts/dist"))
+                .header("host", "localhost")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let dl_bytes = axum::body::to_bytes(dl_resp.into_body(), 1024 * 1024).await?;
+    assert_eq!(dl_bytes.as_ref(), archive_bytes.as_slice());
+
+    // 3. CAS store_batch mirrors to S3 -> delete local CAS -> verify /cas/missing, verify_manifest_blobs, and materialize_worktree hydrate from S3
+    let blob_data = b"hello content-addressed s3 blob\n".to_vec();
+    let blob_hash = blake3::hash(&blob_data).to_hex().to_string();
+    let encoded = cas::encode_blob_batch(std::slice::from_ref(&blob_data))?;
+    let (stored_count, _) = cas::store_batch(&state, Bytes::from(encoded)).await?;
+    assert_eq!(stored_count, 1);
+
+    // Delete local CAS directory completely
+    std::fs::remove_dir_all(cas::cas_root(&state.config.state.path))?;
+    assert!(!cas::blob_path(&state.config.state.path, &blob_hash).exists());
+
+    // /api/v1/cas/missing hydrates from S3 and reports zero missing
+    let missing_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/cas/missing")
+                .header("host", "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_jwt}"))
+                .body(Body::from(json!({ "hashes": [&blob_hash] }).to_string()))?,
+        )
+        .await?;
+    assert_eq!(missing_resp.status(), StatusCode::OK);
+    let missing_json = json_body(missing_resp).await?;
+    assert_eq!(missing_json["missing"], json!([]));
+    assert!(cas::blob_path(&state.config.state.path, &blob_hash).is_file());
+
+    // Delete local CAS again -> verify_manifest_blobs_with_s3 hydrates from S3
+    std::fs::remove_dir_all(cas::cas_root(&state.config.state.path))?;
+    let manifest = cas::TreeManifest {
+        files: vec![cas::ManifestFile {
+            path: "hello.txt".into(),
+            blake3: blob_hash.clone(),
+            size: blob_data.len() as u64,
+            mode: 0o644,
+        }],
+        symlinks: vec![],
+    };
+    cas::verify_manifest_blobs_with_s3(
+        &state.db,
+        &state.config.state.path,
+        state.s3.as_deref(),
+        &manifest,
+    )
+    .await?;
+    assert!(cas::blob_path(&state.config.state.path, &blob_hash).is_file());
+
+    // Delete local CAS again -> hydrate_manifest_from_s3 + materialize_worktree restores file
+    std::fs::remove_dir_all(cas::cas_root(&state.config.state.path))?;
+    cas::hydrate_manifest_from_s3(&state, &manifest).await?;
+    let worktree = root.path().join("wt");
+    cas::materialize_worktree(state.config.state.path.clone(), manifest, worktree.clone()).await?;
+    assert_eq!(std::fs::read(worktree.join("hello.txt"))?, blob_data);
+
+    srv.abort();
     Ok(())
 }

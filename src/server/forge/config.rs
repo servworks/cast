@@ -135,8 +135,8 @@ impl Instance {
         };
         let path = path.trim_end_matches('/');
         let path = path.strip_suffix(".git").unwrap_or(path);
-        let (owner, name) = path.split_once('/')?;
-        crate::server::core::api::validate_repo_component(owner).ok()?;
+        let (owner, name) = path.rsplit_once('/')?;
+        crate::server::core::api::validate_repo_owner(owner).ok()?;
         crate::server::core::api::validate_repo_component(name).ok()?;
         Some((owner.into(), name.into()))
     }
@@ -244,6 +244,10 @@ mod tests {
                 Some(("team".into(), "project".into()))
             );
         }
+        assert_eq!(
+            instance.repository("https://forge.example/git/team/extra/project.git"),
+            Some(("team/extra".into(), "project".into()))
+        );
         for url in [
             "https://other.example/git/team/project",
             "https://forge.example:8443/git/team/project",
@@ -252,7 +256,6 @@ mod tests {
             "https://forge.example/git/team/project#main",
             "https://user@forge.example/git/team/project",
             "https://forge.example/git/team%2fextra/project",
-            "https://forge.example/git/team/extra/project",
             "https://forge.example/git/team/..",
             "https://forge.example/git/../team/project",
             "https://forge.example/team/project",

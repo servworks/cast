@@ -107,9 +107,14 @@ async fn execute(args: Args) -> Result<u8> {
             identity,
             insecure_http,
             set_default,
+            issuer,
         } => {
             ensure!(!name.is_empty(), "server name cannot be empty");
             config::ensure_transport(&url, insecure_http)?;
+            if let Some(ref raw_issuer) = issuer {
+                let parsed = url::Url::parse(raw_issuer).context("parsing --issuer URL")?;
+                config::ensure_transport(&parsed, insecure_http)?;
+            }
             let token = if web {
                 Some(oath::client::run_web_login(&url).await?)
             } else if ssh {
@@ -118,7 +123,11 @@ async fn execute(args: Args) -> Result<u8> {
             } else {
                 oath::client::resolve_direct_token(config::APP, token.as_deref())?
             };
-            let server = config::new_server(url, token, insecure_http)?;
+            let mut server = config::new_server(url, token.clone(), insecure_http)?;
+            server.issuer = issuer.clone();
+            if let (Some(iss), Some(tok)) = (issuer.as_deref(), token.as_deref()) {
+                oath::client::OathSessionStore::save_default_jwt(iss, tok)?;
+            }
             config.servers.insert(name.clone(), server);
             if set_default || config.default_server.is_none() {
                 config.default_server = Some(name);

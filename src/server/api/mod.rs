@@ -75,24 +75,45 @@ impl From<anyhow::Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            Self::TooManyRequests => (StatusCode::TOO_MANY_REQUESTS, "too many requests".into()),
+        let (status, code, message) = match self {
+            Self::TooManyRequests => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "too many requests".into(),
+            ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
                 "authentication provider unavailable".into(),
             ),
-            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "authentication required".into()),
-            Self::Forbidden => (StatusCode::FORBIDDEN, "permission denied".into()),
-            Self::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
-            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
-            Self::Conflict => (StatusCode::CONFLICT, "already exists".into()),
-            Self::Gone(message) => (StatusCode::GONE, message),
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "authentication required".into(),
+            ),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "permission denied".into(),
+            ),
+            Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "not found".into()),
+            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad_request", message),
+            Self::Conflict => (StatusCode::CONFLICT, "conflict", "already exists".into()),
+            Self::Gone(message) => (StatusCode::GONE, "gone", message),
             Self::Internal(error) => {
                 tracing::error!(%error, "request failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "internal error".into(),
+                )
             }
         };
-        (status, Json(json!({ "error": message }))).into_response()
+        (
+            status,
+            Json(oath::observability::ErrorEnvelope::new(code, message)),
+        )
+            .into_response()
     }
 }
 

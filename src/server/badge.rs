@@ -15,7 +15,9 @@ use crate::server::{
 };
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/badge/{owner}/{name}", get(badge))
+    Router::new()
+        .route("/badge/{owner}/{name}", get(badge))
+        .route("/badge/{owner}/{name}/{*rest}", get(nested_badge))
 }
 
 #[derive(Default, Deserialize)]
@@ -28,11 +30,32 @@ async fn badge(
     Path((owner, name)): Path<(String, String)>,
     Query(options): Query<Options>,
 ) -> Result<Response, ApiError> {
+    render_badge(state, owner, name, options).await
+}
+
+async fn nested_badge(
+    State(state): State<AppState>,
+    Path((owner, name, rest)): Path<(String, String, String)>,
+    Query(options): Query<Options>,
+) -> Result<Response, ApiError> {
+    let full = format!("{owner}/{name}/{}", rest.trim_matches('/'));
+    let (repo_owner, repo_name) = full.rsplit_once('/').ok_or(ApiError::NotFound)?;
+    render_badge(state, repo_owner.to_owned(), repo_name.to_owned(), options).await
+}
+
+async fn render_badge(
+    state: AppState,
+    owner: String,
+    name: String,
+    options: Options,
+) -> Result<Response, ApiError> {
     let name = name.strip_suffix(".svg").ok_or(ApiError::NotFound)?;
-    if owner == crate::server::api::exec::ADHOC_REPO_OWNER {
+    if owner == crate::server::api::exec::ADHOC_REPO_OWNER
+        || owner.starts_with(&format!("{}/", crate::server::api::exec::ADHOC_REPO_OWNER))
+    {
         return Err(ApiError::NotFound);
     }
-    crate::server::core::api::validate_repo_component(&owner)
+    crate::server::core::api::validate_repo_owner(&owner)
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
     crate::server::core::api::validate_repo_component(name)
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;

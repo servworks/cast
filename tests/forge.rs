@@ -1067,8 +1067,9 @@ async fn body_and_receiver_bounds_apply_before_reading_and_release_after_cancell
     let large = vec![b'x'; 1024 * 1024 + 1];
     let (status, response) = reply(&app, signed(kind, "large", "push", &large, SECRET)).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response["error"], "bad_request");
     assert_eq!(
-        response["error"],
+        response["message"],
         "webhook body exceeds 1 MiB or could not be read"
     );
     let (started, mut started_rx) = tokio::sync::mpsc::channel(64);
@@ -1103,7 +1104,8 @@ async fn body_and_receiver_bounds_apply_before_reading_and_release_after_cancell
     let (status, response) =
         tokio::time::timeout(Duration::from_secs(12), reply(&app, slow)).await??;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(response["error"], "webhook body timed out");
+    assert_eq!(response["error"], "bad_request");
+    assert_eq!(response["message"], "webhook body timed out");
     assert!(started.elapsed() < Duration::from_secs(6));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

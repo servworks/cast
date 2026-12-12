@@ -47,7 +47,7 @@ in {
     database.createLocally = lib.mkEnableOption "a local PostgreSQL database with peer authentication";
     healthCheckUrl = lib.mkOption {
       type = lib.types.str;
-      default = "http://${builtins.replaceStrings [ "[::]" "0.0.0.0" ] [ "[::1]" "127.0.0.1" ] cfg.settings.listen}/health";
+      default = "http://${builtins.replaceStrings [ "[::]" "0.0.0.0" ] [ "[::1]" "127.0.0.1" ] cfg.settings.listen}/healthz";
       description = "Local health URL used by ExecStartPost.";
     };
     memoryMax = lib.mkOption {

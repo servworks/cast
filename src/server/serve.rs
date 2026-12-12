@@ -14,16 +14,16 @@ pub enum Mode {
 pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "cast=info".into());
-    let use_json = std::env::var("CAST_LOG_FORMAT")
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
-    if use_json {
-        tracing_subscriber::fmt()
-            .json()
-            .with_env_filter(filter)
-            .init();
-    } else {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
+    match oath::observability::resolve_log_format("CAST") {
+        oath::observability::LogFormat::Json => {
+            tracing_subscriber::fmt()
+                .json()
+                .with_env_filter(filter)
+                .init();
+        }
+        oath::observability::LogFormat::Pretty => {
+            tracing_subscriber::fmt().with_env_filter(filter).init();
+        }
     }
 }
 

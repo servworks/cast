@@ -70,9 +70,14 @@ async fn cas_missing(
     if body.hashes.len() > cas::MAX_MANIFEST_ENTRIES {
         return Err(ApiError::BadRequest("too many hashes in request".into()));
     }
-    let missing = cas::find_missing(&state.db, &state.config.state.path, &body.hashes)
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let missing = cas::find_missing_with_s3(
+        &state.db,
+        &state.config.state.path,
+        state.s3.as_deref(),
+        &body.hashes,
+    )
+    .await
+    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     Ok(Json(MissingResponse { missing }))
 }
 
@@ -180,9 +185,14 @@ async fn submit_exec(
     body.manifest
         .normalize_and_validate()
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    cas::verify_manifest_blobs(&state.db, &state.config.state.path, &body.manifest)
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    cas::verify_manifest_blobs_with_s3(
+        &state.db,
+        &state.config.state.path,
+        state.s3.as_deref(),
+        &body.manifest,
+    )
+    .await
+    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
 
     let manifest_hash = body
         .manifest
@@ -190,15 +200,20 @@ async fn submit_exec(
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
 
     let (repo_id, repo_hint_id) = if let Some(hint) = &body.repo_hint {
-        let Some((owner, name)) = hint.split_once('/') else {
+        let Some((owner, name)) = hint.rsplit_once('/') else {
             return Err(ApiError::BadRequest("repo_hint must be OWNER/NAME".into()));
         };
+        if crate::server::core::api::validate_repo_owner(owner).is_err()
+            || crate::server::core::api::validate_repo_component(name).is_err()
+        {
+            return Err(ApiError::BadRequest("invalid repo_hint".into()));
+        }
         if !identity.allows(Some(hint), Permission::Read)
             && !identity.allows(Some(hint), Permission::Exec)
         {
             return Err(ApiError::Forbidden);
         }
-        if owner == ADHOC_REPO_OWNER {
+        if owner == ADHOC_REPO_OWNER || owner.starts_with(&format!("{ADHOC_REPO_OWNER}/")) {
             return Err(ApiError::NotFound);
         }
         let found = database::find_repo(&state.db, owner, name)

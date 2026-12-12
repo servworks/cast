@@ -24,29 +24,36 @@ async fn save_metadata(state: &AppState, id: &str, metadata: Metadata) -> Result
     Ok(())
 }
 
+async fn mirror_log_to_s3(state: &AppState, id: &str, path: &Path) {
+    let Some(s3) = &state.s3 else {
+        return;
+    };
+    match state.logs.snapshot(id, path).await {
+        Ok(snapshot) => {
+            if let Err(error) = s3
+                .put_object(
+                    &format!("logs/{id}"),
+                    snapshot.bytes,
+                    "text/plain; charset=utf-8",
+                )
+                .await
+            {
+                tracing::warn!(log = id, %error, "mirroring log to S3 failed");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(log = id, %error, "reading log snapshot for S3 mirror failed");
+        }
+    }
+}
+
 pub async fn finish(state: &AppState, id: &str, capture: &Arc<LiveLog>) -> Result<()> {
     let metadata = capture.close().await?;
     save_metadata(state, id, metadata).await?;
-    if let Some(s3) = &state.s3
+    if state.s3.is_some()
         && let Some(record) = log::Entity::find_by_id(id).one(&state.db).await?
     {
-        match state.logs.snapshot(id, Path::new(&record.path)).await {
-            Ok(snapshot) => {
-                if let Err(error) = s3
-                    .put_object(
-                        &format!("logs/{id}"),
-                        snapshot.bytes,
-                        "text/plain; charset=utf-8",
-                    )
-                    .await
-                {
-                    tracing::warn!(log = id, %error, "mirroring log to S3 failed");
-                }
-            }
-            Err(error) => {
-                tracing::warn!(log = id, %error, "reading log snapshot for S3 mirror failed");
-            }
-        }
+        mirror_log_to_s3(state, id, Path::new(&record.path)).await;
     }
     Ok(())
 }
@@ -62,12 +69,16 @@ pub async fn recover(state: &AppState, id: &str) -> Result<()> {
         }
     }
     if let Some(record) = log::Entity::find_by_id(id).one(&state.db).await? {
-        let sealed = tokio::task::spawn_blocking(move || {
-            crate::server::core::logstore::seal(Path::new(&record.path))
-        })
-        .await?;
+        let log_path = PathBuf::from(&record.path);
+        let seal_path = log_path.clone();
+        let sealed =
+            tokio::task::spawn_blocking(move || crate::server::core::logstore::seal(&seal_path))
+                .await?;
         match sealed {
-            Ok(metadata) => save_metadata(state, id, metadata).await?,
+            Ok(metadata) => {
+                save_metadata(state, id, metadata).await?;
+                mirror_log_to_s3(state, id, &log_path).await;
+            }
             Err(error) => tracing::warn!(log = id, %error, "sealing interrupted log failed"),
         }
     }

@@ -361,6 +361,7 @@ pub fn adhoc_dir(state_path: &Path, run_id: &str) -> PathBuf {
 async fn lookup_present_blobs(
     db: &DatabaseConnection,
     state_path: &Path,
+    s3: Option<&crate::server::s3::S3Client>,
     hashes: &[String],
 ) -> Result<(Vec<String>, HashMap<String, i64>)> {
     let mut unique = Vec::with_capacity(hashes.len());
@@ -377,7 +378,7 @@ async fn lookup_present_blobs(
 
     let check_root = state_path.to_path_buf();
     let check_hashes = unique.clone();
-    let on_disk: Vec<String> = tokio::task::spawn_blocking(move || {
+    let mut on_disk: Vec<String> = tokio::task::spawn_blocking(move || {
         check_hashes
             .into_iter()
             .filter(|hash| blob_path(&check_root, hash).is_file())
@@ -385,10 +386,41 @@ async fn lookup_present_blobs(
     })
     .await?;
 
+    let mut hydrated: Vec<(String, i64)> = Vec::new();
+    if let Some(s3_client) = s3 {
+        let on_disk_set: HashSet<&str> = on_disk.iter().map(String::as_str).collect();
+        let missing_local: Vec<String> = unique
+            .iter()
+            .filter(|h| !on_disk_set.contains(h.as_str()))
+            .cloned()
+            .collect();
+        for hash in missing_local {
+            if let Some(size) = hydrate_blob_raw(state_path, s3_client, &hash).await? {
+                on_disk.push(hash.clone());
+                hydrated.push((hash, i64::try_from(size)?));
+            }
+        }
+    }
+
     let mut present = HashMap::with_capacity(on_disk.len());
     if !on_disk.is_empty() {
         let now = database::now();
         let tx = db.begin().await?;
+        for (hash, size) in &hydrated {
+            cas_blob::Entity::insert(cas_blob::ActiveModel {
+                id: Set(hash.clone()),
+                size: Set(*size),
+                created_at: Set(now),
+                last_used_at: Set(now),
+            })
+            .on_conflict(
+                OnConflict::column(cas_blob::Column::Id)
+                    .update_column(cas_blob::Column::LastUsedAt)
+                    .to_owned(),
+            )
+            .exec(&tx)
+            .await?;
+        }
         for chunk in on_disk.chunks(DB_BATCH_SIZE) {
             let rows = cas_blob::Entity::find()
                 .filter(cas_blob::Column::Id.is_in(chunk.iter().cloned()))
@@ -419,7 +451,17 @@ pub async fn find_missing(
     state_path: &Path,
     hashes: &[String],
 ) -> Result<Vec<String>> {
-    let (unique, present) = lookup_present_blobs(db, state_path, hashes).await?;
+    find_missing_with_s3(db, state_path, None, hashes).await
+}
+
+/// Checks which requested BLAKE3 digests are absent, hydrating missing local blobs from S3 when configured.
+pub async fn find_missing_with_s3(
+    db: &DatabaseConnection,
+    state_path: &Path,
+    s3: Option<&crate::server::s3::S3Client>,
+    hashes: &[String],
+) -> Result<Vec<String>> {
+    let (unique, present) = lookup_present_blobs(db, state_path, s3, hashes).await?;
     Ok(unique
         .into_iter()
         .filter(|hash| !present.contains_key(hash))
@@ -549,26 +591,28 @@ pub async fn store_batch(state: &AppState, compressed: Bytes) -> Result<(usize, 
     Ok((unique.len(), total_bytes))
 }
 
-/// Fetches a missing CAS blob from S3 (when configured), verifies its BLAKE3 digest,
-/// and persists it atomically to local CAS storage.
-pub async fn hydrate_blob_from_s3(state: &AppState, hash: &str) -> Result<bool> {
+async fn hydrate_blob_raw(
+    state_path: &Path,
+    s3: &crate::server::s3::S3Client,
+    hash: &str,
+) -> Result<Option<u64>> {
     validate_hash(hash)?;
-    let target = blob_path(&state.config.state.path, hash);
-    if target.is_file() {
-        return Ok(true);
+    let target = blob_path(state_path, hash);
+    if let Ok(meta) = tokio::fs::metadata(&target).await
+        && meta.is_file()
+    {
+        return Ok(Some(meta.len()));
     }
-    let Some(s3) = &state.s3 else {
-        return Ok(false);
-    };
     let key = format!("cas/{}/{hash}", &hash[..2]);
     let Some(data) = s3.get_object(&key).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let actual = blake3::hash(&data).to_hex().to_string();
     ensure!(
         actual == hash,
         "S3 CAS blob {key} hash mismatch: expected {hash}, got {actual}"
     );
+    let len = data.len() as u64;
     let target_clone = target.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         if let Some(parent) = target_clone.parent() {
@@ -586,7 +630,37 @@ pub async fn hydrate_blob_from_s3(state: &AppState, hash: &str) -> Result<bool> 
         }
     })
     .await??;
-    Ok(true)
+    Ok(Some(len))
+}
+
+/// Fetches a missing CAS blob from S3 (when configured), verifies its BLAKE3 digest,
+/// and persists it atomically to local CAS storage.
+pub async fn hydrate_blob_from_s3(state: &AppState, hash: &str) -> Result<bool> {
+    validate_hash(hash)?;
+    let target = blob_path(&state.config.state.path, hash);
+    if target.is_file() {
+        return Ok(true);
+    }
+    let Some(s3) = &state.s3 else {
+        return Ok(false);
+    };
+    Ok(hydrate_blob_raw(&state.config.state.path, s3, hash)
+        .await?
+        .is_some())
+}
+
+/// Ensures every blob referenced by `manifest` is present on local disk, hydrating missing blobs from S3 when configured.
+pub async fn hydrate_manifest_from_s3(state: &AppState, manifest: &TreeManifest) -> Result<()> {
+    let Some(s3) = &state.s3 else {
+        return Ok(());
+    };
+    let mut seen = HashSet::with_capacity(manifest.files.len());
+    for file in &manifest.files {
+        if seen.insert(file.blake3.as_str()) {
+            let _ = hydrate_blob_raw(&state.config.state.path, s3, &file.blake3).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Verifies every blob referenced by `manifest` is present, matches stored size, and stays within `MAX_TREE_BYTES`.
@@ -595,8 +669,18 @@ pub async fn verify_manifest_blobs(
     state_path: &Path,
     manifest: &TreeManifest,
 ) -> Result<()> {
+    verify_manifest_blobs_with_s3(db, state_path, None, manifest).await
+}
+
+/// Verifies every blob referenced by `manifest` is present (hydrating missing local blobs from S3 when configured).
+pub async fn verify_manifest_blobs_with_s3(
+    db: &DatabaseConnection,
+    state_path: &Path,
+    s3: Option<&crate::server::s3::S3Client>,
+    manifest: &TreeManifest,
+) -> Result<()> {
     let hashes: Vec<String> = manifest.files.iter().map(|f| f.blake3.clone()).collect();
-    let (unique, present) = lookup_present_blobs(db, state_path, &hashes).await?;
+    let (unique, present) = lookup_present_blobs(db, state_path, s3, &hashes).await?;
     let missing_count = unique
         .iter()
         .filter(|hash| !present.contains_key(hash.as_str()))

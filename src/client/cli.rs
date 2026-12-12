@@ -45,6 +45,8 @@ pub enum Command {
         insecure_http: bool,
         #[arg(long, help = "Set this server as the default server")]
         set_default: bool,
+        #[arg(long, help = "Issuer URL for the shared oath CLI session cache")]
+        issuer: Option<String>,
     },
     Use {
         name: String,

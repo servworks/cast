@@ -385,8 +385,9 @@ async fn manual_trigger_rejects_wrong_scope_missing_branch_and_failed_fetch() ->
         .await?;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let value: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+    assert_eq!(value["error"], "bad_request");
     assert_eq!(
-        value["error"],
+        value["message"],
         "could not fetch the configured repository or resolve its rules; check repository settings"
     );
     assert_eq!(run::Entity::find().count(&state.db).await?, 0);

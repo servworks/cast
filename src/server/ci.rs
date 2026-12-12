@@ -60,6 +60,26 @@ pub fn artifact_index(state: &AppState, run: &str, job: &str) -> Vec<Artifact> {
         .collect()
 }
 
+/// Returns a job's stored artifact index from local disk, falling back to S3 when configured.
+pub async fn artifact_index_or_s3(state: &AppState, run: &str, job: &str) -> Vec<Artifact> {
+    let local = artifact_index(state, run, job);
+    if !local.is_empty() {
+        return local;
+    }
+    let Some(s3) = &state.s3 else {
+        return Vec::new();
+    };
+    let key = format!("artifacts/{run}/{job}/{INDEX}");
+    match s3.get_object(&key).await {
+        Ok(Some(bytes)) => serde_json::from_slice::<Vec<Artifact>>(&bytes).unwrap_or_default(),
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            tracing::warn!(key = %key, %error, "reading artifact index from S3 failed");
+            Vec::new()
+        }
+    }
+}
+
 fn write_index(directory: &std::path::Path, artifacts: &[Artifact]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     std::io::Write::write_all(&mut file, &serde_json::to_vec(artifacts)?)?;
@@ -1771,6 +1791,7 @@ async fn session(
             } else {
                 manifest
             };
+            crate::server::cas::hydrate_manifest_from_s3(state, &manifest).await?;
             let mut rx = crate::server::cas::stream_source_tar(
                 state.config.state.path.clone(),
                 manifest,

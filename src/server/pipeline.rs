@@ -783,6 +783,7 @@ async fn evaluate_inner(
         .await?;
     let (tree, eval_revision) = if let Some(adhoc_row) = &adhoc {
         let manifest = crate::server::cas::load_run_manifest(&state.config.state.path, &run.id)?;
+        crate::server::cas::hydrate_manifest_from_s3(state, &manifest).await?;
         let synth_commit = crate::server::cas::materialize_worktree(
             state.config.state.path.clone(),
             manifest,

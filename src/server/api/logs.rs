@@ -171,7 +171,36 @@ async fn stream_record(
             let (plan, receiver) = log.plan().await?;
             (plan, Some(receiver))
         }
-        None => state.logs.plan(&record.id, Path::new(&record.path)).await?,
+        None => match state.logs.plan(&record.id, Path::new(&record.path)).await {
+            Ok(planned) => planned,
+            Err(local_err) => {
+                if let Some(s3) = &state.s3
+                    && let Some(bytes) = s3
+                        .get_object(&format!("logs/{}", record.id))
+                        .await
+                        .map_err(ApiError::Internal)?
+                {
+                    let size = bytes.len();
+                    let truncated = record.truncated;
+                    let events = async_stream::stream! {
+                        let _permit = permit;
+                        yield Ok::<_, Infallible>(
+                            Event::default()
+                                .event("reset")
+                                .data(json!({"offset": size, "truncated": truncated}).to_string()),
+                        );
+                        for chunk in bytes.chunks(64 * 1024) {
+                            yield Ok(Event::default().event("data").data(STANDARD.encode(chunk)));
+                        }
+                        yield Ok(Event::default().event("done").data("{}"));
+                    };
+                    return Ok(Sse::new(events)
+                        .keep_alive(KeepAlive::default())
+                        .into_response());
+                }
+                return Err(local_err.into());
+            }
+        },
     };
     let events = async_stream::stream! {
         let _permit = permit;
@@ -235,11 +264,9 @@ async fn artifacts(
 ) -> Result<Json<Vec<crate::server::core::artifacts::Artifact>>, ApiError> {
     let (row, job) = ci_job(&state, id).await?;
     super::exec::check_adhoc_access(&state, &identity, &row.run_id).await?;
-    Ok(Json(crate::server::ci::artifact_index(
-        &state,
-        &row.run_id,
-        &job,
-    )))
+    Ok(Json(
+        crate::server::ci::artifact_index_or_s3(&state, &row.run_id, &job).await,
+    ))
 }
 
 async fn artifact(
@@ -249,7 +276,8 @@ async fn artifact(
 ) -> Result<Response, ApiError> {
     let (row, job) = ci_job(&state, id).await?;
     super::exec::check_adhoc_access(&state, &identity, &row.run_id).await?;
-    if !crate::server::ci::artifact_index(&state, &row.run_id, &job)
+    if !crate::server::ci::artifact_index_or_s3(&state, &row.run_id, &job)
+        .await
         .iter()
         .any(|artifact| artifact.name == name)
     {

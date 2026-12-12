@@ -63,7 +63,21 @@ fn reply(status: StatusCode, body: Value) -> Response {
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
-    reply(status, json!({ "error": message }))
+    let code = match status {
+        StatusCode::BAD_REQUEST => "bad_request",
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::TOO_MANY_REQUESTS => "too_many_requests",
+        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+        _ => "internal_error",
+    };
+    (
+        status,
+        Json(oath::observability::ErrorEnvelope::new(code, message)),
+    )
+        .into_response()
 }
 
 fn ignored() -> Response {

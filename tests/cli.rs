@@ -820,8 +820,8 @@ async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> 
         .await?;
     let key_id = added["id"].as_str().unwrap().to_owned();
     let listed = f.json(&["ssh-key", "list"]).await?;
-    assert_eq!(listed.as_array().unwrap().len(), 1);
-    assert_eq!(listed[0]["id"], key_id);
+    assert_eq!(listed["ssh_keys"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["ssh_keys"][0]["id"], key_id);
 
     f.ok(&[
         "login",
@@ -885,7 +885,7 @@ async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> 
     assert_eq!(tf_who["sub"], "cli-test");
 
     f.ok(&["ssh-key", "revoke", &key_id]).await?;
-    assert_eq!(f.json(&["ssh-key", "list"]).await?, json!([]));
+    assert_eq!(f.json(&["ssh-key", "list"]).await?, json!({"ssh_keys": []}));
 
     // admin token keygen (no server config needed) + create + list + revoke tombstone
     let hs512_key = f.root.path().join("admin-hs512");

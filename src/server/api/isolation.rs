@@ -83,9 +83,11 @@ struct Transfer {
 
 pub async fn transfer_to(state: &AppState, key: &str, target: &str) -> Result<(), ApiError> {
     let (owner, name) = target
-        .split_once('/')
+        .rsplit_once('/')
         .ok_or_else(|| ApiError::BadRequest("repository must be OWNER/NAME".into()))?;
-    if owner == super::exec::ADHOC_REPO_OWNER {
+    if owner == super::exec::ADHOC_REPO_OWNER
+        || owner.starts_with(&format!("{}/", super::exec::ADHOC_REPO_OWNER))
+    {
         return Err(ApiError::NotFound);
     }
     let target = database::find_repo(&state.db, owner, name)

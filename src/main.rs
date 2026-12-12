@@ -76,6 +76,8 @@ enum Command {
         insecure_http: bool,
         #[arg(long, help = "Set this server as the default server")]
         set_default: bool,
+        #[arg(long, help = "Issuer URL for the shared oath CLI session cache")]
+        issuer: Option<String>,
     },
     Use {
         name: String,
@@ -260,6 +262,7 @@ async fn dispatch(args: Args) -> ExitCode {
                     identity,
                     insecure_http,
                     set_default,
+                    issuer,
                 } => client::cli::Command::Login {
                     name,
                     url,
@@ -269,6 +272,7 @@ async fn dispatch(args: Args) -> ExitCode {
                     identity,
                     insecure_http,
                     set_default,
+                    issuer,
                 },
                 Command::Use { name } => client::cli::Command::Use { name },
                 Command::Whoami => client::cli::Command::Whoami,

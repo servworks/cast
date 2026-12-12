@@ -447,7 +447,7 @@ async fn list_ssh_keys(
     State(state): State<AppState>,
     identity: Identity,
     Query(query): Query<ListSshKeysQuery>,
-) -> Result<Json<Vec<Value>>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     if !identity.signed_in() {
         return Err(ApiError::Unauthorized);
     }
@@ -468,21 +468,21 @@ async fn list_ssh_keys(
         select = select.filter(ssh_key::Column::Subject.eq(&identity.sub));
     }
     let rows = select.all(&state.reader).await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| {
-                json!({
-                    "id": row.id,
-                    "subject": row.subject,
-                    "name": row.name,
-                    "public_key": row.public_key,
-                    "fingerprint": row.fingerprint,
-                    "admin": row.admin,
-                    "created_at": row.created_at,
-                })
+    let ssh_keys: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "subject": row.subject,
+                "name": row.name,
+                "public_key": row.public_key,
+                "fingerprint": row.fingerprint,
+                "admin": row.admin,
+                "created_at": row.created_at,
             })
-            .collect(),
-    ))
+        })
+        .collect();
+    Ok(Json(json!({ "ssh_keys": ssh_keys })))
 }
 
 async fn delete_ssh_key(
