@@ -183,6 +183,129 @@ struct Target<'a> {
     name: String,
 }
 
+struct ExternalAssetLink {
+    name: String,
+    url: String,
+    sha256: Option<String>,
+}
+
+fn validate_external_link(
+    name: &str,
+    raw_url: &str,
+    sha256: Option<&str>,
+) -> Result<ExternalAssetLink> {
+    let name = name.trim();
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 255
+            && !name.contains('/')
+            && !name.chars().any(char::is_control),
+        "invalid external asset name {name:?}"
+    );
+    let parsed = url::Url::parse(raw_url)
+        .with_context(|| format!("invalid external asset URL for {name:?}"))?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.host_str().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && !raw_url.chars().any(char::is_control),
+        "external asset URL must be HTTP(S) without embedded credentials"
+    );
+    let sha256 = match sha256 {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            ensure!(
+                !trimmed.is_empty()
+                    && trimmed.len() <= 128
+                    && trimmed.bytes().all(|b| b.is_ascii_graphic()),
+                "invalid sha256 checksum for external asset {name:?}"
+            );
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    Ok(ExternalAssetLink {
+        name: name.to_owned(),
+        url: parsed.into(),
+        sha256,
+    })
+}
+
+fn external_links(
+    event: &Value,
+    link_only: bool,
+    artifact_names: &[String],
+    public_url: &url::Url,
+) -> Result<Vec<ExternalAssetLink>> {
+    let data = &event["data"];
+    let mut links = Vec::new();
+    for key in ["external_assets", "links"] {
+        if let Some(entries) = data[key].as_array() {
+            for entry in entries {
+                let name = entry["name"]
+                    .as_str()
+                    .context("external asset entry needs name")?;
+                let raw_url = entry["url"]
+                    .as_str()
+                    .or_else(|| entry["external_url"].as_str())
+                    .context("external asset entry needs url or external_url")?;
+                let sha256 = entry["sha256"].as_str();
+                links.push(validate_external_link(name, raw_url, sha256)?);
+            }
+        }
+    }
+    if links.is_empty() && link_only && !artifact_names.is_empty() {
+        let base_override = match data["assets_base_url"].as_str() {
+            Some(raw) => {
+                let mut u = url::Url::parse(raw).context("invalid data.assets_base_url")?;
+                if !u.path().ends_with('/') {
+                    u.set_path(&format!("{}/", u.path()));
+                }
+                Some(u)
+            }
+            None => None,
+        };
+        let job = text(event, "job_id");
+        for name in artifact_names {
+            let file = crate::server::core::artifacts::file_name(name);
+            let url = match &base_override {
+                Some(base) => base.join(&file)?,
+                None => {
+                    ensure!(
+                        !job.is_empty(),
+                        "the emit has no job_id for its external asset links"
+                    );
+                    public_url.join(&format!("api/v1/jobs/{job}/artifacts/{name}"))?
+                }
+            };
+            links.push(validate_external_link(&file, url.as_str(), None)?);
+        }
+    }
+    Ok(links)
+}
+
+fn append_asset_links(base_body: &str, links: &[ExternalAssetLink]) -> String {
+    if links.is_empty() {
+        return base_body.to_owned();
+    }
+    let mut out = base_body.trim_end().to_owned();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str("### Assets\n");
+    for link in links {
+        match &link.sha256 {
+            Some(sha) => out.push_str(&format!(
+                "- [{}]({}) (`sha256: {}`)\n",
+                link.name, link.url, sha
+            )),
+            None => out.push_str(&format!("- [{}]({})\n", link.name, link.url)),
+        }
+    }
+    out
+}
+
 /// The artifact names a release emit attaches: all with `artifacts = true`, or the listed ones.
 fn assets(event: &Value) -> Result<Vec<String>> {
     let available: Vec<&Value> = event["artifacts"]
@@ -607,18 +730,28 @@ impl Follower {
             !tag.is_empty() && tag.len() <= 255 && !tag.chars().any(char::is_control),
             "invalid release tag"
         );
+        let link_only = data["link_only"]
+            .as_bool()
+            .unwrap_or(target.instance.release_link_only);
+        let assets = assets(event)?;
+        let links = external_links(event, link_only, &assets, self.config.public_url())?;
+        let release_body = append_asset_links(data["body"].as_str().unwrap_or_default(), &links);
         let body = json!({
             "tag_name": tag,
             "name": data["name"].as_str().unwrap_or(tag),
-            "body": data["body"].as_str().unwrap_or_default(),
+            "body": release_body,
             "target_commitish": text(event, "commit"),
             "draft": data["draft"].as_bool().unwrap_or(false),
             "prerelease": data["prerelease"].as_bool().unwrap_or(false),
         });
-        let assets = assets(event)?;
         let path = format!("repos/{}/{}/releases", target.owner, target.name);
         let created = self.deliver(target.instance, &path, &body).await?;
-        if assets.is_empty() {
+        if target.instance.kind == Kind::Gitea {
+            for link in &links {
+                self.register_external_asset(target, &created, link).await?;
+            }
+        }
+        if link_only || assets.is_empty() {
             return Ok(());
         }
         let job = text(event, "job_id");
@@ -633,6 +766,57 @@ impl Follower {
             self.upload(target, &created, &archive, size, &file).await?;
         }
         Ok(())
+    }
+
+    async fn register_external_asset(
+        &self,
+        target: &Target<'_>,
+        release: &Value,
+        link: &ExternalAssetLink,
+    ) -> Result<()> {
+        let id = release["id"]
+            .as_i64()
+            .context("release response without id")?;
+        let mut url = target.instance.api_endpoint.join(&format!(
+            "repos/{}/{}/releases/{id}/assets",
+            target.owner, target.name
+        ))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("name", &link.name);
+            pairs.append_pair("external_url", &link.url);
+            if let Some(ref sha256) = link.sha256 {
+                pairs.append_pair("sha256", sha256);
+            }
+        }
+        let response = self
+            .authorize(target.instance, self.client.post(url))
+            .await?
+            .send()
+            .await
+            .context("registering external release asset link")?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        if matches!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            tracing::warn!(
+                asset = %link.name,
+                status = status.as_u16(),
+                "forge rejected external_url asset registration; links remain in release body"
+            );
+            return Ok(());
+        }
+        bail!(
+            "registering external release asset link returned HTTP {}",
+            status.as_u16()
+        );
     }
 
     async fn upload(

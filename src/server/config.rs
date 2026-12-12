@@ -32,6 +32,44 @@ pub struct Config {
     pub jobs: Jobs,
     pub cas: Cas,
     pub exec: Exec,
+    pub storage: Storage,
+}
+
+/// Optional external object storage settings.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Storage {
+    pub s3: Option<S3Storage>,
+}
+
+/// Generic S3-compatible object storage configuration (optional; local disk is default).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct S3Storage {
+    pub endpoint: Url,
+    pub bucket: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default = "default_s3_region")]
+    pub region: String,
+    #[serde(default = "default_true", alias = "force_path_style")]
+    pub force_path_style: bool,
+    #[serde(default, alias = "access_key_file")]
+    pub access_key_file: Option<PathBuf>,
+    #[serde(default, alias = "secret_key_file")]
+    pub secret_key_file: Option<PathBuf>,
+    #[serde(default, alias = "credentials_url")]
+    pub credentials_url: Option<Url>,
+    #[serde(default, alias = "token_file")]
+    pub token_file: Option<PathBuf>,
+}
+
+fn default_s3_region() -> String {
+    "us-east-1".into()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Content-addressed blob store settings for ad-hoc remote builds.
@@ -132,6 +170,7 @@ impl Default for Config {
             jobs: Jobs::default(),
             cas: Cas::default(),
             exec: Exec::default(),
+            storage: Storage::default(),
         }
     }
 }
@@ -366,6 +405,16 @@ pub struct Publish {
     pub default_cache: String,
     pub bank_token_file: Option<PathBuf>,
     pub pin_token_file: Option<PathBuf>,
+    #[serde(alias = "token_exchange_url")]
+    pub token_exchange_url: Option<Url>,
+    #[serde(alias = "subject_token_file")]
+    pub subject_token_file: Option<PathBuf>,
+    #[serde(alias = "bank_audience")]
+    pub bank_audience: Option<String>,
+    #[serde(alias = "pin_audience")]
+    pub pin_audience: Option<String>,
+    #[serde(alias = "token_exchange_ttl_secs")]
+    pub token_exchange_ttl_secs: Option<u64>,
     pub max_attempts: i32,
     pub concurrency: usize,
 }
@@ -379,6 +428,11 @@ impl Default for Publish {
             default_cache: "packages".into(),
             bank_token_file: None,
             pin_token_file: None,
+            token_exchange_url: None,
+            subject_token_file: None,
+            bank_audience: None,
+            pin_audience: None,
+            token_exchange_ttl_secs: None,
             max_attempts: 10,
             concurrency: 4,
         }
@@ -576,7 +630,7 @@ impl Proxy {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Token {
     #[serde(alias = "hs512_secret_file")]
@@ -587,10 +641,50 @@ pub struct Token {
     pub mldsa65_pubkey_file: Option<PathBuf>,
     #[serde(alias = "hs256_secret_file")]
     pub hs256_secret_file: Option<PathBuf>,
+    #[serde(alias = "jwks_url")]
+    pub jwks_url: Option<String>,
+    #[serde(default = "default_jwks_refresh_secs", alias = "jwks_refresh_secs")]
+    pub jwks_refresh_secs: u64,
+    #[serde(alias = "revocations_url")]
+    pub revocations_url: Option<String>,
+    #[serde(
+        default = "default_revocations_poll_secs",
+        alias = "revocations_poll_secs"
+    )]
+    pub revocations_poll_secs: u64,
+    #[serde(alias = "revocation_webhook_secret_file")]
+    pub revocation_webhook_secret_file: Option<PathBuf>,
     pub issuer: Option<String>,
     pub audience: Option<String>,
     #[serde(alias = "require_registered_jti")]
     pub require_registered_jti: bool,
+}
+
+fn default_jwks_refresh_secs() -> u64 {
+    300
+}
+
+fn default_revocations_poll_secs() -> u64 {
+    60
+}
+
+impl Default for Token {
+    fn default() -> Self {
+        Self {
+            hs512_secret_file: None,
+            mldsa65_secret_file: None,
+            mldsa65_pubkey_file: None,
+            hs256_secret_file: None,
+            jwks_url: None,
+            jwks_refresh_secs: default_jwks_refresh_secs(),
+            revocations_url: None,
+            revocations_poll_secs: default_revocations_poll_secs(),
+            revocation_webhook_secret_file: None,
+            issuer: None,
+            audience: None,
+            require_registered_jti: false,
+        }
+    }
 }
 
 impl Config {
@@ -782,6 +876,7 @@ impl Config {
             .chain(self.publish.bank_endpoint.iter())
             .chain(self.publish.direct_endpoint.iter())
             .chain(self.publish.pin_endpoint.iter())
+            .chain(self.publish.token_exchange_url.iter())
         {
             ensure!(
                 matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
@@ -797,6 +892,23 @@ impl Config {
             );
         }
         let effective_token = self.effective_token();
+        for (name, raw_url) in [
+            ("jwks-url", &effective_token.jwks_url),
+            ("revocations-url", &effective_token.revocations_url),
+        ] {
+            if let Some(raw_url) = raw_url {
+                let parsed =
+                    Url::parse(raw_url).with_context(|| format!("invalid token {name}"))?;
+                ensure!(
+                    matches!(parsed.scheme(), "http" | "https")
+                        && parsed.host_str().is_some()
+                        && parsed.username().is_empty()
+                        && parsed.password().is_none()
+                        && parsed.fragment().is_none(),
+                    "invalid token {name}"
+                );
+            }
+        }
         for (name, value) in [
             ("issuer", &effective_token.issuer),
             ("audience", &effective_token.audience),
@@ -817,17 +929,75 @@ impl Config {
                 "token mldsa65-pubkey-file must be an absolute path"
             );
         }
+        if let Some(s3) = &self.storage.s3 {
+            ensure!(
+                matches!(s3.endpoint.scheme(), "http" | "https")
+                    && s3.endpoint.host_str().is_some()
+                    && s3.endpoint.username().is_empty()
+                    && s3.endpoint.password().is_none()
+                    && s3.endpoint.query().is_none()
+                    && s3.endpoint.fragment().is_none(),
+                "storage.s3.endpoint must be a valid HTTP(S) URL without credentials, query, or fragment"
+            );
+            ensure!(
+                !s3.bucket.is_empty()
+                    && s3.bucket.len() <= 63
+                    && s3.bucket.bytes().all(|b| b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'-' | b'.')),
+                "storage.s3.bucket must be 1..=63 lowercase alphanumeric, '-', or '.' characters"
+            );
+            ensure!(
+                !s3.region.is_empty()
+                    && s3.region.len() <= 64
+                    && s3.region.bytes().all(|b| b.is_ascii_graphic()),
+                "storage.s3.region must be non-empty printable ASCII"
+            );
+            ensure!(
+                !s3.prefix.chars().any(char::is_control)
+                    && !s3.prefix.split('/').any(|s| s == ".."),
+                "storage.s3.prefix must not contain control characters or '..'"
+            );
+            let has_static = s3.access_key_file.is_some() && s3.secret_key_file.is_some();
+            let partial_static = s3.access_key_file.is_some() != s3.secret_key_file.is_some();
+            ensure!(
+                !partial_static,
+                "storage.s3 requires both access-key-file and secret-key-file when using static keys"
+            );
+            let has_ephemeral = s3.credentials_url.is_some() && s3.token_file.is_some();
+            let partial_ephemeral = s3.credentials_url.is_some() != s3.token_file.is_some();
+            ensure!(
+                !partial_ephemeral,
+                "storage.s3 requires both credentials-url and token-file when using ephemeral credentials"
+            );
+            ensure!(
+                has_static || has_ephemeral,
+                "storage.s3 requires either (access-key-file + secret-key-file) or (credentials-url + token-file)"
+            );
+            if let Some(url) = &s3.credentials_url {
+                ensure!(
+                    matches!(url.scheme(), "http" | "https")
+                        && url.host_str().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.fragment().is_none(),
+                    "storage.s3.credentials-url must be a valid HTTP(S) URL without embedded credentials"
+                );
+            }
+        }
         for path in self
             .token
             .hs256_secret_file
             .iter()
             .chain(self.token.hs512_secret_file.iter())
             .chain(self.token.mldsa65_secret_file.iter())
+            .chain(self.token.revocation_webhook_secret_file.iter())
             .chain(self.auth.token.iter().flat_map(|t| {
                 t.hs256_secret_file
                     .iter()
                     .chain(t.hs512_secret_file.iter())
                     .chain(t.mldsa65_secret_file.iter())
+                    .chain(t.revocation_webhook_secret_file.iter())
             }))
             .chain(
                 self.auth
@@ -837,6 +1007,13 @@ impl Config {
             )
             .chain(self.publish.bank_token_file.iter())
             .chain(self.publish.pin_token_file.iter())
+            .chain(self.publish.subject_token_file.iter())
+            .chain(self.storage.s3.iter().flat_map(|s3| {
+                s3.access_key_file
+                    .iter()
+                    .chain(s3.secret_key_file.iter())
+                    .chain(s3.token_file.iter())
+            }))
             .chain(self.auth.oidc.iter().map(|oidc| &oidc.client_secret_file))
             .chain(self.build.ssh_key_file.iter())
             .chain(self.secrets.key_file.iter())
@@ -896,6 +1073,28 @@ impl Config {
                     .hs256_secret_file
                     .clone()
                     .or_else(|| self.token.hs256_secret_file.clone()),
+                jwks_url: auth
+                    .jwks_url
+                    .clone()
+                    .or_else(|| self.token.jwks_url.clone()),
+                jwks_refresh_secs: if auth.jwks_url.is_some() {
+                    auth.jwks_refresh_secs
+                } else {
+                    self.token.jwks_refresh_secs
+                },
+                revocations_url: auth
+                    .revocations_url
+                    .clone()
+                    .or_else(|| self.token.revocations_url.clone()),
+                revocations_poll_secs: if auth.revocations_url.is_some() {
+                    auth.revocations_poll_secs
+                } else {
+                    self.token.revocations_poll_secs
+                },
+                revocation_webhook_secret_file: auth
+                    .revocation_webhook_secret_file
+                    .clone()
+                    .or_else(|| self.token.revocation_webhook_secret_file.clone()),
                 issuer: auth.issuer.clone().or_else(|| self.token.issuer.clone()),
                 audience: auth
                     .audience

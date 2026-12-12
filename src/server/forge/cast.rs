@@ -47,6 +47,10 @@ pub async fn bounded(mut response: reqwest::Response, limit: usize) -> Result<Ve
     Ok(body)
 }
 
+fn encode_owner(owner: &str) -> String {
+    owner.replace('/', "%2F")
+}
+
 impl Cast {
     pub fn new(base: Url, token_file: PathBuf) -> Result<Self> {
         Ok(Self {
@@ -101,7 +105,7 @@ impl Cast {
 
     /// The newest runs of a repository, newest first.
     pub async fn runs(&self, owner: &str, name: &str) -> Result<Vec<Value>> {
-        let path = format!("repos/{owner}/{name}/runs");
+        let path = format!("repos/{}/{name}/runs", encode_owner(owner));
         let (status, value) = self
             .json(self.request(reqwest::Method::GET, &path).await?)
             .await?;
@@ -110,7 +114,7 @@ impl Cast {
     }
 
     pub async fn trigger(&self, owner: &str, name: &str, body: &Value) -> Result<(u16, Value)> {
-        let path = format!("repos/{owner}/{name}/triggers");
+        let path = format!("repos/{}/{name}/triggers", encode_owner(owner));
         self.json(self.request(reqwest::Method::POST, &path).await?.json(body))
             .await
     }

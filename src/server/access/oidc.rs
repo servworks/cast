@@ -212,7 +212,8 @@ impl Transport {
 async fn client(state: &AppState, refresh: bool) -> Result<(Client, Transport), ApiError> {
     let config = state.config.auth.oidc.as_ref().ok_or(ApiError::NotFound)?;
     let mut secret = String::new();
-    tokio::fs::File::open(&config.client_secret_file)
+    let secret_path = oath::config::resolve_credential_path(&config.client_secret_file);
+    tokio::fs::File::open(&secret_path)
         .await
         .map_err(|_| ApiError::Unavailable)?
         .take(16385)

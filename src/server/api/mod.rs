@@ -17,8 +17,8 @@ pub(crate) mod repo_settings;
 pub(crate) mod secrets;
 pub(crate) mod trigger;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter,
-    QueryOrder, QuerySelect, Set, Statement,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, Statement,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,8 +29,8 @@ use crate::server::{
     database::{
         self,
         entities::{
-            build_attempt, build_observation, job, job_eval, job_reuse, publish_queue, repo, run,
-            run_manifest,
+            build_attempt, build_observation, builder, job, job_eval, job_reuse, publish_queue,
+            repo, run, run_manifest,
         },
     },
 };
@@ -115,6 +115,9 @@ pub fn router(state: AppState) -> Router {
         .merge(feed::routes())
         .merge(crate::server::triggers::routes())
         .route("/health", get(health))
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
         .route("/api/v1/health", get(health))
         .route("/api/v1/repos", get(repos).post(add_repo))
         .route("/api/v1/repos/{owner}/{name}/runs", get(repo_runs))
@@ -130,6 +133,13 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/repos/{owner}/{name}",
             get(get_repo).delete(delete_repo).patch(update_repo),
+        )
+        .route(
+            "/api/v1/repos/{owner}/{name}/{*rest}",
+            get(nested_repo_get)
+                .post(nested_repo_post)
+                .delete(nested_repo_delete)
+                .patch(nested_repo_patch),
         )
         .layer(DefaultBodyLimit::max(1024 * 1024));
 
@@ -165,6 +175,152 @@ async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
     Ok(Json(
         json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}),
     ))
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "service": "cast",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    let ok = state
+        .db
+        .execute(Statement::from_string(
+            state.db.get_database_backend(),
+            "SELECT 1",
+        ))
+        .await
+        .is_ok();
+    if ok {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ready",
+                "service": "cast",
+                "version": env!("CARGO_PKG_VERSION"),
+                "database": "ok",
+            })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "degraded",
+                "service": "cast",
+                "version": env!("CARGO_PKG_VERSION"),
+                "database": "error",
+            })),
+        )
+    }
+}
+
+async fn metrics(State(state): State<AppState>, identity: Identity) -> Result<Response, ApiError> {
+    let is_loopback = identity
+        .peer
+        .is_some_and(|ip| crate::server::config::normalize_ip(ip).is_loopback());
+    let is_admin = identity.allows(None, crate::server::token::Permission::Admin);
+    if !is_loopback && !is_admin {
+        return Err(if identity.signed_in() {
+            ApiError::Forbidden
+        } else {
+            ApiError::Unauthorized
+        });
+    }
+
+    let repos_total = repo::Entity::find()
+        .filter(repo::Column::Id.ne(exec::ADHOC_REPO_ID))
+        .count(&state.reader)
+        .await?;
+    let repos_enabled = repo::Entity::find()
+        .filter(repo::Column::Id.ne(exec::ADHOC_REPO_ID))
+        .filter(repo::Column::Enabled.eq(true))
+        .count(&state.reader)
+        .await?;
+    let builders_total = builder::Entity::find().count(&state.reader).await?;
+    let builders_enabled = builder::Entity::find()
+        .filter(builder::Column::Enabled.eq(true))
+        .count(&state.reader)
+        .await?;
+    let publish_pending = publish_queue::Entity::find()
+        .filter(publish_queue::Column::Status.is_in(["queued", "uploading", "post-build"]))
+        .count(&state.reader)
+        .await?;
+
+    let mut out = String::new();
+    out.push_str("# HELP cast_build_info Cast server build metadata.\n");
+    out.push_str("# TYPE cast_build_info gauge\n");
+    out.push_str(&format!(
+        "cast_build_info{{version=\"{}\"}} 1\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str("# HELP cast_repos_total Registered repositories.\n");
+    out.push_str("# TYPE cast_repos_total gauge\n");
+    out.push_str(&format!("cast_repos_total {repos_total}\n"));
+    out.push_str("# HELP cast_repos_enabled Enabled repositories.\n");
+    out.push_str("# TYPE cast_repos_enabled gauge\n");
+    out.push_str(&format!("cast_repos_enabled {repos_enabled}\n"));
+    out.push_str("# HELP cast_builders_total Registered builders.\n");
+    out.push_str("# TYPE cast_builders_total gauge\n");
+    out.push_str(&format!("cast_builders_total {builders_total}\n"));
+    out.push_str("# HELP cast_builders_enabled Enabled builders.\n");
+    out.push_str("# TYPE cast_builders_enabled gauge\n");
+    out.push_str(&format!("cast_builders_enabled {builders_enabled}\n"));
+    out.push_str("# HELP cast_publish_queue_pending Pending publication queue entries.\n");
+    out.push_str("# TYPE cast_publish_queue_pending gauge\n");
+    out.push_str(&format!("cast_publish_queue_pending {publish_pending}\n"));
+    out.push_str("# HELP cast_s3_storage_configured Whether external S3 storage is configured.\n");
+    out.push_str("# TYPE cast_s3_storage_configured gauge\n");
+    out.push_str(&format!(
+        "cast_s3_storage_configured {}\n",
+        u8::from(state.s3.is_some())
+    ));
+    out.push_str("# HELP cast_runs_total Runs grouped by status.\n");
+    out.push_str("# TYPE cast_runs_total gauge\n");
+    for status in [
+        "queued",
+        "evaluating",
+        "building",
+        "succeeded",
+        "failed",
+        "cancelled",
+    ] {
+        let count = run::Entity::find()
+            .filter(run::Column::Status.eq(status))
+            .count(&state.reader)
+            .await?;
+        out.push_str(&format!("cast_runs_total{{status=\"{status}\"}} {count}\n"));
+    }
+    out.push_str("# HELP cast_jobs_total Jobs grouped by status.\n");
+    out.push_str("# TYPE cast_jobs_total gauge\n");
+    for status in [
+        "queued",
+        "building",
+        "succeeded",
+        "cached",
+        "failed",
+        "cancelled",
+        "skipped",
+        "interrupted",
+        "unneeded",
+    ] {
+        let count = job::Entity::find()
+            .filter(job::Column::Status.eq(status))
+            .count(&state.reader)
+            .await?;
+        out.push_str(&format!("cast_jobs_total{{status=\"{status}\"}} {count}\n"));
+    }
+
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        out,
+    )
+        .into_response())
 }
 
 fn public_repo(
@@ -224,6 +380,15 @@ async fn repo_runs(
     State(state): State<AppState>,
     Path((owner, name)): Path<(String, String)>,
     Query(query): Query<RunQuery>,
+) -> Result<Json<Vec<run::Model>>, ApiError> {
+    repo_runs_inner(state, owner, name, query).await
+}
+
+async fn repo_runs_inner(
+    state: AppState,
+    owner: String,
+    name: String,
+    query: RunQuery,
 ) -> Result<Json<Vec<run::Model>>, ApiError> {
     if owner == exec::ADHOC_REPO_OWNER {
         return Err(ApiError::NotFound);
@@ -427,6 +592,15 @@ async fn get_repo(
     identity: Identity,
     Path((owner, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
+    get_repo_inner(state, identity, owner, name).await
+}
+
+async fn get_repo_inner(
+    state: AppState,
+    identity: Identity,
+    owner: String,
+    name: String,
+) -> Result<Json<Value>, ApiError> {
     if owner == exec::ADHOC_REPO_OWNER {
         return Err(ApiError::NotFound);
     }
@@ -471,6 +645,15 @@ pub(crate) async fn delete_repo(
     Path((owner, name)): Path<(String, String)>,
     identity: Identity,
 ) -> Result<StatusCode, ApiError> {
+    delete_repo_inner(state, owner, name, identity).await
+}
+
+async fn delete_repo_inner(
+    state: AppState,
+    owner: String,
+    name: String,
+    identity: Identity,
+) -> Result<StatusCode, ApiError> {
     access::require(
         &identity,
         &state,
@@ -506,6 +689,16 @@ pub(crate) async fn update_repo(
     identity: Identity,
     Json(update): Json<RepoUpdate>,
 ) -> Result<Json<repo::Model>, ApiError> {
+    update_repo_inner(state, owner, name, identity, update).await
+}
+
+async fn update_repo_inner(
+    state: AppState,
+    owner: String,
+    name: String,
+    identity: Identity,
+    update: RepoUpdate,
+) -> Result<Json<repo::Model>, ApiError> {
     access::require(
         &identity,
         &state,
@@ -525,4 +718,95 @@ pub(crate) async fn update_repo(
     let mut repo = found.into_active_model();
     repo.enabled = Set(update.enabled);
     Ok(Json(repo.update(&state.db).await?))
+}
+
+fn split_nested_repo(owner: &str, name: &str, rest: &str) -> Result<(String, String), ApiError> {
+    let rest = rest.trim_matches('/');
+    let full = if rest.is_empty() {
+        format!("{owner}/{name}")
+    } else {
+        format!("{owner}/{name}/{rest}")
+    };
+    let (repo_owner, repo_name) = full.rsplit_once('/').ok_or(ApiError::NotFound)?;
+    crate::server::core::api::validate_repo_owner(repo_owner).map_err(|_| ApiError::NotFound)?;
+    crate::server::core::api::validate_repo_component(repo_name).map_err(|_| ApiError::NotFound)?;
+    Ok((repo_owner.to_owned(), repo_name.to_owned()))
+}
+
+async fn nested_repo_get(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((owner, name, rest)): Path<(String, String, String)>,
+    Query(query): Query<RunQuery>,
+) -> Result<Response, ApiError> {
+    let trimmed = rest.trim_end_matches('/');
+    if let Some(prefix) = trimmed.strip_suffix("/runs") {
+        let (repo_owner, repo_name) = split_nested_repo(&owner, &name, prefix)?;
+        return Ok(repo_runs_inner(state, repo_owner, repo_name, query)
+            .await?
+            .into_response());
+    }
+    let (repo_owner, repo_name) = split_nested_repo(&owner, &name, trimmed)?;
+    Ok(get_repo_inner(state, identity, repo_owner, repo_name)
+        .await?
+        .into_response())
+}
+
+async fn nested_repo_post(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((owner, name, rest)): Path<(String, String, String)>,
+    body: axum::body::Body,
+) -> Result<Response, ApiError> {
+    let trimmed = rest.trim_end_matches('/');
+    if let Some(prefix) = trimmed.strip_suffix("/triggers") {
+        let (repo_owner, repo_name) = split_nested_repo(&owner, &name, prefix)?;
+        return crate::server::triggers::trigger_inner(
+            state, identity, repo_owner, repo_name, body,
+        )
+        .await;
+    }
+    if let Some(prefix) = trimmed.strip_suffix("/trigger") {
+        let (repo_owner, repo_name) = split_nested_repo(&owner, &name, prefix)?;
+        return Ok(trigger::start(state, identity, repo_owner, repo_name, None)
+            .await?
+            .into_response());
+    }
+    if let Some(prefix) = trimmed.strip_suffix("/dispatch") {
+        let (repo_owner, repo_name) = split_nested_repo(&owner, &name, prefix)?;
+        let bytes = axum::body::to_bytes(body, 64 * 1024)
+            .await
+            .map_err(|_| ApiError::BadRequest("invalid dispatch body".into()))?;
+        let dispatch: trigger::Dispatch = serde_json::from_slice(&bytes)
+            .map_err(|e| ApiError::BadRequest(format!("invalid dispatch body: {e}")))?;
+        return Ok(trigger::start(
+            state,
+            identity,
+            repo_owner,
+            repo_name,
+            Some(dispatch.inputs),
+        )
+        .await?
+        .into_response());
+    }
+    Err(ApiError::NotFound)
+}
+
+async fn nested_repo_delete(
+    State(state): State<AppState>,
+    Path((owner, name, rest)): Path<(String, String, String)>,
+    identity: Identity,
+) -> Result<StatusCode, ApiError> {
+    let (repo_owner, repo_name) = split_nested_repo(&owner, &name, &rest)?;
+    delete_repo_inner(state, repo_owner, repo_name, identity).await
+}
+
+async fn nested_repo_patch(
+    State(state): State<AppState>,
+    Path((owner, name, rest)): Path<(String, String, String)>,
+    identity: Identity,
+    Json(update): Json<RepoUpdate>,
+) -> Result<Json<repo::Model>, ApiError> {
+    let (repo_owner, repo_name) = split_nested_repo(&owner, &name, &rest)?;
+    update_repo_inner(state, repo_owner, repo_name, identity, update).await
 }

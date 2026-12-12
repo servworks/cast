@@ -187,6 +187,16 @@ async fn trigger(
     Path((owner, name)): Path<(String, String)>,
     body: axum::body::Body,
 ) -> Result<Response, ApiError> {
+    trigger_inner(state, identity, owner, name, body).await
+}
+
+pub(crate) async fn trigger_inner(
+    state: AppState,
+    identity: Identity,
+    owner: String,
+    name: String,
+    body: axum::body::Body,
+) -> Result<Response, ApiError> {
     access::require(
         &identity,
         &state,

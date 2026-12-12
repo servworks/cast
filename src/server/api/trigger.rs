@@ -34,7 +34,7 @@ pub(crate) async fn trigger(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Dispatch {
     #[serde(default)]
-    inputs: std::collections::BTreeMap<String, String>,
+    pub(crate) inputs: std::collections::BTreeMap<String, String>,
 }
 
 async fn dispatch(

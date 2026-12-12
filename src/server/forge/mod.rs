@@ -35,12 +35,7 @@ async fn serve(config: Arc<config::Config>) -> Result<()> {
 }
 
 pub async fn run(config_path: PathBuf) -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "cast=info".into()),
-        )
-        .init();
+    crate::server::serve::init_tracing();
     let result = match config::Config::load(&config_path) {
         Ok(config) => serve(Arc::new(config)).await,
         Err(error) => Err(error),

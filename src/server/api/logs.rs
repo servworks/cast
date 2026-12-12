@@ -103,7 +103,28 @@ async fn whole_record(
     log: log::Model,
     permit: OwnedSemaphorePermit,
 ) -> Result<Response, ApiError> {
-    let (plan, _) = state.logs.plan(&log.id, Path::new(&log.path)).await?;
+    let plan = match state.logs.plan(&log.id, Path::new(&log.path)).await {
+        Ok((plan, _)) => plan,
+        Err(local_err) => {
+            if let Some(s3) = &state.s3
+                && let Some(bytes) = s3
+                    .get_object(&format!("logs/{}", log.id))
+                    .await
+                    .map_err(ApiError::Internal)?
+            {
+                drop(permit);
+                return Ok((
+                    [
+                        (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    bytes,
+                )
+                    .into_response());
+            }
+            return Err(local_err.into());
+        }
+    };
     let mut chunks = logs::chunks(plan);
     let body = async_stream::stream! {
         let _permit = permit;
@@ -236,9 +257,34 @@ async fn artifact(
     }
     let permit = permit(&state, &identity)?;
     let path = crate::server::ci::artifact_file(&state, &row.run_id, &job, &name);
-    let mut file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|_| ApiError::NotFound)?;
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(_) => {
+            if let Some(s3) = &state.s3 {
+                let key = format!(
+                    "artifacts/{}/{}/{}",
+                    row.run_id,
+                    job,
+                    crate::server::core::artifacts::file_name(&name)
+                );
+                if let Some(bytes) = s3.get_object(&key).await.map_err(ApiError::Internal)? {
+                    drop(permit);
+                    return Ok((
+                        [
+                            (header::CONTENT_TYPE, "application/x-tar".to_owned()),
+                            (
+                                header::CONTENT_DISPOSITION,
+                                format!("attachment; filename=\"{name}.tar\""),
+                            ),
+                        ],
+                        bytes,
+                    )
+                        .into_response());
+                }
+            }
+            return Err(ApiError::NotFound);
+        }
+    };
     let body = async_stream::stream! {
         use tokio::io::AsyncReadExt;
         let _permit = permit;

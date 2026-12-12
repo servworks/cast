@@ -116,6 +116,57 @@ impl Pipeline {
             state.clone(),
             stopped.clone(),
         ));
+        let effective_token = state.config.effective_token();
+        if let (Some(jwks_url), Some(token_key)) = (
+            effective_token.jwks_url.filter(|u| !u.trim().is_empty()),
+            state.token_key.as_ref(),
+        ) {
+            let interval = Duration::from_secs(effective_token.jwks_refresh_secs);
+            let handle = token_key
+                .verifier()
+                .spawn_jwks_refresher(jwks_url, interval);
+            let mut jwks_stop = stopped.clone();
+            tasks.spawn(async move {
+                let _ = jwks_stop.changed().await;
+                handle.abort();
+            });
+        }
+        if let Some(revocations_url) = effective_token
+            .revocations_url
+            .filter(|u| !u.trim().is_empty())
+        {
+            let db = state.db.clone();
+            let handle = oath::revocation::spawn_revocation_poller(
+                oath::revocation::RevocationPollerConfig {
+                    url: revocations_url,
+                    bearer_token: None,
+                    interval: Duration::from_secs(effective_token.revocations_poll_secs),
+                },
+                move |entries| {
+                    let db = db.clone();
+                    async move {
+                        for entry in entries {
+                            if let Err(error) = crate::server::access::upsert_revocation_tombstone(
+                                &db,
+                                &entry.jti,
+                                Some(&entry.subject),
+                                Some(entry.expires_at),
+                            )
+                            .await
+                            {
+                                tracing::warn!(jti = %entry.jti, %error, "recording polled revocation");
+                            }
+                        }
+                        Ok(())
+                    }
+                },
+            );
+            let mut rev_stop = stopped.clone();
+            tasks.spawn(async move {
+                let _ = rev_stop.changed().await;
+                handle.abort();
+            });
+        }
         tasks.spawn(eval_loop(state, Arc::new(cgroups), stopped));
         Ok(Self { stop, tasks })
     }

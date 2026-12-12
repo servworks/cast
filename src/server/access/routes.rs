@@ -6,15 +6,20 @@ use std::{
 
 use axum::{
     Form, Json, Router,
+    body::Bytes,
     extract::{ConnectInfo, Path, Query, State},
     http::{Extensions, HeaderMap, StatusCode, header},
     middleware,
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
-use oath::token::{TokenExchangeResponse, WhoamiResponse};
+use oath::token::{
+    REVOCATION_SIGNATURE_HEADER, RevocationWebhookPayload, TokenExchangeResponse, WhoamiResponse,
+    verify_revocation_webhook,
+};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, Set, sea_query::OnConflict,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -51,6 +56,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/auth/ssh-keys/{id}", delete(delete_ssh_key))
         .route("/api/v1/auth/ssh/challenge", post(ssh_challenge))
         .route("/api/v1/auth/ssh/verify", post(ssh_verify))
+        .route("/api/v1/internal/revocations", post(receive_revocation))
         .layer(middleware::map_response(private_response))
 }
 
@@ -611,4 +617,87 @@ async fn ssh_verify(
         None,
     )
     .await
+}
+
+/// Inserts or marks a JTI as revoked in `cast`'s token ledger.
+pub async fn upsert_revocation_tombstone(
+    db: &DatabaseConnection,
+    jti: &str,
+    subject: Option<&str>,
+    expires_at: Option<i64>,
+) -> anyhow::Result<()> {
+    let jti = jti.trim();
+    anyhow::ensure!(
+        !jti.is_empty() && jti.len() <= 256 && !jti.chars().any(char::is_control),
+        "invalid revocation jti"
+    );
+    let subject = subject
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+        .unwrap_or("external");
+    token::Entity::insert(token::ActiveModel {
+        id: Set(jti.to_owned()),
+        name: Set("revoked-external".into()),
+        subject: Set(subject.to_owned()),
+        scopes: Set(json!({})),
+        expiry: Set(expires_at.unwrap_or(0)),
+        issued_by: Set("revocation".into()),
+        revoked: Set(true),
+    })
+    .on_conflict(
+        OnConflict::column(token::Column::Id)
+            .update_column(token::Column::Revoked)
+            .to_owned(),
+    )
+    .exec(db)
+    .await?;
+    Ok(())
+}
+
+async fn receive_revocation(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let mut authorized = false;
+    let effective = state.config.effective_token();
+    if let Some(secret_path) = effective.revocation_webhook_secret_file.as_deref()
+        && let Some(sig) = super::single(&headers, REVOCATION_SIGNATURE_HEADER)
+    {
+        let secret = oath::config::load_secret_file(secret_path, "revocation-webhook-secret-file")
+            .map_err(ApiError::Internal)?;
+        if verify_revocation_webhook(secret.as_bytes(), &body, sig) {
+            authorized = true;
+        }
+    }
+    if !authorized {
+        let peer = extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| *addr);
+        let identity = super::authenticate(&state, &headers, peer).await?;
+        if !identity.signed_in() || identity.auth_method != "jwt" {
+            return Err(ApiError::Unauthorized);
+        }
+        if !identity.allows(None, Permission::Admin) {
+            return Err(ApiError::Forbidden);
+        }
+    }
+    let payload: RevocationWebhookPayload = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid revocation payload: {e}")))?;
+    let jti = payload.jti.trim();
+    if jti.is_empty() || jti.len() > 256 || jti.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest("invalid revocation jti".into()));
+    }
+    if payload.revoked {
+        upsert_revocation_tombstone(
+            &state.db,
+            jti,
+            payload.subject.as_deref(),
+            payload.expires_at,
+        )
+        .await
+        .map_err(ApiError::Internal)?;
+    }
+    Ok(Json(json!({ "revoked": payload.revoked, "jti": jti })))
 }

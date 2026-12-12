@@ -152,6 +152,21 @@ impl Uploads {
             };
             self.stored.push(artifact.clone());
             write_index(&self.directory, &self.stored)?;
+            if let Some(s3) = &state.s3 {
+                let file_name = crate::server::core::artifacts::file_name(&artifact.name);
+                let art_key = format!("artifacts/{}/{}/{file_name}", self.run, self.job);
+                if let Err(error) = s3.put_file(&art_key, &path, "application/x-tar").await {
+                    tracing::warn!(key = %art_key, %error, "mirroring artifact to S3 failed");
+                }
+                let index_key = format!("artifacts/{}/{}/{INDEX}", self.run, self.job);
+                if let Ok(index_bytes) = serde_json::to_vec(&self.stored)
+                    && let Err(error) = s3
+                        .put_object(&index_key, index_bytes, "application/json")
+                        .await
+                {
+                    tracing::warn!(key = %index_key, %error, "mirroring artifact index to S3 failed");
+                }
+            }
             return Ok(Some(artifact));
         }
         if self.current.is_none() {

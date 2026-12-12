@@ -6,20 +6,18 @@ pub mod logs;
 pub mod runs;
 pub mod step;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::process::ExitCode;
 
 use crate::server::core::api::AddRepo;
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use cli::{
     Args, ArtifactCommand, BuilderCommand, Command, JobCommand, RepoCommand, SecretCommand,
     SshKeyCommand, SystemCommand,
 };
-use config::{Config, Server};
+use config::Config;
 use http::{Api, component, print_json, repo_path};
 use reqwest::Method;
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 
 pub async fn run(args: Args) -> ExitCode {
     let result = tokio::select! {
@@ -68,7 +66,7 @@ async fn execute(args: Args) -> Result<u8> {
         let api = if use_remote && !list {
             let path = args.config.map(Ok).unwrap_or_else(config::default_path)?;
             let cfg = Config::load(&path)?;
-            let server = cfg.resolve(args.server.as_deref())?;
+            let server = config::resolve_server(&cfg, args.server.as_deref())?;
             Some(Api::new(&server)?)
         } else {
             None
@@ -113,26 +111,14 @@ async fn execute(args: Args) -> Result<u8> {
             ensure!(!name.is_empty(), "server name cannot be empty");
             config::ensure_transport(&url, insecure_http)?;
             let token = if web {
-                Some(login_web(&url, insecure_http).await?)
+                Some(oath::client::run_web_login(&url).await?)
             } else if ssh {
-                Some(login_ssh(&url, identity, insecure_http).await?)
+                let ns = oath::flows::ssh_login_namespace("cast")?;
+                Some(oath::client::run_ssh_login(&url, &ns, identity.as_deref()).await?)
             } else {
-                match token.as_deref() {
-                    Some("-") => Some(config::read_token(std::io::stdin().lock())?),
-                    Some(_) => {
-                        eprintln!(
-                            "warning: a token passed as an argument is visible in shell history and process listings; use - or CAST_TOKEN"
-                        );
-                        token
-                    }
-                    None => match std::env::var("CAST_TOKEN") {
-                        Ok(token) if !token.is_empty() => Some(token),
-                        _ => config::prompt_token()?,
-                    },
-                }
+                oath::client::resolve_direct_token(config::APP, token.as_deref())?
             };
-            let mut server = Server::new(url, token)?;
-            server.insecure_http = insecure_http;
+            let server = config::new_server(url, token, insecure_http)?;
             config.servers.insert(name.clone(), server);
             if set_default || config.default_server.is_none() {
                 config.default_server = Some(name);
@@ -141,14 +127,13 @@ async fn execute(args: Args) -> Result<u8> {
             return Ok(0);
         }
         Command::Use { name } => {
-            config.selected(Some(&name))?;
-            config.default_server = Some(name);
+            config.set_default(&name)?;
             config.save(&path)?;
             return Ok(0);
         }
         command => command,
     };
-    let server = config.resolve(args.server.as_deref())?;
+    let server = config::resolve_server(&config, args.server.as_deref())?;
     let api = Api::new(&server)?;
     let value = match command {
         Command::Health => api.request(Method::GET, "health", None).await?,
@@ -278,230 +263,6 @@ async fn ssh_key(api: &Api, command: SshKeyCommand) -> Result<Value> {
             .await
         }
     }
-}
-
-async fn receive_callback(
-    listener: &tokio::net::TcpListener,
-    port: u16,
-    timeout: std::time::Duration,
-) -> Result<(String, String)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let remaining = deadline
-            .checked_duration_since(tokio::time::Instant::now())
-            .context("timed out waiting for browser login callback")?;
-        let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
-            .await
-            .context("timed out waiting for browser login callback")??;
-        let mut buf = Vec::with_capacity(1024);
-        let read_res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let mut chunk = [0u8; 1024];
-            let mut limited = (&mut stream).take(8192);
-            loop {
-                let n = limited.read(&mut chunk).await?;
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(2).any(|w| w == b"\r\n") || buf.contains(&b'\n') {
-                    break;
-                }
-            }
-            Ok::<_, std::io::Error>(())
-        })
-        .await;
-        if read_res.is_err() || matches!(read_res, Ok(Err(_))) || buf.is_empty() {
-            continue;
-        }
-        let line_end = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
-        let Ok(request_line) = std::str::from_utf8(&buf[..line_end]) else {
-            continue;
-        };
-        let Some(target) = request_line.split_whitespace().nth(1) else {
-            continue;
-        };
-        let Ok(parsed) = url::Url::parse(&format!("http://127.0.0.1:{port}{target}")) else {
-            continue;
-        };
-        if parsed.path() != "/callback" {
-            let reply = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(reply.as_bytes()).await;
-            let _ = stream.shutdown().await;
-            continue;
-        }
-        let mut code = None;
-        let mut got_state = None;
-        for (k, v) in parsed.query_pairs() {
-            match k.as_ref() {
-                "code" => code = Some(v.into_owned()),
-                "state" => got_state = Some(v.into_owned()),
-                _ => {}
-            }
-        }
-        let body = "<!doctype html><p>Signed in to cast. You may close this tab.</p>";
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(reply.as_bytes()).await;
-        let _ = stream.shutdown().await;
-        let code = code.context("callback missing code parameter")?;
-        let got_state = got_state.context("callback missing state parameter")?;
-        return Ok((code, got_state));
-    }
-}
-
-async fn login_web(url: &url::Url, insecure_http: bool) -> Result<String> {
-    let mut server = Server::new(url.clone(), None)?;
-    server.insecure_http = insecure_http;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let mut state_bytes = [0u8; 32];
-    getrandom::fill(&mut state_bytes)
-        .map_err(|error| anyhow::anyhow!("random entropy failed: {error}"))?;
-    let state = URL_SAFE_NO_PAD.encode(state_bytes);
-    let callback = format!("http://127.0.0.1:{port}/callback");
-    let mut login_url = server.url.join("api/v1/auth/cli-login")?;
-    login_url
-        .query_pairs_mut()
-        .append_pair("callback", &callback)
-        .append_pair("state", &state);
-    eprintln!("Open this URL in your browser to sign in:\n  {login_url}");
-    let _ = std::process::Command::new("xdg-open")
-        .arg(login_url.as_str())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-
-    let (code, got_state) =
-        receive_callback(&listener, port, std::time::Duration::from_secs(300)).await?;
-    ensure!(
-        got_state.len() == state.len() && bool::from(got_state.as_bytes().ct_eq(state.as_bytes())),
-        "browser login state mismatch"
-    );
-
-    let api = Api::new(&server)?;
-    let exchanged = api
-        .request(
-            Method::POST,
-            "auth/cli-exchange",
-            Some(json!({"code": code, "state": state})),
-        )
-        .await?;
-    exchanged["token"]
-        .as_str()
-        .map(str::to_owned)
-        .context("cli-exchange response missing token")
-}
-
-async fn login_ssh(
-    url: &url::Url,
-    identity: Option<PathBuf>,
-    insecure_http: bool,
-) -> Result<String> {
-    use tokio::io::AsyncWriteExt;
-    let identity = match identity {
-        Some(path) => path,
-        None => {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .context("set HOME or pass --identity")?;
-            let ssh_dir = home.join(".ssh");
-            ["id_ed25519", "id_ecdsa", "id_rsa"]
-                .into_iter()
-                .map(|name| ssh_dir.join(name))
-                .find(|path| path.is_file())
-                .context("no default SSH key found in ~/.ssh; pass --identity")?
-        }
-    };
-    let mut pub_os = identity.as_os_str().to_owned();
-    pub_os.push(".pub");
-    let pub_path = PathBuf::from(pub_os);
-    let public_key = if pub_path.is_file() {
-        std::fs::read_to_string(&pub_path)
-            .with_context(|| format!("reading {}", pub_path.display()))?
-            .trim()
-            .to_owned()
-    } else {
-        let output = tokio::process::Command::new("ssh-keygen")
-            .args(["-y", "-f"])
-            .arg(&identity)
-            .output()
-            .await
-            .context("running ssh-keygen -y")?;
-        ensure!(
-            output.status.success(),
-            "ssh-keygen -y failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)
-            .context("invalid UTF-8 from ssh-keygen")?
-            .trim()
-            .to_owned()
-    };
-
-    let mut server = Server::new(url.clone(), None)?;
-    server.insecure_http = insecure_http;
-    let api = Api::new(&server)?;
-    let challenge_res = api
-        .request(Method::POST, "auth/ssh/challenge", Some(json!({})))
-        .await?;
-    let challenge_id = challenge_res["challenge_id"]
-        .as_str()
-        .context("missing challenge_id")?;
-    let challenge = challenge_res["challenge"]
-        .as_str()
-        .context("missing challenge")?;
-    let namespace = challenge_res["namespace"]
-        .as_str()
-        .context("missing namespace")?;
-    let expected_namespace = oath::flows::ssh_login_namespace("cast")?;
-    ensure!(
-        namespace == expected_namespace,
-        "unexpected SSH signing namespace {namespace:?}"
-    );
-    ensure!(
-        challenge.len() == 64 && challenge.bytes().all(|b| b.is_ascii_hexdigit()),
-        "unexpected SSH challenge format"
-    );
-
-    let mut child = tokio::process::Command::new("ssh-keygen")
-        .args(["-Y", "sign", "-f"])
-        .arg(&identity)
-        .args(["-n", namespace])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("spawning ssh-keygen -Y sign")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(challenge.as_bytes()).await?;
-    }
-    let output = child.wait_with_output().await?;
-    ensure!(
-        output.status.success(),
-        "ssh-keygen -Y sign failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let signature = String::from_utf8(output.stdout).context("invalid UTF-8 from ssh-keygen")?;
-
-    let verified = api
-        .request(
-            Method::POST,
-            "auth/ssh/verify",
-            Some(json!({
-                "challenge_id": challenge_id,
-                "public_key": public_key,
-                "signature": signature,
-            })),
-        )
-        .await?;
-    verified["token"]
-        .as_str()
-        .map(str::to_owned)
-        .context("ssh/verify response missing token")
 }
 
 async fn repo(api: &Api, command: RepoCommand) -> Result<Value> {
@@ -800,42 +561,4 @@ async fn builder(api: &Api, command: BuilderCommand) -> Result<u8> {
     };
     print_json(&value)?;
     Ok(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[tokio::test]
-    async fn web_callback_ignores_stray_requests_and_reads_callback() -> Result<()> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let port = addr.port();
-        let server = tokio::spawn(async move {
-            receive_callback(&listener, port, std::time::Duration::from_secs(5)).await
-        });
-
-        let mut stray = tokio::net::TcpStream::connect(addr).await?;
-        stray
-            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .await?;
-        let mut stray_reply = Vec::new();
-        stray.read_to_end(&mut stray_reply).await?;
-        assert!(String::from_utf8_lossy(&stray_reply).starts_with("HTTP/1.1 404"));
-
-        let mut good = tokio::net::TcpStream::connect(addr).await?;
-        good.write_all(
-            b"GET /callback?code=abc123&state=xyz789 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        )
-        .await?;
-        let mut good_reply = Vec::new();
-        good.read_to_end(&mut good_reply).await?;
-        assert!(String::from_utf8_lossy(&good_reply).starts_with("HTTP/1.1 200"));
-
-        let (code, state) = server.await??;
-        assert_eq!(code, "abc123");
-        assert_eq!(state, "xyz789");
-        Ok(())
-    }
 }

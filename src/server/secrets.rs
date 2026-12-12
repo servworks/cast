@@ -41,7 +41,8 @@ async fn key(state: &AppState) -> Result<LessSafeKey> {
         .key_file
         .as_ref()
         .context("secrets are disabled; set secrets.key-file")?;
-    let text = tokio::fs::read_to_string(path)
+    let resolved = oath::config::resolve_credential_path(path);
+    let text = tokio::fs::read_to_string(&resolved)
         .await
         .context("reading secrets.key-file")?;
     let text = text.trim();

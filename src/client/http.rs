@@ -14,8 +14,11 @@ pub struct Api {
 impl Api {
     pub fn new(server: &Server) -> Result<Self> {
         crate::client::config::ensure_transport(&server.url, server.insecure_http)?;
-        let mut resolved = Server::new(server.url.clone(), server.resolve_token()?)?;
-        resolved.insecure_http = server.insecure_http;
+        let resolved = crate::client::config::new_server(
+            server.url.clone(),
+            server.resolved_token()?,
+            server.insecure_http,
+        )?;
         Ok(Self {
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -133,11 +136,11 @@ pub fn component(value: &str) -> Result<&str> {
 
 pub fn repo_path(repo: &str) -> Result<String> {
     let (owner, name) = repo
-        .split_once('/')
+        .rsplit_once('/')
         .context("repository must be owner/name")?;
-    crate::server::core::api::validate_repo_component(owner)?;
+    crate::server::core::api::validate_repo_owner(owner)?;
     crate::server::core::api::validate_repo_component(name)?;
-    Ok(format!("repos/{owner}/{name}"))
+    Ok(format!("repos/{}/{name}", owner.replace('/', "%2F")))
 }
 
 pub fn print_json(value: &Value) -> Result<()> {

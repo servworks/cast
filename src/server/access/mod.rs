@@ -13,7 +13,7 @@ pub(crate) mod flows;
 pub(crate) mod oidc;
 mod routes;
 pub(crate) mod sessions;
-pub use routes::routes;
+pub use routes::{routes, upsert_revocation_tombstone};
 
 #[derive(Clone, Default)]
 pub struct Identity {
@@ -91,7 +91,7 @@ pub(crate) fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
     oath::proxy::get_single_header(headers, name).ok().flatten()
 }
 
-async fn authenticate(
+pub(crate) async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     peer: Option<SocketAddr>,

@@ -25,7 +25,30 @@ async fn save_metadata(state: &AppState, id: &str, metadata: Metadata) -> Result
 }
 
 pub async fn finish(state: &AppState, id: &str, capture: &Arc<LiveLog>) -> Result<()> {
-    save_metadata(state, id, capture.close().await?).await
+    let metadata = capture.close().await?;
+    save_metadata(state, id, metadata).await?;
+    if let Some(s3) = &state.s3
+        && let Some(record) = log::Entity::find_by_id(id).one(&state.db).await?
+    {
+        match state.logs.snapshot(id, Path::new(&record.path)).await {
+            Ok(snapshot) => {
+                if let Err(error) = s3
+                    .put_object(
+                        &format!("logs/{id}"),
+                        snapshot.bytes,
+                        "text/plain; charset=utf-8",
+                    )
+                    .await
+                {
+                    tracing::warn!(log = id, %error, "mirroring log to S3 failed");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(log = id, %error, "reading log snapshot for S3 mirror failed");
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn recover(state: &AppState, id: &str) -> Result<()> {

@@ -536,7 +536,57 @@ pub async fn store_batch(state: &AppState, compressed: Bytes) -> Result<(usize, 
     }
     tx.commit().await?;
 
+    if let Some(s3) = &state.s3 {
+        for hash in unique.keys() {
+            let local = blob_path(&state.config.state.path, hash);
+            let key = format!("cas/{}/{hash}", &hash[..2]);
+            if let Err(error) = s3.put_file(&key, &local, "application/octet-stream").await {
+                tracing::warn!(key = %key, %error, "mirroring CAS blob to S3 failed");
+            }
+        }
+    }
+
     Ok((unique.len(), total_bytes))
+}
+
+/// Fetches a missing CAS blob from S3 (when configured), verifies its BLAKE3 digest,
+/// and persists it atomically to local CAS storage.
+pub async fn hydrate_blob_from_s3(state: &AppState, hash: &str) -> Result<bool> {
+    validate_hash(hash)?;
+    let target = blob_path(&state.config.state.path, hash);
+    if target.is_file() {
+        return Ok(true);
+    }
+    let Some(s3) = &state.s3 else {
+        return Ok(false);
+    };
+    let key = format!("cas/{}/{hash}", &hash[..2]);
+    let Some(data) = s3.get_object(&key).await? else {
+        return Ok(false);
+    };
+    let actual = blake3::hash(&data).to_hex().to_string();
+    ensure!(
+        actual == hash,
+        "S3 CAS blob {key} hash mismatch: expected {hash}, got {actual}"
+    );
+    let target_clone = target.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if let Some(parent) = target_clone.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut tmp = NamedTempFile::new_in(target_clone.parent().unwrap())?;
+        tmp.write_all(&data)?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o444))?;
+        tmp.as_file().sync_all()?;
+        match tmp.persist_noclobber(&target_clone) {
+            Ok(_) => Ok(()),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err.error.into()),
+        }
+    })
+    .await??;
+    Ok(true)
 }
 
 /// Verifies every blob referenced by `manifest` is present, matches stored size, and stays within `MAX_TREE_BYTES`.

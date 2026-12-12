@@ -617,8 +617,9 @@ async fn retry(
 
 async fn token(path: Option<&PathBuf>, label: &str) -> Result<String> {
     let path = path.with_context(|| format!("{label} token file is not configured"))?;
+    let resolved = oath::config::resolve_credential_path(path);
     let mut value = String::new();
-    tokio::fs::File::open(path)
+    tokio::fs::File::open(&resolved)
         .await
         .with_context(|| format!("opening {label} token file"))?
         .take(65537)
@@ -630,6 +631,57 @@ async fn token(path: Option<&PathBuf>, label: &str) -> Result<String> {
         "invalid {label} token file length"
     );
     Ok(value.trim().to_owned())
+}
+
+async fn resolve_publish_token(state: &AppState, is_pin: bool) -> Result<String> {
+    let config = &state.config.publish;
+    let fallback_file = if is_pin {
+        config.pin_token_file.as_ref().or_else(|| {
+            config
+                .pin_endpoint
+                .is_none()
+                .then_some(config.bank_token_file.as_ref())
+                .flatten()
+        })
+    } else {
+        config.bank_token_file.as_ref()
+    };
+    let label = if is_pin { "pin" } else { "bank" };
+    if let Some(exchange_url) = &config.token_exchange_url {
+        let subject_file = config.subject_token_file.as_ref().or(fallback_file);
+        let subject_token = token(subject_file, label).await?;
+        let audience = if is_pin {
+            config
+                .pin_audience
+                .as_deref()
+                .or(config.bank_audience.as_deref())
+                .unwrap_or("bank")
+        } else {
+            config.bank_audience.as_deref().unwrap_or("bank")
+        };
+        let key = (
+            exchange_url.to_string(),
+            audience.to_owned(),
+            subject_token.clone(),
+        );
+        let exchanger = {
+            let mut guard = state.publish_exchangers.lock().await;
+            if let Some(existing) = guard.get(&key) {
+                existing.clone()
+            } else {
+                let created = std::sync::Arc::new(oath::client::TokenExchanger::new(
+                    exchange_url.as_str(),
+                    subject_token,
+                    audience,
+                    config.token_exchange_ttl_secs,
+                )?);
+                guard.insert(key, created.clone());
+                created
+            }
+        };
+        return exchanger.get_token().await;
+    }
+    token(fallback_file, label).await
 }
 
 pub fn pin_key(endpoint: &url::Url, name: &str) -> Result<(url::Url, String)> {
@@ -799,7 +851,7 @@ async fn publish(
             upstream: config.upstream.clone(),
             pins: config.pin_endpoint.clone(),
         },
-        token(config.bank_token_file.as_ref(), "bank")
+        resolve_publish_token(state, false)
             .await
             .map_err(crate::server::core::publish::permanent)?,
     )?;
@@ -810,14 +862,7 @@ async fn publish(
         let primary = snapshot
             .primary()
             .map_err(crate::server::core::publish::permanent)?;
-        let pin_token_file = config.pin_token_file.as_ref().or_else(|| {
-            config
-                .pin_endpoint
-                .is_none()
-                .then_some(config.bank_token_file.as_ref())
-                .flatten()
-        });
-        let pin_token = token(pin_token_file, "pin")
+        let pin_token = resolve_publish_token(state, true)
             .await
             .map_err(crate::server::core::publish::permanent)?;
         if !cancelled(state, queued, snapshot).await?
@@ -884,7 +929,7 @@ pub async fn publish_job_artifacts(
             upstream: config.upstream.clone(),
             pins: config.pin_endpoint.clone(),
         },
-        token(config.bank_token_file.as_ref(), "bank").await?,
+        resolve_publish_token(state, false).await?,
     )?;
 
     let artifacts = crate::server::ci::artifact_index(state, &parent.id, &spec.name);

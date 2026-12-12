@@ -24,6 +24,7 @@ pub mod retention;
 pub mod reuse;
 pub mod roots;
 pub mod rules;
+pub mod s3;
 pub mod scheduler;
 pub mod schedules;
 pub mod secrets;
@@ -37,6 +38,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use sea_orm::DatabaseConnection;
 
+type PublishExchangerMap =
+    std::collections::HashMap<(String, String, String), Arc<oath::client::TokenExchanger>>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<config::Config>,
@@ -44,7 +48,9 @@ pub struct AppState {
     /// Read-only connections for pages and listings; the same pool as `db` except on SQLite files.
     pub reader: DatabaseConnection,
     pub token_key: Option<crate::server::token::TokenKey>,
+    pub s3: Option<Arc<s3::S3Client>>,
     pub(crate) proxy_auth: Option<Arc<oath::config::LoadedProxyAuth>>,
+    pub(crate) publish_exchangers: Arc<tokio::sync::Mutex<PublishExchangerMap>>,
     pub(crate) auth_flows: Arc<access::flows::AuthFlows>,
     pub(crate) builders_lock: Arc<tokio::sync::Mutex<()>>,
     pub logs: Arc<logs::Hub>,
@@ -89,6 +95,13 @@ impl AppState {
             tokio::fs::create_dir_all(config.state.path.join(directory)).await?;
         }
         let token_key = config.token_key()?;
+        let s3 = config
+            .storage
+            .s3
+            .clone()
+            .map(s3::S3Client::new)
+            .transpose()?
+            .map(Arc::new);
         let proxy_auth = config.proxy_auth()?.map(Arc::new);
         let db = database::connect(&config.database.url).await?;
         let reader = database::reader(&config.database.url, &db).await?;
@@ -98,7 +111,9 @@ impl AppState {
             db,
             reader,
             token_key,
+            s3,
             proxy_auth,
+            publish_exchangers: Arc::default(),
             auth_flows: Arc::default(),
             builders_lock: Arc::new(tokio::sync::Mutex::new(())),
             logs: Arc::new(logs::Hub::default()),

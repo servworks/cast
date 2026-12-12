@@ -81,8 +81,9 @@ pub(crate) async fn prepare_key(state: &AppState) -> Result<Option<std::path::Pa
     let Some(source) = &state.config.build.ssh_key_file else {
         return Ok(None);
     };
+    let resolved = oath::config::resolve_credential_path(source);
     let mut bytes = Vec::new();
-    tokio::fs::File::open(source)
+    tokio::fs::File::open(&resolved)
         .await
         .context("opening builder SSH credential")?
         .take(65537)

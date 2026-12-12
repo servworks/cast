@@ -59,12 +59,28 @@ pub fn validate_repo_component(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Validates a repository owner, allowing either a single segment (`owner`) or
+/// slash-separated nested namespace segments (`org/team/sub`).
+pub fn validate_repo_owner(value: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !value.is_empty() && value.len() <= 200,
+        "repository owner must be 1..=200 characters"
+    );
+    for segment in value.split('/') {
+        validate_repo_component(segment)?;
+    }
+    Ok(())
+}
+
 impl AddRepo {
     pub fn validate(&self) -> anyhow::Result<()> {
-        validate_repo_component(&self.owner)?;
+        validate_repo_owner(&self.owner)?;
         validate_repo_component(&self.name)?;
         anyhow::ensure!(
-            self.owner != crate::server::api::exec::ADHOC_REPO_OWNER,
+            self.owner != crate::server::api::exec::ADHOC_REPO_OWNER
+                && !self
+                    .owner
+                    .starts_with(&format!("{}/", crate::server::api::exec::ADHOC_REPO_OWNER)),
             "repository owner {:?} is reserved",
             crate::server::api::exec::ADHOC_REPO_OWNER
         );

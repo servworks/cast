@@ -403,6 +403,7 @@ async fn fixture(kind: Kind) -> Result<Fixture> {
                 token_file: Some(forge_token),
                 status_context: "cast".into(),
                 job_statuses: true,
+                release_link_only: false,
             },
         )]),
     });

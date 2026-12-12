@@ -33,6 +33,8 @@ pub struct Instance {
     pub status_context: String,
     #[serde(default = "enabled")]
     pub job_statuses: bool,
+    #[serde(default, alias = "release_link_only")]
+    pub release_link_only: bool,
 }
 
 fn context() -> String {
@@ -177,10 +179,11 @@ impl Config {
 }
 
 pub async fn secret(path: &std::path::Path) -> Result<Vec<u8>> {
+    let resolved = oath::config::resolve_credential_path(path);
     let mut bytes = Vec::new();
-    tokio::fs::File::open(path)
+    tokio::fs::File::open(&resolved)
         .await
-        .with_context(|| format!("opening credential {}", path.display()))?
+        .with_context(|| format!("opening credential {}", resolved.display()))?
         .take(4097)
         .read_to_end(&mut bytes)
         .await?;
@@ -223,6 +226,7 @@ mod tests {
             token_file: None,
             status_context: context(),
             job_statuses: true,
+            release_link_only: false,
         }
     }
 

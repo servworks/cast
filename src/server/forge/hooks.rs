@@ -45,6 +45,16 @@ pub fn router(hooks: Hooks) -> Router {
         .route("/api/v1/hooks/github", post(github))
         .route("/api/v1/hooks/gitea", post(gitea))
         .route("/health", get(|| async { "ok" }))
+        .route(
+            "/healthz",
+            get(|| async {
+                Json(json!({
+                    "status": "ok",
+                    "service": "cast-forge",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }))
+            }),
+        )
         .with_state(hooks)
 }
 

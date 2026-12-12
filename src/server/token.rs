@@ -247,17 +247,23 @@ impl TokenKey {
         let hs512 = cfg
             .hs512_secret_file
             .as_deref()
-            .map(|path| oath::token::load_hmac_key_file(path, 64))
+            .map(|path| {
+                oath::token::load_hmac_key_file(&oath::config::resolve_credential_path(path), 64)
+            })
             .transpose()?;
         let mldsa65_sk = cfg
             .mldsa65_secret_file
             .as_deref()
-            .map(oath::token::load_mldsa65_secret_file)
+            .map(|path| {
+                oath::token::load_mldsa65_secret_file(&oath::config::resolve_credential_path(path))
+            })
             .transpose()?;
         let mldsa65_pk = cfg
             .mldsa65_pubkey_file
             .as_deref()
-            .map(oath::token::load_mldsa65_pubkey_file)
+            .map(|path| {
+                oath::token::load_mldsa65_pubkey_file(&oath::config::resolve_credential_path(path))
+            })
             .transpose()?;
         if let (Some(sk), Some(pk)) = (&mldsa65_sk, &mldsa65_pk) {
             ensure!(
@@ -268,10 +274,21 @@ impl TokenKey {
         let hs256 = cfg
             .hs256_secret_file
             .as_deref()
-            .map(|path| oath::token::load_hmac_key_file(path, 32))
+            .map(|path| {
+                oath::token::load_hmac_key_file(&oath::config::resolve_credential_path(path), 32)
+            })
             .transpose()?;
 
-        if hs512.is_none() && mldsa65_sk.is_none() && mldsa65_pk.is_none() && hs256.is_none() {
+        let has_jwks = cfg
+            .jwks_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        if hs512.is_none()
+            && mldsa65_sk.is_none()
+            && mldsa65_pk.is_none()
+            && hs256.is_none()
+            && !has_jwks
+        {
             return Ok(None);
         }
 
@@ -279,6 +296,11 @@ impl TokenKey {
             .issuer
             .clone()
             .unwrap_or_else(|| api_endpoint.to_owned());
+        let verify_issuer = if has_jwks && cfg.issuer.is_none() {
+            None
+        } else {
+            Some(mint_issuer.clone())
+        };
         let (mint_audiences, expected_audiences) = match &cfg.audience {
             Some(aud) => (
                 vec![aud.clone()],
@@ -297,7 +319,7 @@ impl TokenKey {
             mldsa65_sk,
             mldsa65_pk,
             hs256,
-            Some(mint_issuer.clone()),
+            verify_issuer,
             None,
         )?;
 
@@ -310,6 +332,10 @@ impl TokenKey {
             mint_audiences,
             expected_audiences,
         }))))
+    }
+
+    pub fn verifier(&self) -> &TokenVerifier {
+        &self.0.verifier
     }
 
     pub fn default_alg(&self) -> Option<TokenAlg> {
