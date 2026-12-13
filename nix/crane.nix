@@ -17,12 +17,12 @@ let
       outputHashes = {
         "git+https://github.com/onix-os/luna?rev=8b370fc7975cc9a3fbf18c07d9250d63aa2bbca6#8b370fc7975cc9a3fbf18c07d9250d63aa2bbca6" =
           "sha256-gCdX/Ni2RbK69KMJFVzK72QSuDFVVQM2deiKXH3AvoI=";
-        "git+https://github.com/servworks/gate.git?tag=v0.3.0#fa43ad389b2e5b1fcc036eef173cf788e4887a20" =
-          "sha256-Offa6JxegJhpM/qbBTpsMfiwmVdkBJbIz2bjUQw1v/Q=";
+        "git+https://github.com/servworks/gate.git?tag=v0.3.1#ad5d8bb56269bb5d5ce55db0dfcb56eb396b5ef2" =
+          "sha256-azSf5ABMay/dsBmAAbgGCT+pJMk8wQjQK04/5SYVZsg=";
       };
     };
     pname = "cast";
-    version = "0.1.8";
+    version = "0.1.9";
     strictDeps = true;
     nativeBuildInputs = [ pkgs.buildPackages.pkg-config ];
     nativeCheckInputs = [ pkgs.buildPackages.git ];
