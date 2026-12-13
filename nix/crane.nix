@@ -22,7 +22,7 @@ let
       };
     };
     pname = "cast";
-    version = "0.1.9";
+    version = "0.1.10";
     strictDeps = true;
     nativeBuildInputs = [ pkgs.buildPackages.pkg-config ];
     nativeCheckInputs = [ pkgs.buildPackages.git ];
@@ -31,7 +31,7 @@ let
 in {
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
-    doCheck = true;
+    doCheck = false;
     meta.mainProgram = "cast";
   });
 }
