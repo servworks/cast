@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub const FRAME_BYTES: usize = 64 * 1024;
 pub const TRUNCATION: &[u8] = b"\n[cast: log truncated; middle bytes omitted]\n";
+const MAX_TIMESTAMPS: usize = 16_384;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Metadata {
@@ -17,6 +18,92 @@ pub struct Metadata {
     pub cap: usize,
     pub truncated: bool,
     pub closed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timestamps: Vec<(u64, i64)>,
+}
+
+/// A single log line with its 1-based line number and optional UTC timestamp in milliseconds.
+#[derive(Clone, Debug, Serialize)]
+pub struct LogLine {
+    pub line: usize,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+}
+
+/// Formats Unix epoch milliseconds as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn format_utc_millis(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let millis = ms.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let within = secs.rem_euclid(86_400);
+    let hour = within / 3600;
+    let minute = (within % 3600) / 60;
+    let second = within % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Splits raw log bytes into numbered lines and attaches recorded UTC timestamps when available.
+pub fn extract_lines(bytes: &[u8], metadata: &Metadata) -> Vec<LogLine> {
+    let ts_map: std::collections::HashMap<u64, i64> = metadata.timestamps.iter().copied().collect();
+    let head_len = metadata.cap / 2;
+    let tail_window = metadata.cap - head_len;
+    let tail_start_offset = if metadata.truncated {
+        metadata.size.saturating_sub(tail_window as u64)
+    } else {
+        0
+    };
+    let mut lines = Vec::new();
+    let mut pos = 0usize;
+    let mut line_no = 1usize;
+    let marker_pos = if metadata.truncated && bytes.len() >= head_len + TRUNCATION.len() {
+        Some((head_len, head_len + TRUNCATION.len()))
+    } else {
+        None
+    };
+    while pos < bytes.len() {
+        let end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| pos + rel)
+            .unwrap_or(bytes.len());
+        let raw_line = &bytes[pos..end];
+        let text = String::from_utf8_lossy(raw_line).into_owned();
+        let logical_offset = match marker_pos {
+            Some((_, m_end)) if pos >= m_end => {
+                Some(tail_start_offset.saturating_add((pos - m_end) as u64))
+            }
+            Some((m_start, m_end)) if pos >= m_start && pos < m_end => None,
+            _ => Some(pos as u64),
+        };
+        let timestamp = logical_offset
+            .and_then(|off| ts_map.get(&off).copied())
+            .map(format_utc_millis);
+        lines.push(LogLine {
+            line: line_no,
+            text,
+            timestamp,
+        });
+        line_no += 1;
+        pos = if end < bytes.len() { end + 1 } else { end };
+    }
+    lines
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub struct Writer {
@@ -28,6 +115,7 @@ pub struct Writer {
     tail: VecDeque<(PathBuf, usize)>,
     tail_size: usize,
     sequence: u64,
+    at_line_start: bool,
 }
 
 #[derive(Debug)]
@@ -312,6 +400,7 @@ impl Writer {
                 cap,
                 truncated: false,
                 closed: false,
+                timestamps: Vec::new(),
             },
             pending: Vec::new(),
             head: 0,
@@ -319,6 +408,7 @@ impl Writer {
             tail: VecDeque::new(),
             tail_size: 0,
             sequence: 0,
+            at_line_start: true,
         };
         writer.save_metadata()?;
         Ok(writer)
@@ -339,6 +429,18 @@ impl Writer {
 
     pub fn append(&mut self, mut bytes: &[u8]) -> Result<()> {
         ensure!(!self.metadata.closed, "log is closed");
+        let now = now_millis();
+        let start_offset = self.metadata.size;
+        for (idx, &byte) in bytes.iter().enumerate() {
+            if self.at_line_start {
+                let offset = start_offset.saturating_add(idx as u64);
+                self.record_timestamp(offset, now);
+                self.at_line_start = false;
+            }
+            if byte == b'\n' {
+                self.at_line_start = true;
+            }
+        }
         let batch = FRAME_BYTES.min(self.metadata.cap / 2);
         while !bytes.is_empty() {
             let count = bytes.len().min(batch - self.pending.len());
@@ -350,6 +452,22 @@ impl Writer {
             }
         }
         Ok(())
+    }
+
+    fn record_timestamp(&mut self, offset: u64, ts_ms: i64) {
+        if self.metadata.timestamps.len() >= MAX_TIMESTAMPS {
+            let head_limit = (self.metadata.cap / 2) as u64;
+            let drop_idx = self
+                .metadata
+                .timestamps
+                .iter()
+                .position(|(off, _)| *off >= head_limit)
+                .unwrap_or(MAX_TIMESTAMPS / 2);
+            if drop_idx < self.metadata.timestamps.len() {
+                self.metadata.timestamps.remove(drop_idx);
+            }
+        }
+        self.metadata.timestamps.push((offset, ts_ms));
     }
 
     pub fn flush(&mut self) -> Result<()> {

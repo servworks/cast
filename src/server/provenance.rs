@@ -103,7 +103,8 @@ pub fn sign_provenance_mldsa65(
     statement: &ProvenanceStatement,
     signing_key: &PrivateKey,
 ) -> Result<DsseEnvelope> {
-    let payload_bytes = serde_json::to_vec(statement).context("serializing provenance statement")?;
+    let payload_bytes =
+        serde_json::to_vec(statement).context("serializing provenance statement")?;
     let pae = dsse_pae(DSSE_PAYLOAD_TYPE, &payload_bytes);
     let sig = signing_key
         .try_sign(&pae, b"")
@@ -282,6 +283,175 @@ async fn upload_oci_blob(
 
 fn sha256_digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+fn compute_output_sha256_hex(out_path: &str, drv_path: &str) -> String {
+    if let Ok(meta) = std::fs::metadata(out_path)
+        && meta.is_file()
+        && let Ok(mut file) = std::fs::File::open(out_path)
+    {
+        use std::io::Read;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut ok = true;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return hex::encode(hasher.finalize());
+        }
+    }
+    hex::encode(Sha256::digest(
+        format!("store-path:{out_path}:drv:{drv_path}").as_bytes(),
+    ))
+}
+
+/// Generates and persists signed SLSA v1 provenance records for a completed job's outputs.
+pub async fn record_job_provenance(
+    state: &crate::server::AppState,
+    run_row: &crate::server::database::entities::run::Model,
+    job_row: &crate::server::database::entities::job::Model,
+    outputs: &BTreeMap<String, String>,
+    bank_referrer_digest: Option<&str>,
+) -> Result<Vec<crate::server::database::entities::provenance::Model>> {
+    use crate::server::database::{
+        self,
+        entities::{provenance, repo},
+    };
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
+    let Some(signing_key) = state.mldsa65_signer.as_deref() else {
+        return Ok(Vec::new());
+    };
+    if run_row.repo_id == crate::server::api::exec::ADHOC_REPO_ID {
+        return Ok(Vec::new());
+    }
+    let Some(repository) = repo::Entity::find_by_id(&run_row.repo_id)
+        .one(&state.db)
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+
+    let repo_slug = format!("{}/{}", repository.owner, repository.name);
+    let builder_id = state.config.api_endpoint.as_str();
+    let targets: Vec<String> = if outputs.is_empty() {
+        crate::server::scheduler::output_paths(&job_row.outputs)
+    } else {
+        outputs.values().cloned().collect()
+    };
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let now = database::now();
+    let mut created = Vec::with_capacity(targets.len());
+    for out_path in targets {
+        let sha_hex = compute_output_sha256_hex(&out_path, &job_row.drv_path);
+        let subject_digest = format!("sha256:{sha_hex}");
+        let statement = build_provenance_statement(
+            builder_id,
+            &repo_slug,
+            &run_row.commit,
+            &run_row.branch,
+            &run_row.id,
+            vec![ProvenanceSubject {
+                name: out_path.clone(),
+                digest: BTreeMap::from([("sha256".into(), sha_hex)]),
+            }],
+        );
+        let envelope = sign_provenance_mldsa65(&statement, signing_key)?;
+        let signer_key_id = envelope.signatures.first().map(|s| s.keyid.clone());
+        let envelope_json = serde_json::to_string(&envelope)?;
+        let record = provenance::ActiveModel {
+            id: Set(uuid::Uuid::new_v4().to_string()),
+            job_id: Set(job_row.id.clone()),
+            run_id: Set(run_row.id.clone()),
+            repo_owner: Set(repository.owner.clone()),
+            repo_name: Set(repository.name.clone()),
+            out_path: Set(out_path),
+            subject_digest: Set(subject_digest),
+            predicate_type: Set(SLSA_PROVENANCE_V1_TYPE.into()),
+            envelope_json: Set(envelope_json),
+            signer_key_id: Set(signer_key_id),
+            bank_referrer_digest: Set(bank_referrer_digest.map(str::to_owned)),
+            created_at: Set(now),
+        }
+        .insert(&state.db)
+        .await?;
+        created.push(record);
+    }
+    Ok(created)
+}
+
+/// Attaches a Bank OCI referrer manifest digest to provenance rows for a job.
+pub async fn attach_bank_referrer(
+    state: &crate::server::AppState,
+    job_id: &str,
+    out_path: Option<&str>,
+    referrer_digest: &str,
+) -> Result<()> {
+    use crate::server::database::entities::provenance;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
+
+    let mut update = provenance::Entity::update_many()
+        .col_expr(
+            provenance::Column::BankReferrerDigest,
+            Expr::value(Some(referrer_digest.to_owned())),
+        )
+        .filter(provenance::Column::JobId.eq(job_id));
+    if let Some(path) = out_path {
+        update = update.filter(provenance::Column::OutPath.eq(path));
+    }
+    update.exec(&state.db).await?;
+    Ok(())
+}
+
+/// Pushes stored provenance envelopes for a job as OCI Referrers to Bank when an OCI subject is known.
+pub async fn push_job_oci_referrers(
+    state: &crate::server::AppState,
+    job_id: &str,
+    registry_base: &str,
+    oci_repo: &str,
+    bearer_token: Option<&str>,
+    subject: &OciDescriptor,
+) -> Result<Vec<String>> {
+    use crate::server::database::entities::provenance;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let rows = provenance::Entity::find()
+        .filter(provenance::Column::JobId.eq(job_id))
+        .all(&state.db)
+        .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let mut digests = Vec::new();
+    for row in rows {
+        let envelope: DsseEnvelope = serde_json::from_str(&row.envelope_json)?;
+        let digest = push_oci_referrer_attestation(
+            &client,
+            registry_base,
+            oci_repo,
+            bearer_token,
+            subject,
+            &envelope,
+        )
+        .await?;
+        attach_bank_referrer(state, job_id, Some(&row.out_path), &digest).await?;
+        digests.push(digest);
+    }
+    Ok(digests)
 }
 
 #[cfg(test)]

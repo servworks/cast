@@ -5,8 +5,9 @@ use cast::{
     client::{
         self,
         cli::{
-            ArtifactCommand, BuilderCommand, JobCommand, RepoCommand, RunCommand, SecretCommand,
-            SshKeyCommand, SystemCommand,
+            ApiCommand, ArtifactCommand, BuilderCommand, JobCommand, PinCommand, PubCommand,
+            RepoCommand, RunCommand, SecretCommand, SshKeyCommand, SystemCommand, TokenCommand,
+            WebhookCommand,
         },
         step::StepArgs,
     },
@@ -26,6 +27,8 @@ struct Args {
     config: Option<PathBuf>,
     #[arg(long, global = true)]
     server: Option<String>,
+    #[arg(long, global = true, help = "Emit machine-readable JSON output")]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -112,6 +115,16 @@ enum Command {
         follow: bool,
         #[arg(long, help = "Read an evaluation log by run ID instead of a job log")]
         eval: bool,
+        #[arg(long, help = "Return only the last N lines")]
+        tail: Option<usize>,
+        #[arg(long, help = "Return only the first N lines")]
+        head: Option<usize>,
+        #[arg(long, help = "Search lines matching this substring")]
+        grep: Option<String>,
+        #[arg(long, help = "Prefix each line with its UTC timestamp when available")]
+        timestamps: bool,
+        #[arg(long, help = "Download the log directly to this file path")]
+        download: Option<PathBuf>,
     },
     Builder {
         #[command(subcommand)]
@@ -123,8 +136,6 @@ enum Command {
         targets: Vec<String>,
         #[arg(long, help = "List all jobs and recipes declared in .cast.lua")]
         list: bool,
-        #[arg(long, help = "Emit machine-readable JSON output")]
-        json: bool,
         #[arg(
             long,
             help = "Execute remotely on the configured Cast server (or set CAST_REMOTE=1)"
@@ -184,6 +195,61 @@ enum Command {
         #[command(subcommand)]
         command: SystemCommand,
     },
+    #[command(
+        about = "Inspect and retry publication queue entries",
+        alias = "publication"
+    )]
+    Pub {
+        #[command(subcommand)]
+        command: PubCommand,
+    },
+    #[command(about = "Inspect, release, or transfer claimed deployment pins")]
+    Pin {
+        #[command(subcommand)]
+        command: PinCommand,
+    },
+    #[command(about = "Inspect live eval, build, and publish queues plus builder capacity")]
+    Queue,
+    #[command(about = "Poll the CI event feed")]
+    Feed {
+        #[arg(long, help = "Return events strictly after this sequence number")]
+        after: Option<i64>,
+        #[arg(long, help = "Maximum number of events to return")]
+        limit: Option<u64>,
+        #[arg(long, help = "Long-poll duration such as 10s")]
+        wait: Option<String>,
+    },
+    #[command(about = "Manage API tokens remotely via HTTP (admin)")]
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    #[command(about = "Manage outbound webhooks and delivery logs")]
+    Webhook {
+        #[command(subcommand)]
+        command: WebhookCommand,
+    },
+    #[command(about = "Show build analytics, cache hit rates, and flaky job reports")]
+    Analytics {
+        #[arg(help = "Optional OWNER/NAME repository scope; omits for global overview")]
+        repo: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 30,
+            help = "Analytics lookback window in days (1-365)"
+        )]
+        days: u64,
+    },
+    #[command(about = "Trigger or preview retention garbage collection via HTTP (admin)")]
+    Gc {
+        #[arg(long, help = "Preview counts without deleting anything")]
+        dry_run: bool,
+    },
+    #[command(about = "Inspect Cast HTTP API metadata")]
+    Api {
+        #[command(subcommand)]
+        command: ApiCommand,
+    },
     Health,
     #[command(about = "Generate shell completion scripts", alias = "completions")]
     GenCompletions {
@@ -224,6 +290,7 @@ fn main() -> ExitCode {
 }
 
 async fn dispatch(args: Args) -> ExitCode {
+    let json = args.json;
     match args.command {
         Command::Serve { mode } => {
             let config = args
@@ -290,12 +357,29 @@ async fn dispatch(args: Args) -> ExitCode {
                 Command::Run { command } => client::cli::Command::Run { command },
                 Command::Job { command } => client::cli::Command::Job { command },
                 Command::Artifact { command } => client::cli::Command::Artifact { command },
-                Command::Log { id, follow, eval } => client::cli::Command::Log { id, follow, eval },
+                Command::Log {
+                    id,
+                    follow,
+                    eval,
+                    tail,
+                    head,
+                    grep,
+                    timestamps,
+                    download,
+                } => client::cli::Command::Log {
+                    id,
+                    follow,
+                    eval,
+                    tail,
+                    head,
+                    grep,
+                    timestamps,
+                    download,
+                },
                 Command::Builder { command } => client::cli::Command::Builder { command },
                 Command::Exec {
                     targets,
                     list,
-                    json,
                     remote,
                     local,
                     repo,
@@ -314,7 +398,6 @@ async fn dispatch(args: Args) -> ExitCode {
                 } => client::cli::Command::Exec {
                     targets,
                     list,
-                    json,
                     remote,
                     local,
                     repo,
@@ -333,6 +416,17 @@ async fn dispatch(args: Args) -> ExitCode {
                 },
                 Command::Secret { command } => client::cli::Command::Secret { command },
                 Command::System { command } => client::cli::Command::System { command },
+                Command::Pub { command } => client::cli::Command::Pub { command },
+                Command::Pin { command } => client::cli::Command::Pin { command },
+                Command::Queue => client::cli::Command::Queue,
+                Command::Feed { after, limit, wait } => {
+                    client::cli::Command::Feed { after, limit, wait }
+                }
+                Command::Token { command } => client::cli::Command::Token { command },
+                Command::Webhook { command } => client::cli::Command::Webhook { command },
+                Command::Analytics { repo, days } => client::cli::Command::Analytics { repo, days },
+                Command::Gc { dry_run } => client::cli::Command::Gc { dry_run },
+                Command::Api { command } => client::cli::Command::Api { command },
                 Command::Health => client::cli::Command::Health,
                 Command::Serve { .. }
                 | Command::Admin { .. }
@@ -346,6 +440,7 @@ async fn dispatch(args: Args) -> ExitCode {
             let client_args = client::cli::Args {
                 config: client_config,
                 server: args.server,
+                json,
                 command: client_cmd,
             };
             client::run(client_args).await

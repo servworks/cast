@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use crate::server::{
     AppState,
+    access::Identity,
     api::ApiError,
     database::{self, entities::run},
 };
@@ -18,38 +19,59 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/badge/{owner}/{name}", get(badge))
         .route("/badge/{owner}/{name}/{*rest}", get(nested_badge))
+        .route("/api/v1/repos/{owner}/{name}/badge", get(api_badge))
 }
 
 #[derive(Default, Deserialize)]
-struct Options {
+pub(crate) struct Options {
     branch: Option<String>,
 }
 
 async fn badge(
     State(state): State<AppState>,
+    identity: Identity,
     Path((owner, name)): Path<(String, String)>,
     Query(options): Query<Options>,
 ) -> Result<Response, ApiError> {
-    render_badge(state, owner, name, options).await
+    let name = name.strip_suffix(".svg").ok_or(ApiError::NotFound)?;
+    render_badge(state, identity, owner, name.to_owned(), options).await
 }
 
 async fn nested_badge(
     State(state): State<AppState>,
+    identity: Identity,
     Path((owner, name, rest)): Path<(String, String, String)>,
     Query(options): Query<Options>,
 ) -> Result<Response, ApiError> {
     let full = format!("{owner}/{name}/{}", rest.trim_matches('/'));
     let (repo_owner, repo_name) = full.rsplit_once('/').ok_or(ApiError::NotFound)?;
-    render_badge(state, repo_owner.to_owned(), repo_name.to_owned(), options).await
+    let repo_name = repo_name.strip_suffix(".svg").ok_or(ApiError::NotFound)?;
+    render_badge(
+        state,
+        identity,
+        repo_owner.to_owned(),
+        repo_name.to_owned(),
+        options,
+    )
+    .await
 }
 
-async fn render_badge(
+async fn api_badge(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((owner, name)): Path<(String, String)>,
+    Query(options): Query<Options>,
+) -> Result<Response, ApiError> {
+    render_badge(state, identity, owner, name, options).await
+}
+
+pub(crate) async fn render_badge(
     state: AppState,
+    identity: Identity,
     owner: String,
     name: String,
     options: Options,
 ) -> Result<Response, ApiError> {
-    let name = name.strip_suffix(".svg").ok_or(ApiError::NotFound)?;
     if owner == crate::server::api::exec::ADHOC_REPO_OWNER
         || owner.starts_with(&format!("{}/", crate::server::api::exec::ADHOC_REPO_OWNER))
     {
@@ -57,14 +79,15 @@ async fn render_badge(
     }
     crate::server::core::api::validate_repo_owner(&owner)
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    crate::server::core::api::validate_repo_component(name)
+    crate::server::core::api::validate_repo_component(&name)
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    let repository = database::find_repo(&state.db, &owner, name)
+    let repository = database::find_repo(&state.db, &owner, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
     if repository.id == crate::server::api::exec::ADHOC_REPO_ID {
         return Err(ApiError::NotFound);
     }
+    crate::server::api::require_repo_read(&identity, &repository)?;
     let branch = options
         .branch
         .as_deref()

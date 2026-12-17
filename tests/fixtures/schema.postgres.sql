@@ -39,6 +39,7 @@ column build_observation.kind character varying NO
 column build_observation.observed_at bigint NO 
 column build_observation.sequence bigint NO 
 column builder.address character varying NO 
+column builder.draining boolean NO false
 column builder.enabled boolean NO 
 column builder.features json NO 
 column builder.host_key character varying NO 
@@ -106,6 +107,18 @@ column pin_owner.endpoint character varying NO
 column pin_owner.id character varying NO 
 column pin_owner.name character varying NO 
 column pin_owner.repo_id character varying NO 
+column provenance.bank_referrer_digest character varying YES 
+column provenance.created_at bigint NO 
+column provenance.envelope_json character varying NO 
+column provenance.id character varying NO 
+column provenance.job_id character varying NO 
+column provenance.out_path character varying NO 
+column provenance.predicate_type character varying NO 
+column provenance.repo_name character varying NO 
+column provenance.repo_owner character varying NO 
+column provenance.run_id character varying NO 
+column provenance.signer_key_id character varying YES 
+column provenance.subject_digest character varying NO 
 column publish_payload.created_at bigint NO 
 column publish_payload.id character varying NO 
 column publish_payload.post_index integer NO 
@@ -119,14 +132,23 @@ column publish_queue.pin_name character varying YES
 column publish_queue.status character varying NO 
 column publish_queue.target_cache character varying NO 
 column repo.added_by character varying NO 
+column repo.build_timeout_secs bigint YES 
 column repo.created_at bigint NO 
 column repo.credentials_ref character varying YES 
 column repo.default_branch character varying NO 
+column repo.default_priority integer YES 
+column repo.description text YES 
 column repo.enabled boolean NO 
+column repo.eval_timeout_secs bigint YES 
+column repo.forge text YES 
 column repo.id character varying NO 
+column repo.max_concurrent_jobs integer YES 
 column repo.name character varying NO 
 column repo.owner character varying NO 
 column repo.poll_interval bigint NO 
+column repo.private boolean NO false
+column repo.retention_run_age_secs bigint YES 
+column repo.retention_runs_per_repo integer YES 
 column repo.url character varying NO 
 column repo_cache.caches json NO 
 column repo_cache.id character varying NO 
@@ -146,6 +168,7 @@ column root_record.run_created_at bigint NO
 column root_snapshot.generation character varying NO 
 column root_snapshot.id character varying NO 
 column root_snapshot.outputs json NO 
+column run.attempt integer NO 1
 column run.branch character varying NO 
 column run.commit character varying NO 
 column run.config json NO 
@@ -154,8 +177,11 @@ column run.error character varying YES
 column run.eval_log_id character varying YES 
 column run.finished_at bigint YES 
 column run.id character varying NO 
+column run.parent_run_id text YES 
+column run.pr_number integer YES 
 column run.priority integer NO 0
 column run.repo_id character varying NO 
+column run.run_number integer YES 
 column run.started_at bigint YES 
 column run.status character varying NO 
 column run.tree_hash character varying YES 
@@ -174,7 +200,10 @@ column run_policy.id character varying NO
 column run_policy.reuse_failures boolean NO 
 column secret.ciphertext character varying NO 
 column secret.created_at bigint NO 
+column secret.description text YES 
+column secret.environment text YES 
 column secret.id character varying NO 
+column secret.key_id text YES 
 column secret.name character varying NO 
 column secret.nonce character varying NO 
 column secret.refs json NO 
@@ -218,6 +247,27 @@ column web_session.id character varying NO
 column web_session.name character varying NO 
 column web_session.provider character varying NO 
 column web_session.subject character varying NO 
+column webhook.created_at bigint NO 
+column webhook.enabled boolean NO 
+column webhook.events_json character varying NO 
+column webhook.format character varying NO 
+column webhook.id character varying NO 
+column webhook.repo_name character varying YES 
+column webhook.repo_owner character varying YES 
+column webhook.secret_ciphertext character varying YES 
+column webhook.updated_at bigint NO 
+column webhook.url character varying NO 
+column webhook_delivery.attempts integer NO 
+column webhook_delivery.created_at bigint NO 
+column webhook_delivery.delivered_at bigint YES 
+column webhook_delivery.error character varying YES 
+column webhook_delivery.event character varying NO 
+column webhook_delivery.id character varying NO 
+column webhook_delivery.payload_json character varying NO 
+column webhook_delivery.response_body character varying YES 
+column webhook_delivery.status_code integer YES 
+column webhook_delivery.succeeded boolean NO 
+column webhook_delivery.webhook_id character varying NO 
 column worker_capability.builder_id character varying NO 
 column worker_capability.error character varying YES 
 column worker_capability.fingerprint character varying NO 
@@ -262,6 +312,8 @@ constraint oidc_login.oidc_login_pkey PRIMARY KEY (id)
 constraint pin_generation.pin_generation_pkey PRIMARY KEY (id)
 constraint pin_owner.pin_owner_pkey PRIMARY KEY (id)
 constraint pin_owner.pin_owner_repo_id_fkey FOREIGN KEY (repo_id) REFERENCES repo(id) ON DELETE CASCADE
+constraint provenance.provenance_job_fk FOREIGN KEY (job_id) REFERENCES job(id) ON DELETE CASCADE
+constraint provenance.provenance_pkey PRIMARY KEY (id)
 constraint publish_payload.publish_payload_fk FOREIGN KEY (id) REFERENCES publish_queue(id) ON DELETE CASCADE
 constraint publish_payload.publish_payload_pkey PRIMARY KEY (id)
 constraint publish_queue.publish_queue_pkey1 PRIMARY KEY (id)
@@ -295,6 +347,9 @@ constraint system_map.system_map_pkey PRIMARY KEY (id)
 constraint token.token_pkey PRIMARY KEY (id)
 constraint trigger_delivery.hook_delivery_pkey PRIMARY KEY (id)
 constraint web_session.web_session_pkey PRIMARY KEY (id)
+constraint webhook.webhook_pkey PRIMARY KEY (id)
+constraint webhook_delivery.webhook_delivery_pkey PRIMARY KEY (id)
+constraint webhook_delivery.webhook_delivery_webhook_fk FOREIGN KEY (webhook_id) REFERENCES webhook(id) ON DELETE CASCADE
 constraint worker_capability.worker_capability_builder_id_fkey FOREIGN KEY (builder_id) REFERENCES builder(id) ON DELETE CASCADE
 constraint worker_capability.worker_capability_pkey PRIMARY KEY (id)
 constraint worker_jobs.worker_jobs_id_fkey FOREIGN KEY (id) REFERENCES builder(id) ON DELETE CASCADE
@@ -334,6 +389,9 @@ index oidc_login_pkey CREATE UNIQUE INDEX oidc_login_pkey ON oidc_login USING bt
 index pin_generation_pkey CREATE UNIQUE INDEX pin_generation_pkey ON pin_generation USING btree (id)
 index pin_owner_name_lookup CREATE INDEX pin_owner_name_lookup ON pin_owner USING btree (name)
 index pin_owner_pkey CREATE UNIQUE INDEX pin_owner_pkey ON pin_owner USING btree (id)
+index provenance_job_lookup CREATE INDEX provenance_job_lookup ON provenance USING btree (job_id)
+index provenance_pkey CREATE UNIQUE INDEX provenance_pkey ON provenance USING btree (id)
+index provenance_run_lookup CREATE INDEX provenance_run_lookup ON provenance USING btree (run_id)
 index publish_due_lookup CREATE INDEX publish_due_lookup ON publish_queue USING btree (status, next_attempt_at)
 index publish_job_lookup CREATE INDEX publish_job_lookup ON publish_queue USING btree (job_id)
 index publish_payload_pkey CREATE UNIQUE INDEX publish_payload_pkey ON publish_payload USING btree (id)
@@ -352,9 +410,11 @@ index run_event_pkey CREATE UNIQUE INDEX run_event_pkey ON run_event USING btree
 index run_event_unique CREATE UNIQUE INDEX run_event_unique ON run_event USING btree (key)
 index run_lock_pkey CREATE UNIQUE INDEX run_lock_pkey ON run_lock USING btree (id)
 index run_manifest_pkey CREATE UNIQUE INDEX run_manifest_pkey ON run_manifest USING btree (id)
+index run_parent_lookup CREATE INDEX run_parent_lookup ON run USING btree (parent_run_id)
 index run_pkey CREATE UNIQUE INDEX run_pkey ON run USING btree (id)
 index run_policy_pkey CREATE UNIQUE INDEX run_policy_pkey ON run_policy USING btree (id)
 index run_queue_priority CREATE INDEX run_queue_priority ON run USING btree (status, priority, created_at)
+index run_repo_number_lookup CREATE INDEX run_repo_number_lookup ON run USING btree (repo_id, run_number)
 index run_status_lookup CREATE INDEX run_status_lookup ON run USING btree (status)
 index run_tree_lookup CREATE INDEX run_tree_lookup ON run USING btree (repo_id, tree_hash)
 index secret_pkey CREATE UNIQUE INDEX secret_pkey ON secret USING btree (id)
@@ -369,6 +429,10 @@ index trigger_delivery_due CREATE INDEX trigger_delivery_due ON trigger_delivery
 index trigger_delivery_received CREATE INDEX trigger_delivery_received ON trigger_delivery USING btree (received_at)
 index web_session_expiry CREATE INDEX web_session_expiry ON web_session USING btree (expires_at)
 index web_session_pkey CREATE UNIQUE INDEX web_session_pkey ON web_session USING btree (id)
+index webhook_delivery_pkey CREATE UNIQUE INDEX webhook_delivery_pkey ON webhook_delivery USING btree (id)
+index webhook_delivery_webhook_lookup CREATE INDEX webhook_delivery_webhook_lookup ON webhook_delivery USING btree (webhook_id, created_at)
+index webhook_pkey CREATE UNIQUE INDEX webhook_pkey ON webhook USING btree (id)
+index webhook_repo_lookup CREATE INDEX webhook_repo_lookup ON webhook USING btree (repo_owner, repo_name)
 index worker_capability_pkey CREATE UNIQUE INDEX worker_capability_pkey ON worker_capability USING btree (id)
 index worker_jobs_pkey CREATE UNIQUE INDEX worker_jobs_pkey ON worker_jobs USING btree (id)
 index worker_policy_pkey CREATE UNIQUE INDEX worker_policy_pkey ON worker_policy USING btree (id)

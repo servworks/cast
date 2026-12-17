@@ -6,16 +6,21 @@ use ring::{
     aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, sea_query::OnConflict};
-use serde::Serialize;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
+    TransactionTrait, sea_query::OnConflict,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::server::{
     AppState, database,
-    database::entities::{repo, run, secret, worker_policy},
+    database::entities::{repo, run, secret, setting, worker_policy},
 };
 
 const VALUE_BYTES: usize = 64 * 1024;
+const DAEMON_CRED_PREFIX: &str = "daemon_cred:";
 
 pub fn validate_name(name: &str) -> Result<()> {
     ensure!(
@@ -30,22 +35,43 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validates an optional secret environment name.
+pub fn validate_environment(environment: &str) -> Result<()> {
+    ensure!(
+        !environment.is_empty()
+            && environment.len() <= 64
+            && environment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+        "secret environment must be 1..=64 ASCII alphanumeric, '-', '_' or '.' characters"
+    );
+    Ok(())
+}
+
+/// Validates a daemon credential identifier.
+pub fn validate_daemon_credential_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+        "daemon credential name must be 1..=64 ASCII alphanumeric, '-', '_' or '.' characters"
+    );
+    Ok(())
+}
+
 fn identity(repo: Option<&str>, name: &str) -> String {
     format!("{}/{name}", repo.unwrap_or("*"))
 }
 
-async fn key(state: &AppState) -> Result<LessSafeKey> {
-    let path = state
-        .config
-        .secrets
-        .key_file
-        .as_ref()
-        .context("secrets are disabled; set secrets.key-file")?;
-    let resolved = oath::config::resolve_credential_path(path);
-    let text = tokio::fs::read_to_string(&resolved)
-        .await
-        .context("reading secrets.key-file")?;
-    let text = text.trim();
+struct LoadedKey {
+    id: String,
+    key: LessSafeKey,
+}
+
+fn parse_key_line(line: &str) -> Result<LoadedKey> {
+    let text = line.trim();
     let bytes = if text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         (0..32)
             .map(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16))
@@ -59,9 +85,112 @@ async fn key(state: &AppState) -> Result<LessSafeKey> {
         bytes.len() == 32,
         "secrets.key-file must hold exactly 32 bytes"
     );
+    let id = hex::encode(Sha256::digest(&bytes))[..16].to_owned();
     let key = UnboundKey::new(&CHACHA20_POLY1305, &bytes)
         .map_err(|_| anyhow::anyhow!("invalid secrets key"))?;
-    Ok(LessSafeKey::new(key))
+    Ok(LoadedKey {
+        id,
+        key: LessSafeKey::new(key),
+    })
+}
+
+async fn load_keys(state: &AppState) -> Result<Vec<LoadedKey>> {
+    let path = state
+        .config
+        .secrets
+        .key_file
+        .as_ref()
+        .context("secrets are disabled; set secrets.key-file")?;
+    let mut keys = Vec::new();
+    let resolved = oath::config::resolve_credential_path(path);
+    let text = tokio::fs::read_to_string(&resolved)
+        .await
+        .context("reading secrets.key-file")?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        keys.push(parse_key_line(trimmed)?);
+    }
+    ensure!(
+        !keys.is_empty(),
+        "secrets.key-file must contain at least one 32-byte key"
+    );
+    for prev_path in &state.config.secrets.previous_key_files {
+        let resolved = oath::config::resolve_credential_path(prev_path);
+        let text = tokio::fs::read_to_string(&resolved)
+            .await
+            .with_context(|| {
+                format!("reading previous secrets key file {}", prev_path.display())
+            })?;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            keys.push(parse_key_line(trimmed)?);
+        }
+    }
+    Ok(keys)
+}
+
+fn encrypt_with_key(loaded: &LoadedKey, aad: &str, value: &[u8]) -> Result<(String, String)> {
+    let mut nonce = [0; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow::anyhow!("no randomness for secret encryption"))?;
+    let mut sealed = value.to_vec();
+    loaded
+        .key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad.as_bytes()),
+            &mut sealed,
+        )
+        .map_err(|_| anyhow::anyhow!("encrypting the secret failed"))?;
+    Ok((STANDARD.encode(nonce), STANDARD.encode(sealed)))
+}
+
+fn decrypt_with_keys(
+    keys: &[LoadedKey],
+    aad: &str,
+    nonce_b64: &str,
+    ciphertext_b64: &str,
+) -> Result<Vec<u8>> {
+    let nonce: [u8; NONCE_LEN] = STANDARD
+        .decode(nonce_b64)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("corrupt secret nonce"))?;
+    let raw_cipher = STANDARD.decode(ciphertext_b64)?;
+    for loaded in keys {
+        let mut buf = raw_cipher.clone();
+        if let Ok(plain) = loaded.key.open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad.as_bytes()),
+            &mut buf,
+        ) {
+            return Ok(plain.to_vec());
+        }
+    }
+    bail!("secret cannot be decrypted with any configured key")
+}
+
+/// Seals a UTF-8 string using Cast's primary ChaCha20-Poly1305 secrets key.
+pub(crate) async fn seal_text(state: &AppState, aad: &str, plaintext: &str) -> Result<String> {
+    let keys = load_keys(state).await?;
+    let (nonce, ciphertext) = encrypt_with_key(&keys[0], aad, plaintext.as_bytes())?;
+    Ok(format!("{nonce}:{ciphertext}"))
+}
+
+/// Opens a string previously sealed by [`seal_text`] using any configured secrets key.
+pub(crate) async fn open_text(state: &AppState, aad: &str, sealed: &str) -> Result<String> {
+    let (nonce, ciphertext) = sealed
+        .split_once(':')
+        .context("malformed sealed secret value")?;
+    let keys = load_keys(state).await?;
+    let bytes = decrypt_with_keys(&keys, aad, nonce, ciphertext)?;
+    String::from_utf8(bytes).context("decrypted text must be UTF-8")
 }
 
 #[derive(Debug, Serialize)]
@@ -70,6 +199,29 @@ pub struct Listed {
     pub scope: String,
     pub refs: Vec<String>,
     pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+}
+
+fn to_listed(row: secret::Model) -> Result<Listed> {
+    Ok(Listed {
+        scope: if row.repo_id.is_some() {
+            "repository"
+        } else {
+            "global"
+        }
+        .into(),
+        refs: serde_json::from_value(row.refs)?,
+        name: row.name,
+        created_at: row.created_at,
+        environment: row.environment,
+        description: row.description,
+        key_id: row.key_id,
+    })
 }
 
 pub async fn set(
@@ -78,6 +230,19 @@ pub async fn set(
     name: &str,
     value: &[u8],
     refs: Vec<String>,
+) -> Result<()> {
+    set_with_metadata(state, repo, name, value, refs, None, None).await
+}
+
+/// Encrypts and stores a secret with optional environment scoping and description.
+pub async fn set_with_metadata(
+    state: &AppState,
+    repo: Option<&repo::Model>,
+    name: &str,
+    value: &[u8],
+    refs: Vec<String>,
+    environment: Option<String>,
+    description: Option<String>,
 ) -> Result<()> {
     validate_name(name)?;
     ensure!(
@@ -88,27 +253,33 @@ pub async fn set(
     for pattern in &refs {
         glob::Pattern::new(pattern).with_context(|| format!("invalid ref pattern {pattern:?}"))?;
     }
+    if let Some(env) = &environment {
+        validate_environment(env)?;
+    }
+    if let Some(desc) = &description {
+        ensure!(
+            desc.len() <= 1024
+                && !desc
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "invalid secret description"
+        );
+    }
     let id = identity(repo.map(|repo| repo.id.as_str()), name);
-    let key = key(state).await?;
-    let mut nonce = [0; NONCE_LEN];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| anyhow::anyhow!("no randomness for secret encryption"))?;
-    let mut sealed = value.to_vec();
-    key.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce),
-        Aad::from(id.as_bytes()),
-        &mut sealed,
-    )
-    .map_err(|_| anyhow::anyhow!("encrypting the secret failed"))?;
+    let keys = load_keys(state).await?;
+    let primary = &keys[0];
+    let (nonce, ciphertext) = encrypt_with_key(primary, &id, value)?;
     secret::Entity::insert(secret::ActiveModel {
         id: Set(id),
         repo_id: Set(repo.map(|repo| repo.id.clone())),
         name: Set(name.into()),
         refs: Set(json!(refs)),
-        nonce: Set(STANDARD.encode(nonce)),
-        ciphertext: Set(STANDARD.encode(sealed)),
+        nonce: Set(nonce),
+        ciphertext: Set(ciphertext),
         created_at: Set(database::now()),
+        environment: Set(environment),
+        description: Set(description),
+        key_id: Set(Some(primary.id.clone())),
     })
     .on_conflict(
         OnConflict::column(secret::Column::Id)
@@ -117,12 +288,235 @@ pub async fn set(
                 secret::Column::Nonce,
                 secret::Column::Ciphertext,
                 secret::Column::CreatedAt,
+                secret::Column::Environment,
+                secret::Column::Description,
+                secret::Column::KeyId,
             ])
             .to_owned(),
     )
     .exec(&state.db)
     .await?;
     Ok(())
+}
+
+/// Updates secret metadata (`refs`, `environment`, `description`) without re-encrypting its value.
+pub async fn patch(
+    state: &AppState,
+    repo: Option<&repo::Model>,
+    name: &str,
+    refs: Option<Vec<String>>,
+    environment: Option<Option<String>>,
+    description: Option<Option<String>>,
+) -> Result<Option<Listed>> {
+    validate_name(name)?;
+    let id = identity(repo.map(|repo| repo.id.as_str()), name);
+    let Some(existing) = secret::Entity::find_by_id(&id).one(&state.db).await? else {
+        return Ok(None);
+    };
+    let mut active = existing.into_active_model();
+    if let Some(refs) = refs {
+        ensure!(refs.len() <= 32, "at most 32 ref patterns");
+        for pattern in &refs {
+            glob::Pattern::new(pattern)
+                .with_context(|| format!("invalid ref pattern {pattern:?}"))?;
+        }
+        active.refs = Set(json!(refs));
+    }
+    if let Some(env_opt) = environment {
+        if let Some(env) = &env_opt {
+            validate_environment(env)?;
+        }
+        active.environment = Set(env_opt);
+    }
+    if let Some(desc_opt) = description {
+        if let Some(desc) = &desc_opt {
+            ensure!(
+                desc.len() <= 1024
+                    && !desc
+                        .chars()
+                        .any(|c| c.is_control() && c != '\n' && c != '\t'),
+                "invalid secret description"
+            );
+        }
+        active.description = Set(desc_opt);
+    }
+    let updated = active.update(&state.db).await?;
+    Ok(Some(to_listed(updated)?))
+}
+
+/// Re-encrypts all stored secrets and daemon credentials with the current primary key.
+pub async fn rotate_all_secrets(state: &AppState) -> Result<usize> {
+    let keys = load_keys(state).await?;
+    let primary = &keys[0];
+    let tx = state.db.begin().await?;
+    let rows = secret::Entity::find().all(&tx).await?;
+    let mut rotated = 0usize;
+    for row in rows {
+        if row.key_id.as_deref() == Some(primary.id.as_str()) {
+            continue;
+        }
+        let plain = decrypt_with_keys(&keys, &row.id, &row.nonce, &row.ciphertext)
+            .with_context(|| format!("decrypting secret {} during rotation", row.name))?;
+        let (nonce, ciphertext) = encrypt_with_key(primary, &row.id, &plain)?;
+        let mut active = row.into_active_model();
+        active.nonce = Set(nonce);
+        active.ciphertext = Set(ciphertext);
+        active.key_id = Set(Some(primary.id.clone()));
+        active.update(&tx).await?;
+        rotated += 1;
+    }
+    let cred_rows = setting::Entity::find()
+        .filter(setting::Column::Id.starts_with(DAEMON_CRED_PREFIX))
+        .all(&tx)
+        .await?;
+    for row in cred_rows {
+        let mut record: DaemonCredentialRecord = serde_json::from_str(&row.value)
+            .with_context(|| format!("parsing daemon credential {}", row.id))?;
+        if record.key_id.as_deref() == Some(primary.id.as_str()) {
+            continue;
+        }
+        let plain = decrypt_with_keys(&keys, &row.id, &record.nonce, &record.ciphertext)
+            .with_context(|| format!("decrypting daemon credential {} during rotation", row.id))?;
+        let (nonce, ciphertext) = encrypt_with_key(primary, &row.id, &plain)?;
+        record.nonce = nonce;
+        record.ciphertext = ciphertext;
+        record.key_id = Some(primary.id.clone());
+        let mut active = row.into_active_model();
+        active.value = Set(serde_json::to_string(&record)?);
+        active.update(&tx).await?;
+        rotated += 1;
+    }
+    tx.commit().await?;
+    Ok(rotated)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DaemonCredentialRecord {
+    nonce: String,
+    ciphertext: String,
+    updated_at: i64,
+    #[serde(default)]
+    key_id: Option<String>,
+}
+
+/// Public metadata for an encrypted daemon credential (never contains plaintext).
+#[derive(Debug, Serialize)]
+pub struct DaemonCredentialMeta {
+    pub name: String,
+    pub configured: bool,
+    pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+}
+
+/// Lists all encrypted daemon credentials stored in the database.
+pub async fn list_daemon_credentials(state: &AppState) -> Result<Vec<DaemonCredentialMeta>> {
+    let rows = setting::Entity::find()
+        .filter(setting::Column::Id.starts_with(DAEMON_CRED_PREFIX))
+        .order_by_asc(setting::Column::Id)
+        .all(&state.db)
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(name) = row.id.strip_prefix(DAEMON_CRED_PREFIX) else {
+            continue;
+        };
+        let record: DaemonCredentialRecord = serde_json::from_str(&row.value)?;
+        out.push(DaemonCredentialMeta {
+            name: name.to_owned(),
+            configured: true,
+            updated_at: record.updated_at,
+            key_id: record.key_id,
+        });
+    }
+    Ok(out)
+}
+
+/// Returns metadata for a single daemon credential if configured.
+pub async fn get_daemon_credential_meta(
+    state: &AppState,
+    name: &str,
+) -> Result<Option<DaemonCredentialMeta>> {
+    validate_daemon_credential_name(name)?;
+    let key = format!("{DAEMON_CRED_PREFIX}{name}");
+    let Some(row) = setting::Entity::find_by_id(&key).one(&state.db).await? else {
+        return Ok(None);
+    };
+    let record: DaemonCredentialRecord = serde_json::from_str(&row.value)?;
+    Ok(Some(DaemonCredentialMeta {
+        name: name.to_owned(),
+        configured: true,
+        updated_at: record.updated_at,
+        key_id: record.key_id,
+    }))
+}
+
+/// Decrypts a stored daemon credential value for internal daemon use.
+pub async fn get_daemon_credential_value(state: &AppState, name: &str) -> Result<Option<String>> {
+    validate_daemon_credential_name(name)?;
+    let key = format!("{DAEMON_CRED_PREFIX}{name}");
+    let Some(row) = setting::Entity::find_by_id(&key).one(&state.db).await? else {
+        return Ok(None);
+    };
+    let record: DaemonCredentialRecord = serde_json::from_str(&row.value)?;
+    let keys = load_keys(state).await?;
+    let plain = decrypt_with_keys(&keys, &key, &record.nonce, &record.ciphertext)?;
+    Ok(Some(
+        String::from_utf8(plain).context("daemon credential must be UTF-8")?,
+    ))
+}
+
+/// Encrypts and saves a daemon credential in the database.
+pub async fn set_daemon_credential(
+    state: &AppState,
+    name: &str,
+    value: &str,
+) -> Result<DaemonCredentialMeta> {
+    validate_daemon_credential_name(name)?;
+    let trimmed = value.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.len() <= VALUE_BYTES,
+        "credential value must be 1 byte to 64 KiB"
+    );
+    let keys = load_keys(state).await?;
+    let primary = &keys[0];
+    let key = format!("{DAEMON_CRED_PREFIX}{name}");
+    let (nonce, ciphertext) = encrypt_with_key(primary, &key, trimmed.as_bytes())?;
+    let updated_at = database::now();
+    let record = DaemonCredentialRecord {
+        nonce,
+        ciphertext,
+        updated_at,
+        key_id: Some(primary.id.clone()),
+    };
+    setting::Entity::insert(setting::ActiveModel {
+        id: Set(key),
+        value: Set(serde_json::to_string(&record)?),
+    })
+    .on_conflict(
+        OnConflict::column(setting::Column::Id)
+            .update_column(setting::Column::Value)
+            .to_owned(),
+    )
+    .exec(&state.db)
+    .await?;
+    Ok(DaemonCredentialMeta {
+        name: name.to_owned(),
+        configured: true,
+        updated_at,
+        key_id: record.key_id,
+    })
+}
+
+/// Removes a stored daemon credential.
+pub async fn delete_daemon_credential(state: &AppState, name: &str) -> Result<bool> {
+    validate_daemon_credential_name(name)?;
+    let key = format!("{DAEMON_CRED_PREFIX}{name}");
+    Ok(setting::Entity::delete_by_id(key)
+        .exec(&state.db)
+        .await?
+        .rows_affected
+        == 1)
 }
 
 pub async fn list(state: &AppState, repo: Option<&repo::Model>) -> Result<Vec<Listed>> {
@@ -135,19 +529,7 @@ pub async fn list(state: &AppState, repo: Option<&repo::Model>) -> Result<Vec<Li
         .all(&state.db)
         .await?
         .into_iter()
-        .map(|row| {
-            Ok(Listed {
-                scope: if row.repo_id.is_some() {
-                    "repository"
-                } else {
-                    "global"
-                }
-                .into(),
-                refs: serde_json::from_value(row.refs)?,
-                name: row.name,
-                created_at: row.created_at,
-            })
-        })
+        .map(to_listed)
         .collect()
 }
 
@@ -229,6 +611,17 @@ pub async fn grant(
     names: &[String],
     worker_trusted: bool,
 ) -> Result<BTreeMap<String, String>> {
+    grant_for_env(state, parent, names, worker_trusted, None).await
+}
+
+/// Resolves and decrypts secrets granted to a run and optional deployment environment.
+pub async fn grant_for_env(
+    state: &AppState,
+    parent: &run::Model,
+    names: &[String],
+    worker_trusted: bool,
+    environment: Option<&str>,
+) -> Result<BTreeMap<String, String>> {
     let mut granted = BTreeMap::new();
     if names.is_empty() {
         return Ok(granted);
@@ -237,10 +630,14 @@ pub async fn grant(
         worker_trusted,
         "secrets are only delivered to trusted workers, and none is available"
     );
-    let key = key(state).await?;
-    let tag = crate::server::rules::event(state, &parent.id)
-        .await?
-        .and_then(|event| event.tag);
+    let keys = load_keys(state).await?;
+    let event = crate::server::rules::event(state, &parent.id).await?;
+    let effective_env = environment.map(str::to_owned).or_else(|| {
+        event
+            .as_ref()
+            .and_then(|ev| ev.inputs.get("environment").cloned())
+    });
+    let tag = event.and_then(|event| event.tag);
     let current = match &tag {
         Some(tag) => tag.strip_prefix("refs/tags/").unwrap_or(tag),
         None => reference(parent),
@@ -259,29 +656,27 @@ pub async fn grant(
                 None => bail!("secret {name} is not defined for this repository"),
             },
         };
+        if let Some(required_env) = &row.environment
+            && effective_env.as_deref() != Some(required_env.as_str())
+        {
+            bail!(
+                "secret {name} is scoped to environment {required_env:?}, not {:?}",
+                effective_env
+            );
+        }
         let refs: Vec<String> = serde_json::from_value(row.refs)?;
         if !refs.iter().any(|pattern| {
             glob::Pattern::new(pattern).is_ok_and(|pattern| pattern.matches(current))
         }) {
             bail!("secret {name} is not granted to {current}; its ref patterns are {refs:?}");
         }
-        let nonce: [u8; NONCE_LEN] = STANDARD
-            .decode(&row.nonce)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("corrupt secret nonce"))?;
-        let mut sealed = STANDARD.decode(&row.ciphertext)?;
-        let value = key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(row.id.as_bytes()),
-                &mut sealed,
-            )
-            .map_err(|_| {
+        let value =
+            decrypt_with_keys(&keys, &row.id, &row.nonce, &row.ciphertext).map_err(|_| {
                 anyhow::anyhow!("secret {name} cannot be decrypted with the current key")
             })?;
         granted.insert(
             name.clone(),
-            String::from_utf8(value.to_vec()).context("secret values must be UTF-8")?,
+            String::from_utf8(value).context("secret values must be UTF-8")?,
         );
     }
     Ok(granted)

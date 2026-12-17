@@ -32,6 +32,7 @@ pub mod secrets;
 pub mod serve;
 pub mod token;
 pub mod triggers;
+pub mod webhooks;
 pub mod workers;
 
 use std::sync::Arc;
@@ -49,6 +50,8 @@ pub struct AppState {
     /// Read-only connections for pages and listings; the same pool as `db` except on SQLite files.
     pub reader: DatabaseConnection,
     pub token_key: Option<crate::server::token::TokenKey>,
+    pub mldsa65_signer: Option<Arc<fips204::ml_dsa_65::PrivateKey>>,
+    pub mldsa65_verifier: Option<Arc<fips204::ml_dsa_65::PublicKey>>,
     pub s3: Option<Arc<s3::S3Client>>,
     pub(crate) proxy_auth: Option<Arc<oath::config::LoadedProxyAuth>>,
     pub(crate) publish_exchangers: Arc<tokio::sync::Mutex<PublishExchangerMap>>,
@@ -96,6 +99,23 @@ impl AppState {
             tokio::fs::create_dir_all(config.state.path.join(directory)).await?;
         }
         let token_key = config.token_key()?;
+        let effective_token = config.effective_token();
+        let mldsa65_sk = effective_token
+            .mldsa65_secret_file
+            .as_deref()
+            .map(|path| {
+                oath::token::load_mldsa65_secret_file(&oath::config::resolve_credential_path(path))
+            })
+            .transpose()?;
+        let mldsa65_pk = match (&mldsa65_sk, effective_token.mldsa65_pubkey_file.as_deref()) {
+            (Some(sk), _) => Some(fips204::traits::Signer::get_public_key(sk)),
+            (None, Some(path)) => Some(oath::token::load_mldsa65_pubkey_file(
+                &oath::config::resolve_credential_path(path),
+            )?),
+            (None, None) => None,
+        };
+        let mldsa65_signer = mldsa65_sk.map(Arc::new);
+        let mldsa65_verifier = mldsa65_pk.map(Arc::new);
         let s3 = config
             .storage
             .s3
@@ -112,6 +132,8 @@ impl AppState {
             db,
             reader,
             token_key,
+            mldsa65_signer,
+            mldsa65_verifier,
             s3,
             proxy_auth,
             publish_exchangers: Arc::default(),

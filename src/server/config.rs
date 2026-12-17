@@ -33,6 +33,37 @@ pub struct Config {
     pub cas: Cas,
     pub exec: Exec,
     pub storage: Storage,
+    pub webhooks: Webhooks,
+}
+
+/// Outbound webhook delivery settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Webhooks {
+    #[serde(alias = "allow_private_urls")]
+    pub allow_private_urls: bool,
+    #[serde(default = "default_webhook_timeout_secs", alias = "timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_webhook_max_attempts", alias = "max_attempts")]
+    pub max_attempts: u32,
+}
+
+fn default_webhook_timeout_secs() -> u64 {
+    10
+}
+
+fn default_webhook_max_attempts() -> u32 {
+    3
+}
+
+impl Default for Webhooks {
+    fn default() -> Self {
+        Self {
+            allow_private_urls: false,
+            timeout_secs: default_webhook_timeout_secs(),
+            max_attempts: default_webhook_max_attempts(),
+        }
+    }
 }
 
 /// Optional external object storage settings.
@@ -171,6 +202,7 @@ impl Default for Config {
             cas: Cas::default(),
             exec: Exec::default(),
             storage: Storage::default(),
+            webhooks: Webhooks::default(),
         }
     }
 }
@@ -179,6 +211,8 @@ impl Default for Config {
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Secrets {
     pub key_file: Option<PathBuf>,
+    #[serde(default)]
+    pub previous_key_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -356,7 +390,17 @@ pub struct Build {
     #[serde(with = "humantime_serde")]
     pub shutdown_grace: Duration,
     pub default_nixpkgs: String,
+    #[serde(
+        default = "default_health_check_interval_secs",
+        alias = "health_check_interval_secs"
+    )]
+    pub health_check_interval_secs: u64,
 }
+
+fn default_health_check_interval_secs() -> u64 {
+    300
+}
+
 impl Default for Build {
     fn default() -> Self {
         Self {
@@ -374,6 +418,7 @@ impl Default for Build {
             post_build: vec![],
             shutdown_grace: Duration::ZERO,
             default_nixpkgs: "github:NixOS/nixpkgs/nixos-unstable".into(),
+            health_check_interval_secs: default_health_check_interval_secs(),
         }
     }
 }

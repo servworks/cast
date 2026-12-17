@@ -7,22 +7,62 @@ use serde::Deserialize;
 
 use crate::client::http::{Api, component};
 
-pub async fn execute(api: &Api, id: &str, follow: bool, eval: bool) -> Result<()> {
+/// Options controlling `cast log` retrieval and streaming.
+#[derive(Default)]
+pub struct LogOptions {
+    pub follow: bool,
+    pub eval: bool,
+    pub tail: Option<usize>,
+    pub head: Option<usize>,
+    pub grep: Option<String>,
+    pub timestamps: bool,
+    pub download: Option<std::path::PathBuf>,
+}
+
+pub async fn execute(api: &Api, id: &str, opts: LogOptions) -> Result<()> {
     let path = format!(
         "{}/{}/log{}",
-        if eval { "runs" } else { "jobs" },
+        if opts.eval { "runs" } else { "jobs" },
         component(id)?,
-        if follow { "/stream" } else { "" }
+        if opts.follow { "/stream" } else { "" }
     );
-    let mut response = api.response(Method::GET, &path, &[], None, true).await?;
-    let mut stdout = std::io::stdout().lock();
-    if !follow {
+    let mut query: Vec<(String, String)> = Vec::new();
+    if !opts.follow {
+        if let Some(tail) = opts.tail {
+            query.push(("tail".into(), tail.to_string()));
+        }
+        if let Some(head) = opts.head {
+            query.push(("head".into(), head.to_string()));
+        }
+        if let Some(ref q) = opts.grep {
+            query.push(("q".into(), q.clone()));
+        }
+        if opts.timestamps {
+            query.push(("timestamps".into(), "true".into()));
+        }
+        if opts.download.is_some() {
+            query.push(("download".into(), "1".into()));
+        }
+    }
+    let query_refs: Vec<(&str, &str)> = query
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut response = api
+        .response(Method::GET, &path, &query_refs, None, true)
+        .await?;
+    if !opts.follow {
+        let mut sink: Box<dyn Write> = match &opts.download {
+            Some(file_path) => Box::new(std::fs::File::create(file_path)?),
+            None => Box::new(std::io::stdout().lock()),
+        };
         while let Some(chunk) = response.chunk().await? {
-            stdout.write_all(&chunk)?;
-            stdout.flush()?;
+            sink.write_all(&chunk)?;
+            sink.flush()?;
         }
         return Ok(());
     }
+    let mut stdout = std::io::stdout().lock();
     ensure!(
         response
             .headers()

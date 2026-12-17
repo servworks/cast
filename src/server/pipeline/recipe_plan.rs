@@ -325,6 +325,10 @@ mod tests {
             eval_log_id: None,
             config: serde_json::Value::Null,
             error: None,
+            parent_run_id: None,
+            run_number: None,
+            attempt: 1,
+            pr_number: None,
         };
         let repository = repo::Model {
             id: "repo".into(),
@@ -337,6 +341,15 @@ mod tests {
             credentials_ref: None,
             added_by: "test".into(),
             created_at: 0,
+            private: false,
+            forge: None,
+            description: None,
+            default_priority: None,
+            build_timeout_secs: None,
+            eval_timeout_secs: None,
+            max_concurrent_jobs: None,
+            retention_run_age_secs: None,
+            retention_runs_per_repo: None,
         };
         let manual = crate::server::rules::Event {
             key: "key".into(),
@@ -352,6 +365,7 @@ mod tests {
             inputs: Default::default(),
             change: None,
             base_commit: None,
+            attributes: Vec::new(),
         };
         let context = context(&parent, &repository, Some(&manual), tree).await?;
         assert_eq!(context.changed_files, ["README"]);
@@ -408,6 +422,7 @@ mod tests {
             credentials_ref: Set(None),
             added_by: Set("system".into()),
             created_at: Set(0),
+            ..Default::default()
         }
         .insert(&state.db)
         .await?;
@@ -425,6 +440,7 @@ mod tests {
             eval_log_id: Set(None),
             config: Set(serde_json::json!({})),
             error: Set(None),
+            ..Default::default()
         }
         .insert(&state.db)
         .await?;

@@ -25,6 +25,15 @@ pub(crate) async fn read(
     identity: Identity,
     Path((owner, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
+    read_inner(state, identity, owner, name).await
+}
+
+pub(crate) async fn read_inner(
+    state: AppState,
+    identity: Identity,
+    owner: String,
+    name: String,
+) -> Result<Json<Value>, ApiError> {
     access::require(
         &identity,
         &state,
@@ -42,11 +51,35 @@ pub(crate) async fn read(
         return Err(ApiError::NotFound);
     }
     let record = rules::settings(&state, &repo).await?;
-    Ok(Json(
-        json!({ "config": record.config, "effective": record.resolved,
-        "source": record.source, "commit": record.source_head, "error": record.error,
-        "decision": record.decision, "default_branch": repo.default_branch }),
-    ))
+    let lua_override = record.source == ".cast.lua";
+    let effective_source = if lua_override { "lua" } else { "settings" };
+    let active_snapshot = record.resolved.as_ref().unwrap_or(&record.config);
+    let schedules = active_snapshot
+        .get("schedules")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let recipes = active_snapshot
+        .get("recipes")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let inputs_defaults = active_snapshot
+        .get("inputs")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    Ok(Json(json!({
+        "config": record.config,
+        "effective": record.resolved,
+        "source": record.source,
+        "lua_override": lua_override,
+        "effective_source": effective_source,
+        "schedules": schedules,
+        "recipes": recipes,
+        "inputs_defaults": inputs_defaults,
+        "commit": record.source_head,
+        "error": record.error,
+        "decision": record.decision,
+        "default_branch": repo.default_branch,
+    })))
 }
 
 pub(crate) async fn write(
@@ -54,6 +87,16 @@ pub(crate) async fn write(
     identity: Identity,
     Path((owner, name)): Path<(String, String)>,
     Json(input): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    write_inner(state, identity, owner, name, input).await
+}
+
+pub(crate) async fn write_inner(
+    state: AppState,
+    identity: Identity,
+    owner: String,
+    name: String,
+    mut input: Value,
 ) -> Result<Json<Value>, ApiError> {
     access::require(
         &identity,
@@ -63,20 +106,30 @@ pub(crate) async fn write(
     )
     .await?;
     let fields = input
-        .as_object()
+        .as_object_mut()
         .ok_or_else(|| ApiError::BadRequest("settings must be an object".into()))?;
+    if let Some(defaults) = fields.remove("inputs_defaults")
+        && !fields.contains_key("inputs")
+    {
+        fields.insert("inputs".into(), defaults);
+    }
     if input.to_string().len() > 64 * 1024
-        || fields.keys().any(|key| {
-            ![
-                "flake_dir",
-                "attribute",
-                "discovery",
-                "lock_file",
-                "branches",
-                "trigger",
-                "cache",
-            ]
-            .contains(&key.as_str())
+        || input.as_object().is_none_or(|fields| {
+            fields.keys().any(|key| {
+                ![
+                    "flake_dir",
+                    "attribute",
+                    "discovery",
+                    "lock_file",
+                    "branches",
+                    "trigger",
+                    "cache",
+                    "schedules",
+                    "recipes",
+                    "inputs",
+                ]
+                .contains(&key.as_str())
+            })
         })
     {
         return Err(ApiError::BadRequest(
@@ -117,5 +170,5 @@ pub(crate) async fn write(
     record.error = None;
     record.decision = "Saved; effective rules refresh on the next poll or Build now".into();
     rules::save(&state, record).await?;
-    read(State(state), identity, Path((owner, name))).await
+    read_inner(state, identity, owner, name).await
 }

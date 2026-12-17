@@ -26,6 +26,7 @@ frozen_type! {
     i64 => big_integer, true;
     Option<i64> => big_integer, false;
     i32 => integer, true;
+    Option<i32> => integer, false;
     bool => boolean, true;
     Json => json, true;
     Option<Json> => json, false;
@@ -153,6 +154,23 @@ frozen! {
         env_path: String, system: String, job_name: String, status: String,
         outputs_json: String, artifacts_json: String, artifact_dir: String,
         total_bytes: i64, created_at: i64, last_hit_at: i64,
+    }
+    provenance {
+        job_id: String, run_id: String, repo_owner: String, repo_name: String,
+        out_path: String, subject_digest: String, predicate_type: String,
+        envelope_json: String, signer_key_id: Option<String>,
+        bank_referrer_digest: Option<String>, created_at: i64,
+    }
+    webhook {
+        repo_owner: Option<String>, repo_name: Option<String>, url: String,
+        format: String, events_json: String, secret_ciphertext: Option<String>,
+        enabled: bool, created_at: i64, updated_at: i64,
+    }
+    webhook_delivery {
+        webhook_id: String, event: String, payload_json: String,
+        status_code: Option<i32>, response_body: Option<String>,
+        attempts: i32, succeeded: bool, error: Option<String>,
+        created_at: i64, delivered_at: Option<i64>,
     }
 }
 

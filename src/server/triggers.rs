@@ -250,8 +250,6 @@ pub(crate) async fn trigger_inner(
             "only change triggers carry a change".into(),
         ));
     }
-    crate::server::core::git::validate_object_id(&trigger.commit)
-        .map_err(|_| ApiError::BadRequest("invalid commit".into()))?;
     let branch = match (trigger.kind.as_str(), &trigger.reference) {
         ("push", reference) if reference.starts_with("refs/heads/") => {
             reference.trim_start_matches("refs/heads/").to_owned()
@@ -271,11 +269,41 @@ pub(crate) async fn trigger_inner(
     if !valid_branch(&branch) {
         return Err(ApiError::BadRequest("invalid ref".into()));
     }
+    let commit = if trigger.commit.is_empty() {
+        let resolved = match pipeline::fetcher(&repository) {
+            Ok(git) => git
+                .reference(&repository.url, &trigger.reference)
+                .await
+                .ok()
+                .flatten(),
+            Err(_) => None,
+        };
+        let resolved = match resolved {
+            Some(oid) => Some(oid),
+            None => {
+                let record = crate::server::rules::settings(&state, &repository).await?;
+                let refs: crate::server::core::git::References =
+                    serde_json::from_value(record.refs).unwrap_or_default();
+                if let Some(tag) = trigger.reference.strip_prefix("refs/tags/") {
+                    refs.tags.get(tag).cloned()
+                } else {
+                    refs.branches.get(&branch).cloned()
+                }
+            }
+        };
+        resolved.ok_or_else(|| {
+            ApiError::BadRequest("commit omitted and ref could not be resolved".into())
+        })?
+    } else {
+        crate::server::core::git::validate_object_id(&trigger.commit)
+            .map_err(|_| ApiError::BadRequest("invalid commit".into()))?;
+        trigger.commit
+    };
     if !repository.enabled || !wanted(&state, &repository, &branch).await? {
         return Ok(ignored());
     }
     let source = format!("trigger:{}", identity.sub);
-    let key = serde_json::to_vec(&(&source, &trigger.kind, &trigger.reference, &trigger.commit))
+    let key = serde_json::to_vec(&(&source, &trigger.kind, &trigger.reference, &commit))
         .map_err(|error| ApiError::Internal(error.into()))?;
     let id = digest(&key);
     admit(
@@ -286,7 +314,7 @@ pub(crate) async fn trigger_inner(
             id,
             repository,
             branch,
-            commit: trigger.commit,
+            commit,
         },
     )
     .await

@@ -145,6 +145,8 @@ pub enum SecretCommand {
         #[arg(long)]
         repo: Option<String>,
     },
+    #[command(about = "Re-encrypt all stored secrets with the current primary key")]
+    RotateKey,
 }
 
 #[derive(Subcommand)]
@@ -371,37 +373,26 @@ pub async fn execute(config_path: PathBuf, command: AdminCommand) -> Result<u8> 
                 alg,
                 audience,
             } => {
-                let mut repos = BTreeMap::<String, Permissions>::new();
-                for pattern in read {
-                    repos.entry(pattern).or_default().read = true;
-                }
-                for pattern in trigger {
-                    repos.entry(pattern).or_default().trigger = true;
-                }
-                for pattern in control {
-                    repos.entry(pattern).or_default().control = true;
-                }
-                for pattern in register {
-                    repos.entry(pattern).or_default().register = true;
-                }
-                for pattern in exec {
-                    repos.entry(pattern).or_default().exec = true;
-                }
-                for pattern in admin {
-                    repos.entry(pattern).or_default().admin = true;
-                }
-                let is_admin = server_admin || repos.get("*/*").is_some_and(|p| p.admin);
-                let alg = alg.as_deref().map(str::parse::<TokenAlg>).transpose()?;
-                let audiences = (!audience.is_empty()).then_some(audience);
-                let name = name.unwrap_or_else(|| sub.clone());
-                let access = Access {
-                    repos,
-                    exec: allow_exec,
-                };
                 println!(
                     "{}",
-                    issue(
-                        &config, &db, sub, name, validity, is_admin, access, alg, audiences
+                    create_token(
+                        &config,
+                        &db,
+                        CreateTokenParams {
+                            sub,
+                            validity,
+                            read,
+                            trigger,
+                            control,
+                            register,
+                            exec,
+                            allow_exec,
+                            admin,
+                            server_admin,
+                            name,
+                            alg,
+                            audience,
+                        },
                     )
                     .await?
                 );
@@ -459,36 +450,98 @@ pub async fn execute(config_path: PathBuf, command: AdminCommand) -> Result<u8> 
             admin,
             name,
         } => {
-            let mut repos = BTreeMap::<String, Permissions>::new();
-            for pattern in read {
-                repos.entry(pattern).or_default().read = true;
-            }
-            for pattern in control {
-                repos.entry(pattern).or_default().control = true;
-            }
-            for pattern in admin {
-                repos.entry(pattern).or_default().admin = true;
-            }
-            let is_admin = repos.get("*/*").is_some_and(|p| p.admin);
-            let name = name.unwrap_or_else(|| sub.clone());
             println!(
                 "{}",
-                issue(
+                create_token(
                     &config,
                     &db,
-                    sub,
-                    name,
-                    validity,
-                    is_admin,
-                    Access { repos, exec: false },
-                    None,
-                    None
+                    CreateTokenParams {
+                        sub,
+                        validity,
+                        read,
+                        trigger: Vec::new(),
+                        control,
+                        register: Vec::new(),
+                        exec: Vec::new(),
+                        allow_exec: false,
+                        admin,
+                        server_admin: false,
+                        name,
+                        alg: None,
+                        audience: Vec::new(),
+                    },
                 )
                 .await?
             );
         }
     }
     Ok(0)
+}
+
+struct CreateTokenParams {
+    sub: String,
+    validity: Duration,
+    read: Vec<String>,
+    trigger: Vec<String>,
+    control: Vec<String>,
+    register: Vec<String>,
+    exec: Vec<String>,
+    allow_exec: bool,
+    admin: Vec<String>,
+    server_admin: bool,
+    name: Option<String>,
+    alg: Option<String>,
+    audience: Vec<String>,
+}
+
+async fn create_token(
+    config: &Config,
+    db: &sea_orm::DatabaseConnection,
+    params: CreateTokenParams,
+) -> Result<String> {
+    let mut repos = BTreeMap::<String, Permissions>::new();
+    for pattern in params.read {
+        repos.entry(pattern).or_default().read = true;
+    }
+    for pattern in params.trigger {
+        repos.entry(pattern).or_default().trigger = true;
+    }
+    for pattern in params.control {
+        repos.entry(pattern).or_default().control = true;
+    }
+    for pattern in params.register {
+        repos.entry(pattern).or_default().register = true;
+    }
+    for pattern in params.exec {
+        repos.entry(pattern).or_default().exec = true;
+    }
+    for pattern in params.admin {
+        repos.entry(pattern).or_default().admin = true;
+    }
+    let is_admin = params.server_admin || repos.get("*/*").is_some_and(|p| p.admin);
+    let alg = params
+        .alg
+        .as_deref()
+        .map(str::parse::<TokenAlg>)
+        .transpose()?;
+    let audiences = (!params.audience.is_empty()).then_some(params.audience);
+    let name = params.name.unwrap_or_else(|| params.sub.clone());
+    let access = Access {
+        repos,
+        exec: params.allow_exec,
+    };
+    issue(
+        config,
+        db,
+        params.sub,
+        name,
+        params.validity,
+        is_admin,
+        access,
+        alg,
+        audiences,
+    )
+    .await
 }
 
 /// Signs a token and records it so it can be listed and revoked.
@@ -613,6 +666,10 @@ async fn secret(state: &crate::server::AppState, command: SecretCommand) -> Resu
                 "secret {name} does not exist"
             );
             println!("removed {name}");
+        }
+        SecretCommand::RotateKey => {
+            let rotated = crate::server::secrets::rotate_all_secrets(state).await?;
+            println!("rotated {rotated} secret(s)");
         }
     }
     Ok(0)

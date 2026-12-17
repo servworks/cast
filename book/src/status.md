@@ -2,7 +2,7 @@
 
 Cast evaluates Nix flakes and `.cast.lua` recipes, builds them on enrolled
 Nix workers over SSH, runs CI jobs on those workers, publishes results to bank
-with deployment pins, and serves a web UI, an HTTP API and a CLI. Forges are
+with deployment pins, and serves an HTTP API and a CLI. Forges are
 reached only through the generic integration API, with `cast-forge` as the
 reference integration for Gitea and GitHub.
 

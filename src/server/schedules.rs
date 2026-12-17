@@ -14,6 +14,52 @@ fn progress_key(repository: &str, schedule: &str) -> String {
     format!("schedule:{repository}:{schedule}")
 }
 
+fn paused_key(repository: &str, schedule: &str) -> String {
+    format!("schedule_paused:{repository}:{schedule}")
+}
+
+/// Returns whether a repository schedule is currently paused.
+pub async fn is_paused(state: &AppState, repository_id: &str, schedule: &str) -> Result<bool> {
+    let key = paused_key(repository_id, schedule);
+    Ok(setting::Entity::find_by_id(&key)
+        .one(&state.reader)
+        .await?
+        .is_some_and(|row| row.value == "true"))
+}
+
+/// Pauses or resumes a repository schedule.
+pub async fn set_paused(
+    state: &AppState,
+    repository_id: &str,
+    schedule: &str,
+    paused: bool,
+) -> Result<()> {
+    let key = paused_key(repository_id, schedule);
+    if paused {
+        setting::Entity::insert(setting::ActiveModel {
+            id: Set(key),
+            value: Set("true".into()),
+        })
+        .on_conflict(
+            OnConflict::column(setting::Column::Id)
+                .update_column(setting::Column::Value)
+                .to_owned(),
+        )
+        .exec(&state.db)
+        .await?;
+    } else {
+        setting::Entity::delete_by_id(key).exec(&state.db).await?;
+    }
+    Ok(())
+}
+
+/// Computes the next fire timestamp in milliseconds since Unix epoch for a cron expression.
+pub fn next_fire_ms(cron: &str, now_ms: i64) -> Option<i64> {
+    let parsed = Cron::parse(cron).ok()?;
+    let minute = now_ms.div_euclid(60_000);
+    parsed.next(minute).map(|m| m * 60_000)
+}
+
 pub async fn tick(state: &AppState, repository: &repo::Model, now: i64) -> Result<usize> {
     let record = crate::server::rules::settings(state, repository).await?;
     let Some(resolved) = record.resolved.clone() else {
@@ -28,6 +74,9 @@ pub async fn tick(state: &AppState, repository: &repo::Model, now: i64) -> Resul
     let minute = now.div_euclid(60_000);
     let mut queued = 0;
     for schedule in schedules {
+        if is_paused(state, &repository.id, &schedule.name).await? {
+            continue;
+        }
         let key = progress_key(&repository.id, &schedule.name);
         let last = setting::Entity::find_by_id(&key)
             .one(&state.db)

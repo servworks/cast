@@ -123,6 +123,15 @@ async fn caches(
     identity: Identity,
     Path((owner, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
+    caches_inner(state, identity, owner, name).await
+}
+
+pub(crate) async fn caches_inner(
+    state: AppState,
+    identity: Identity,
+    owner: String,
+    name: String,
+) -> Result<Json<Value>, ApiError> {
     if owner == super::exec::ADHOC_REPO_OWNER {
         return Err(ApiError::NotFound);
     }
@@ -194,6 +203,15 @@ async fn unrestrict(
     identity: Identity,
     Path((owner, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
+    unrestrict_inner(state, identity, owner, name).await
+}
+
+pub(crate) async fn unrestrict_inner(
+    state: AppState,
+    identity: Identity,
+    owner: String,
+    name: String,
+) -> Result<Json<Value>, ApiError> {
     admin(&state, &identity).await?;
     if owner == super::exec::ADHOC_REPO_OWNER {
         return Err(ApiError::NotFound);
@@ -205,7 +223,7 @@ async fn unrestrict(
         return Err(ApiError::NotFound);
     }
     clear_caches(&state, &repo.id).await?;
-    caches(State(state), identity, Path((owner, name))).await
+    caches_inner(state, identity, owner, name).await
 }
 
 async fn set_caches(
@@ -213,6 +231,16 @@ async fn set_caches(
     identity: Identity,
     Path((owner, name)): Path<(String, String)>,
     Json(input): Json<Caches>,
+) -> Result<Json<Value>, ApiError> {
+    set_caches_inner(state, identity, owner, name, input).await
+}
+
+pub(crate) async fn set_caches_inner(
+    state: AppState,
+    identity: Identity,
+    owner: String,
+    name: String,
+    input: Caches,
 ) -> Result<Json<Value>, ApiError> {
     admin(&state, &identity).await?;
     if owner == super::exec::ADHOC_REPO_OWNER {
@@ -225,5 +253,5 @@ async fn set_caches(
         return Err(ApiError::NotFound);
     }
     store_caches(&state, &repo.id, &input.caches).await?;
-    caches(State(state), identity, Path((owner, name))).await
+    caches_inner(state, identity, owner, name).await
 }

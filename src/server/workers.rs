@@ -89,11 +89,11 @@ fn verified(row: &worker_capability::Model) -> bool {
 }
 
 pub async fn eligible(state: &AppState) -> Result<Vec<Builder>> {
-    let identities = builder::Entity::find()
-        .all(&state.db)
-        .await?
-        .into_iter()
-        .map(|row| (row.name, row.id))
+    let rows = builder::Entity::find().all(&state.db).await?;
+    let identities = rows
+        .iter()
+        .filter(|row| !row.draining)
+        .map(|row| (row.name.clone(), row.id.clone()))
         .collect::<BTreeMap<_, _>>();
     let verified = worker_capability::Entity::find()
         .filter(worker_capability::Column::Status.eq("verified"))

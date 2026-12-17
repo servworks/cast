@@ -116,6 +116,10 @@ impl Pipeline {
             state.clone(),
             stopped.clone(),
         ));
+        tasks.spawn(crate::server::builders::health_check_loop(
+            state.clone(),
+            stopped.clone(),
+        ));
         let effective_token = state.config.effective_token();
         if let (Some(jwks_url), Some(token_key)) = (
             effective_token.jwks_url.filter(|u| !u.trim().is_empty()),
@@ -381,13 +385,23 @@ pub async fn enqueue(
     branch: &str,
     commit: &str,
 ) -> Result<Option<String>> {
-    enqueue_inner(state, repo_id, branch, commit, false, None).await
+    enqueue_inner(state, repo_id, branch, commit, false, None, None, false).await
 }
 
 pub(crate) async fn enqueue_event(
     state: &AppState,
     repo_id: &str,
     candidate: &crate::server::rules::Candidate,
+) -> Result<Option<String>> {
+    enqueue_event_with_options(state, repo_id, candidate, None, false).await
+}
+
+pub(crate) async fn enqueue_event_with_options(
+    state: &AppState,
+    repo_id: &str,
+    candidate: &crate::server::rules::Candidate,
+    priority_override: Option<i32>,
+    force_rebuild: bool,
 ) -> Result<Option<String>> {
     enqueue_inner(
         state,
@@ -396,10 +410,13 @@ pub(crate) async fn enqueue_event(
         &candidate.commit,
         candidate.event.manual,
         Some(&candidate.event),
+        priority_override,
+        force_rebuild,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_inner(
     state: &AppState,
     repo_id: &str,
@@ -407,6 +424,8 @@ async fn enqueue_inner(
     commit: &str,
     manual: bool,
     event: Option<&crate::server::rules::Event>,
+    priority_override: Option<i32>,
+    force_rebuild: bool,
 ) -> Result<Option<String>> {
     crate::server::core::git::validate_object_id(commit)?;
     let transaction = state.db.begin().await?;
@@ -422,7 +441,9 @@ async fn enqueue_inner(
     if eligible.rows_affected == 0 {
         return Ok(None);
     }
-    let duplicate = if let Some(event) = event {
+    let duplicate = if force_rebuild {
+        false
+    } else if let Some(event) = event {
         let recorded = run_event::Entity::find()
             .filter(run_event::Column::Key.eq(&event.key))
             .one(&transaction)
@@ -450,6 +471,24 @@ async fn enqueue_inner(
     if duplicate {
         return Ok(None);
     }
+    let repo_row = repo::Entity::find_by_id(repo_id).one(&transaction).await?;
+    let next_number = run::Entity::find()
+        .filter(run::Column::RepoId.eq(repo_id))
+        .order_by_desc(run::Column::RunNumber)
+        .one(&transaction)
+        .await?
+        .and_then(|row| row.run_number)
+        .unwrap_or(0)
+        + 1;
+    let default_priority = priority_override.unwrap_or_else(|| {
+        repo_row
+            .as_ref()
+            .and_then(|row| row.default_priority)
+            .unwrap_or(0)
+    });
+    let pr_number = event
+        .and_then(|event| event.change.as_ref())
+        .and_then(|change| change.id.parse::<i32>().ok());
     let id = uuid::Uuid::new_v4().to_string();
     run::ActiveModel {
         id: Set(id.clone()),
@@ -458,20 +497,24 @@ async fn enqueue_inner(
         commit: Set(commit.into()),
         tree_hash: Set(None),
         status: Set("queued".into()),
-        priority: Set(0),
+        priority: Set(default_priority),
         created_at: Set(database::now()),
         started_at: Set(None),
         finished_at: Set(None),
         eval_log_id: Set(None),
         config: Set(json!({})),
         error: Set(None),
+        parent_run_id: Set(None),
+        run_number: Set(Some(next_number)),
+        attempt: Set(1),
+        pr_number: Set(pr_number),
     }
     .insert(&transaction)
     .await?;
     if let Some(event) = event {
         crate::server::rules::record(&transaction, &id, event).await?;
     }
-    if manual {
+    if manual || force_rebuild {
         run_policy::ActiveModel {
             id: Set(id.clone()),
             reuse_failures: Set(false),
@@ -718,6 +761,20 @@ async fn evaluate(
         .one(&state.db)
         .await?
         .context("repository removed")?;
+    if repository.id != crate::server::api::exec::ADHOC_REPO_ID {
+        crate::server::webhooks::dispatch(
+            state,
+            "run.started",
+            Some((repository.owner.clone(), repository.name.clone())),
+            json!({
+                "run_id": run.id,
+                "repo": format!("{}/{}", repository.owner, repository.name),
+                "branch": run.branch,
+                "commit": run.commit,
+                "status": "evaluating",
+            }),
+        );
+    }
     let worktree = worktree_path(state, run);
     let roots = state.config.state.path.join("gcroots").join(&run.id);
     let result = evaluate_inner(state, run, &repository, &worktree, &roots, cgroups, stopped).await;
@@ -858,13 +915,18 @@ async fn evaluate_inner(
         .await?;
     tokio::fs::create_dir_all(roots).await?;
     let (substituters, trusted_public_keys) = safe_nix_options(state).await?;
+    let eval_timeout = repository
+        .eval_timeout_secs
+        .and_then(|secs| u64::try_from(secs).ok())
+        .map(Duration::from_secs)
+        .unwrap_or(state.config.eval.timeout);
     let settings = EvalSettings {
         revision: eval_revision,
         workers: state.config.eval.workers,
         max_memory_size: state.config.eval.max_memory_size,
         sandbox: state.config.eval.sandbox,
         procfs: state.config.eval.procfs,
-        timeout: state.config.eval.timeout,
+        timeout: eval_timeout,
         gc_roots: roots.into(),
         netrc_file: None,
         substituters,
@@ -882,6 +944,10 @@ async fn evaluate_inner(
     };
     let locks = crate::server::locks::resolve(state, run, &config, worktree, &settings, group.as_ref(), &capture).await?;
     let input_locks = generated_locks(input_locks, &locks.digests);
+    let attr_filter: HashSet<String> = crate::server::rules::event(state, &run.id)
+        .await?
+        .map(|ev| ev.attributes.into_iter().collect())
+        .unwrap_or_default();
         let (sender, mut receiver) = mpsc::channel(2);
         let evaluation = recipe_plan::evaluate(worktree, &config, &settings, group.as_ref(), selected.clone(), &locks.overrides, sender);
         tokio::pin!(evaluation);
@@ -896,6 +962,9 @@ async fn evaluate_inner(
                 event = receiver.recv() => {
                     match event {
                         Some(recipe_plan::Event::Job { recipe, evaluated }) => {
+                            if !attr_filter.is_empty() && !attr_filter.contains(&evaluated.attr) {
+                                continue;
+                            }
                             let replacement = if let Some(selected) = &mut selected {
                                 let Some(id) = selected.remove(&evaluated.attr) else { continue; };
                                 Some(id)
@@ -1182,6 +1251,26 @@ async fn fail_run(state: &AppState, id: &str, error: &str) -> Result<()> {
         secrets.remove(id);
     }
     state.feed.notify();
+    if matches!(current.status.as_str(), "queued" | "evaluating")
+        && current.repo_id != crate::server::api::exec::ADHOC_REPO_ID
+        && let Ok(Some(repository)) = repo::Entity::find_by_id(&current.repo_id)
+            .one(&state.db)
+            .await
+    {
+        crate::server::webhooks::dispatch(
+            state,
+            "run.failed",
+            Some((repository.owner.clone(), repository.name.clone())),
+            json!({
+                "run_id": current.id,
+                "repo": format!("{}/{}", repository.owner, repository.name),
+                "branch": current.branch,
+                "commit": current.commit,
+                "status": "failed",
+                "error": error,
+            }),
+        );
+    }
     Ok(())
 }
 
@@ -1226,6 +1315,15 @@ mod tests {
                 default_branch: "main".into(),
                 poll_interval: 60,
                 credentials_ref: None,
+                private: false,
+                forge: None,
+                description: None,
+                default_priority: None,
+                build_timeout_secs: None,
+                eval_timeout_secs: None,
+                max_concurrent_jobs: None,
+                retention_run_age_secs: None,
+                retention_runs_per_repo: None,
             },
             "test",
         )
@@ -1696,6 +1794,7 @@ mod tests {
             credentials_ref: Set(None),
             added_by: Set("system".into()),
             created_at: Set(database::now()),
+            ..Default::default()
         }
         .insert(&state.db)
         .await?;
@@ -1716,6 +1815,7 @@ mod tests {
                 eval_log_id: Set(None),
                 config: Set(json!({})),
                 error: Set(None),
+                ..Default::default()
             }
             .insert(&state.db)
             .await?;

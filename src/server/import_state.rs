@@ -189,6 +189,15 @@ impl Snapshot {
                 default_branch: legacy.default_branch,
                 poll_interval: legacy.poll_interval,
                 credentials_ref: None,
+                private: false,
+                forge: None,
+                description: None,
+                default_priority: None,
+                build_timeout_secs: None,
+                eval_timeout_secs: None,
+                max_concurrent_jobs: None,
+                retention_run_age_secs: None,
+                retention_runs_per_repo: None,
             };
             input
                 .validate()
@@ -283,6 +292,15 @@ impl Snapshot {
                     credentials_ref: Set(None),
                     added_by: Set("cast admin:import-state".into()),
                     created_at: Set(database::now()),
+                    private: Set(false),
+                    forge: Set(None),
+                    description: Set(None),
+                    default_priority: Set(None),
+                    build_timeout_secs: Set(None),
+                    eval_timeout_secs: Set(None),
+                    max_concurrent_jobs: Set(None),
+                    retention_run_age_secs: Set(None),
+                    retention_runs_per_repo: Set(None),
                 }
                 .insert(&tx)
                 .await?;
@@ -321,6 +339,7 @@ impl Snapshot {
                     enabled: Set(input.enabled),
                     last_check: Set(None),
                     last_error: Set(None),
+                    draining: Set(false),
                 }
                 .insert(&tx)
                 .await?;

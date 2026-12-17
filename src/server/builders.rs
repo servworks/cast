@@ -146,6 +146,11 @@ pub fn validate(state: &AppState, input: &Builder) -> Result<()> {
 }
 
 pub async fn save(state: &AppState, input: Builder) -> Result<()> {
+    save_with_status(state, input).await.map(|_| ())
+}
+
+/// Inserts or updates a builder and returns `(model, created)`.
+pub async fn save_with_status(state: &AppState, input: Builder) -> Result<(builder::Model, bool)> {
     validate(state, &input)?;
     let _guard = state.builders_lock.lock().await;
     let tx = state.db.begin().await?;
@@ -153,6 +158,7 @@ pub async fn save(state: &AppState, input: Builder) -> Result<()> {
         .filter(builder::Column::Name.eq(&input.name))
         .one(&tx)
         .await?;
+    let created = previous.is_none();
     let mut row = previous
         .as_ref()
         .map(|row| row.clone().into_active_model())
@@ -161,6 +167,7 @@ pub async fn save(state: &AppState, input: Builder) -> Result<()> {
             name: Set(input.name.clone()),
             last_check: Set(None),
             last_error: Set(None),
+            draining: Set(false),
             ..Default::default()
         });
     row.address = Set(input.address);
@@ -172,11 +179,11 @@ pub async fn save(state: &AppState, input: Builder) -> Result<()> {
     row.enabled = Set(input.enabled);
     row.last_check = Set(None);
     row.last_error = Set(None);
-    if previous.is_some() {
-        row.update(&tx).await?;
+    let saved = if previous.is_some() {
+        row.update(&tx).await?
     } else {
-        row.insert(&tx).await?;
-    }
+        row.insert(&tx).await?
+    };
     system_map::Entity::delete_many()
         .filter(system_map::Column::BuilderName.eq(&input.name))
         .exec(&tx)
@@ -196,7 +203,132 @@ pub async fn save(state: &AppState, input: Builder) -> Result<()> {
         .await?;
     }
     tx.commit().await?;
-    write_machines(state).await
+    write_machines(state).await?;
+    Ok((saved, created))
+}
+
+/// Partial update input for `PATCH /api/v1/builders/{name}`.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuilderPatch {
+    pub address: Option<String>,
+    pub user: Option<String>,
+    pub jobs: Option<u32>,
+    pub speed: Option<u32>,
+    pub features: Option<BTreeSet<String>>,
+    pub host_key: Option<String>,
+    pub enabled: Option<bool>,
+    pub systems: Option<BTreeSet<String>>,
+    pub draining: Option<bool>,
+}
+
+/// Partially updates an existing builder while preserving `last_check` and `last_error`.
+pub async fn patch(
+    state: &AppState,
+    name: &str,
+    update: BuilderPatch,
+) -> Result<Option<builder::Model>> {
+    let _guard = state.builders_lock.lock().await;
+    let tx = state.db.begin().await?;
+    let Some(existing) = builder::Entity::find()
+        .filter(builder::Column::Name.eq(name))
+        .one(&tx)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let existing_systems: BTreeSet<String> = system_map::Entity::find()
+        .filter(system_map::Column::BuilderName.eq(name))
+        .all(&tx)
+        .await?
+        .into_iter()
+        .map(|row| row.system)
+        .collect();
+    let existing_features: BTreeSet<String> = serde_json::from_value(existing.features.clone())?;
+    let merged = Builder {
+        name: existing.name.clone(),
+        address: update.address.unwrap_or_else(|| existing.address.clone()),
+        user: update.user.unwrap_or_else(|| existing.user.clone()),
+        jobs: update.jobs.unwrap_or(existing.jobs.try_into()?),
+        speed: update.speed.unwrap_or(existing.speed.try_into()?),
+        features: update.features.unwrap_or(existing_features),
+        host_key: update.host_key.unwrap_or_else(|| existing.host_key.clone()),
+        enabled: update.enabled.unwrap_or(existing.enabled),
+        systems: update.systems.clone().unwrap_or(existing_systems),
+    };
+    validate(state, &merged)?;
+    let mut row = existing.into_active_model();
+    row.address = Set(merged.address);
+    row.user = Set(merged.user);
+    row.jobs = Set(merged.jobs as i32);
+    row.speed = Set(merged.speed as i32);
+    row.features = Set(serde_json::to_value(merged.features)?);
+    row.host_key = Set(merged.host_key);
+    row.enabled = Set(merged.enabled);
+    if let Some(draining) = update.draining {
+        row.draining = Set(draining);
+    }
+    let saved = row.update(&tx).await?;
+    if let Some(systems) = update.systems {
+        system_map::Entity::delete_many()
+            .filter(system_map::Column::BuilderName.eq(name))
+            .exec(&tx)
+            .await?;
+        for system in systems {
+            system_map::Entity::insert(system_map::ActiveModel {
+                id: Set(uuid::Uuid::new_v4().to_string()),
+                system: Set(system),
+                builder_name: Set(name.to_owned()),
+            })
+            .on_conflict(
+                OnConflict::column(system_map::Column::System)
+                    .update_column(system_map::Column::BuilderName)
+                    .to_owned(),
+            )
+            .exec(&tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    write_machines(state).await?;
+    Ok(Some(saved))
+}
+
+/// Marks a builder as draining or undrained and reconciles the machines file.
+pub async fn set_draining(
+    state: &AppState,
+    name: &str,
+    draining: bool,
+) -> Result<Option<builder::Model>> {
+    let _guard = state.builders_lock.lock().await;
+    let Some(existing) = builder::Entity::find()
+        .filter(builder::Column::Name.eq(name))
+        .one(&state.db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mut active = existing.into_active_model();
+    active.draining = Set(draining);
+    let saved = active.update(&state.db).await?;
+    write_machines(state).await?;
+    Ok(Some(saved))
+}
+
+/// Removes a system mapping and reconciles the machines file.
+pub async fn remove_system(state: &AppState, system: &str) -> Result<bool> {
+    crate::server::core::builder::validate_word(system)?;
+    let _guard = state.builders_lock.lock().await;
+    let removed = system_map::Entity::delete_many()
+        .filter(system_map::Column::System.eq(system))
+        .exec(&state.db)
+        .await?
+        .rows_affected
+        > 0;
+    if removed {
+        write_machines(state).await?;
+    }
+    Ok(removed)
 }
 
 pub async fn remove(state: &AppState, name: &str) -> Result<bool> {
@@ -330,28 +462,26 @@ pub async fn fetch_host_key(input: &Builder) -> Result<String> {
 }
 
 pub async fn check(state: &AppState, input: &Builder) -> Result<()> {
-    ensure!(
-        state.config.build.ssh_key_file.is_some(),
-        "build.ssh-key-file is required"
-    );
-    let key = state.config.build.ssh_key_runtime_dir.join("builder-key");
-    let temporary = tempfile::tempdir()?;
-    let mut command = Command::new("nix");
-    command
-        .env("TMPDIR", temporary.path())
-        .args([
-            "--extra-experimental-features",
-            "nix-command",
-            "store",
-            "info",
-            "--store",
-            input.store_url(&key)?.as_str(),
-        ])
-        .env(
-            "NIX_SSHOPTS",
-            "-F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oIdentitiesOnly=yes",
-        );
-    let result =
+    let result = if state.config.build.ssh_key_file.is_none() {
+        Err(anyhow::anyhow!("build.ssh-key-file is required"))
+    } else {
+        let key = state.config.build.ssh_key_runtime_dir.join("builder-key");
+        let temporary = tempfile::tempdir()?;
+        let mut command = Command::new("nix");
+        command
+            .env("TMPDIR", temporary.path())
+            .args([
+                "--extra-experimental-features",
+                "nix-command",
+                "store",
+                "info",
+                "--store",
+                input.store_url(&key)?.as_str(),
+            ])
+            .env(
+                "NIX_SSHOPTS",
+                "-F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oIdentitiesOnly=yes",
+            );
         crate::server::core::process::output(&mut command, Duration::from_secs(30), 64 * 1024)
             .await
             .and_then(|output| {
@@ -361,7 +491,8 @@ pub async fn check(state: &AppState, input: &Builder) -> Result<()> {
                     String::from_utf8_lossy(&output.stderr)
                 );
                 Ok(())
-            });
+            })
+    };
     let _guard = state.builders_lock.lock().await;
     if let Some(current) = get(state, &input.name).await?
         && current.address == input.address
@@ -399,4 +530,63 @@ pub async fn check_all(state: &AppState) -> Result<Vec<serde_json::Value>> {
         }));
     }
     Ok(results)
+}
+
+/// Probes all enabled builders, updates health columns, and dispatches `builder.unreachable` webhooks on newly failing builders.
+pub async fn health_check_pass(state: &AppState) -> Result<Vec<serde_json::Value>> {
+    let _ = prepare_key(state).await;
+    let rows = builder::Entity::find()
+        .filter(builder::Column::Enabled.eq(true))
+        .order_by_asc(builder::Column::Name)
+        .all(&state.db)
+        .await?;
+    let machines = list(state).await?;
+    let mut results = Vec::new();
+    for row in rows {
+        let Some(machine) = machines.iter().find(|m| m.name == row.name) else {
+            continue;
+        };
+        let was_healthy = row.last_error.is_none();
+        let outcome = check(state, machine).await;
+        let reachable = outcome.is_ok();
+        let error = outcome.err().map(|e| format!("{e:#}"));
+        if was_healthy && !reachable {
+            let payload = serde_json::json!({
+                "builder": row.name,
+                "address": row.address,
+                "systems": machine.systems,
+                "error": error,
+                "checked_at": database::now(),
+            });
+            let _ =
+                crate::server::webhooks::dispatch_sync(state, "builder.unreachable", None, payload)
+                    .await;
+        }
+        results.push(serde_json::json!({
+            "name": row.name,
+            "reachable": reachable,
+            "error": error,
+        }));
+    }
+    Ok(results)
+}
+
+/// Runs periodic health checks for enabled builders until shutdown.
+pub async fn health_check_loop(state: AppState, mut stopped: tokio::sync::watch::Receiver<bool>) {
+    let secs = state.config.build.health_check_interval_secs;
+    if secs == 0 {
+        return;
+    }
+    let mut tick = tokio::time::interval(Duration::from_secs(secs));
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = stopped.changed() => break,
+            _ = tick.tick() => {
+                if let Err(error) = health_check_pass(&state).await {
+                    tracing::warn!(%error, "periodic builder health check failed");
+                }
+            }
+        }
+    }
 }

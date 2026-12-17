@@ -23,11 +23,17 @@ entity!(repo, "repo", {
     url: String, owner: String, name: String,
     default_branch: String, enabled: bool, poll_interval: i64,
     credentials_ref: Option<String>, added_by: String, created_at: i64,
+    private: bool, forge: Option<String>, description: Option<String>,
+    default_priority: Option<i32>, build_timeout_secs: Option<i64>,
+    eval_timeout_secs: Option<i64>, max_concurrent_jobs: Option<i32>,
+    retention_run_age_secs: Option<i64>, retention_runs_per_repo: Option<i32>,
 });
 entity!(run, "run", {
     repo_id: String, branch: String, commit: String, tree_hash: Option<String>,
     status: String, priority: i32, created_at: i64, started_at: Option<i64>, finished_at: Option<i64>,
     eval_log_id: Option<String>, config: Json, error: Option<String>,
+    parent_run_id: Option<String>, run_number: Option<i32>, attempt: i32,
+    pr_number: Option<i32>,
 });
 entity!(job, "job", {
     run_id: String, attr: String, system: String, drv_path: String, outputs: Json,
@@ -39,6 +45,7 @@ entity!(log, "log", { path: String, size: i64, truncated: bool });
 entity!(builder, "builder", {
     name: String, address: String, user: String, jobs: i32, speed: i32,
     features: Json, host_key: String, enabled: bool, last_check: Option<i64>, last_error: Option<String>,
+    draining: bool,
 });
 entity!(system_map, "system_map", { system: String, builder_name: String });
 entity!(publish_queue, "publish_queue", {
@@ -98,7 +105,8 @@ entity!(repo_cache, "repo_cache", { caches: Json });
 entity!(run_lock, "run_lock", { locks: Json });
 entity!(secret, "secret", {
     repo_id: Option<String>, name: String, refs: Json, nonce: String, ciphertext: String,
-    created_at: i64,
+    created_at: i64, environment: Option<String>, description: Option<String>,
+    key_id: Option<String>,
 });
 entity!(worker_policy, "worker_policy", { trusted: bool, labels: Json });
 entity!(run_context, "run_context", { context: Json });
@@ -119,6 +127,23 @@ entity!(action_cache, "action_cache", {
     env_path: String, system: String, job_name: String, status: String,
     outputs_json: String, artifacts_json: String, artifact_dir: String,
     total_bytes: i64, created_at: i64, last_hit_at: i64,
+});
+entity!(provenance, "provenance", {
+    job_id: String, run_id: String, repo_owner: String, repo_name: String,
+    out_path: String, subject_digest: String, predicate_type: String,
+    envelope_json: String, signer_key_id: Option<String>,
+    bank_referrer_digest: Option<String>, created_at: i64,
+});
+entity!(webhook, "webhook", {
+    repo_owner: Option<String>, repo_name: Option<String>, url: String,
+    format: String, events_json: String, secret_ciphertext: Option<String>,
+    enabled: bool, created_at: i64, updated_at: i64,
+});
+entity!(webhook_delivery, "webhook_delivery", {
+    webhook_id: String, event: String, payload_json: String,
+    status_code: Option<i32>, response_body: Option<String>,
+    attempts: i32, succeeded: bool, error: Option<String>,
+    created_at: i64, delivered_at: Option<i64>,
 });
 
 pub mod feed {

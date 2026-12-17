@@ -20,7 +20,7 @@ use crate::server::{
     AppState, builders,
     database::{
         self,
-        entities::{job, job_eval, job_reuse, job_runtime, log, run},
+        entities::{job, job_eval, job_reuse, job_runtime, log, repo, run},
     },
     logs::LiveLog,
     reuse, roots,
@@ -336,14 +336,50 @@ async fn dispatch(
         .map(|row| (row.id, row.ordinal))
         .collect();
     jobs.sort_by_key(|job| (order.get(&job.id).copied().unwrap_or(0), job.id.clone()));
+    let repo_limits: HashMap<String, usize> = repo::Entity::find()
+        .filter(repo::Column::Id.is_in(runs.iter().map(|run| run.repo_id.clone())))
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .filter_map(|row| {
+            row.max_concurrent_jobs
+                .and_then(|limit| usize::try_from(limit).ok())
+                .map(|limit| (row.id, limit))
+        })
+        .collect();
+    let run_repos: HashMap<String, String> = runs
+        .iter()
+        .map(|run| (run.id.clone(), run.repo_id.clone()))
+        .collect();
+    let mut repo_active: HashMap<String, usize> = HashMap::new();
+    for entry in active.values() {
+        if let Some(repo_id) = run_repos.get(&entry.run) {
+            *repo_active.entry(repo_id.clone()).or_default() += 1;
+        }
+    }
     while active.len() < state.config.build.max_concurrent {
         let drvs = active.values().map(|entry| entry.drv.clone()).collect();
-        let Some(next) = rotation.next(&runs, &jobs, &drvs).cloned() else {
+        let eligible_jobs: Vec<job::Model> = jobs
+            .iter()
+            .filter(|job| {
+                let Some(repo_id) = run_repos.get(&job.run_id) else {
+                    return true;
+                };
+                repo_limits
+                    .get(repo_id)
+                    .is_none_or(|limit| repo_active.get(repo_id).copied().unwrap_or(0) < *limit)
+            })
+            .cloned()
+            .collect();
+        let Some(next) = rotation.next(&runs, &eligible_jobs, &drvs).cloned() else {
             break;
         };
         jobs.retain(|job| job.id != next.id);
         if !claim(state, &next).await? {
             continue;
+        }
+        if let Some(repo_id) = run_repos.get(&next.run_id) {
+            *repo_active.entry(repo_id.clone()).or_default() += 1;
         }
         if let Err(error) = crate::server::feed::append_recipe_started(state, &next).await {
             tracing::warn!(%error, "recording a started recipe");
@@ -519,6 +555,18 @@ async fn execute(
                     .exec(&state.db)
                     .await?;
             }
+            if state.mldsa65_signer.is_some()
+                && let Err(err) = crate::server::provenance::record_job_provenance(
+                    state,
+                    &parent,
+                    job,
+                    &named_outputs,
+                    None,
+                )
+                .await
+            {
+                tracing::warn!(job = %job.id, %err, "recording SLSA provenance failed");
+            }
             if crate::server::publishing::enqueue(state, &parent, job, &id, named_outputs, cached)
                 .await?
             {
@@ -631,12 +679,22 @@ async fn prepare_build(
     }
     builders::atomic_write(&machines, text.as_bytes()).await?;
     crate::server::attempts::prepared(state, attempt, dispatch).await?;
+    let build_timeout = match run::Entity::find_by_id(&job.run_id).one(&state.db).await? {
+        Some(parent) => repo::Entity::find_by_id(&parent.repo_id)
+            .one(&state.db)
+            .await?
+            .and_then(|row| row.build_timeout_secs)
+            .and_then(|secs| u64::try_from(secs).ok())
+            .map(Duration::from_secs)
+            .unwrap_or(state.config.build.timeout),
+        None => state.config.build.timeout,
+    };
     Ok((
         directory,
         BuildSettings {
             machines,
             out_link: Some(out_link),
-            timeout: state.config.build.timeout,
+            timeout: build_timeout,
             max_silent_time: state.config.build.max_silent_time,
             extra_substituters: state.config.build.extra_substituters.clone(),
         },
@@ -700,11 +758,37 @@ async fn terminal(
             Expr::value(serde_json::to_value(outputs)?),
         );
     }
-    update
+    let updated = update
         .filter(job::Column::Id.eq(id))
         .filter(job::Column::Status.eq("building"))
         .exec(&state.db)
         .await?;
+    if updated.rows_affected == 1
+        && status == "failed"
+        && let Ok(Some(job_row)) = job::Entity::find_by_id(id).one(&state.db).await
+        && let Ok(Some(run_row)) = run::Entity::find_by_id(&job_row.run_id)
+            .one(&state.db)
+            .await
+        && run_row.repo_id != crate::server::api::exec::ADHOC_REPO_ID
+        && let Ok(Some(repository)) = repo::Entity::find_by_id(&run_row.repo_id)
+            .one(&state.db)
+            .await
+    {
+        crate::server::webhooks::dispatch(
+            state,
+            "job.failed",
+            Some((repository.owner.clone(), repository.name.clone())),
+            serde_json::json!({
+                "job_id": job_row.id,
+                "run_id": run_row.id,
+                "repo": format!("{}/{}", repository.owner, repository.name),
+                "attr": job_row.attr,
+                "system": job_row.system,
+                "builder": job_row.builder,
+                "error": error,
+            }),
+        );
+    }
     Ok(())
 }
 
@@ -756,7 +840,7 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
             "failed"
         };
         let tx = state.db.begin().await?;
-        run::Entity::update_many()
+        let updated_run = run::Entity::update_many()
             .col_expr(run::Column::Status, Expr::value(status))
             .col_expr(run::Column::FinishedAt, Expr::value(database::now()))
             .filter(run::Column::Id.eq(id))
@@ -766,6 +850,30 @@ pub async fn finish_run(state: &AppState, id: &str) -> Result<()> {
         crate::server::feed::record_run(&tx, id).await?;
         tx.commit().await?;
         state.feed.notify();
+        if updated_run.rows_affected == 1
+            && parent.repo_id != crate::server::api::exec::ADHOC_REPO_ID
+            && let Ok(Some(repository)) = repo::Entity::find_by_id(&parent.repo_id)
+                .one(&state.db)
+                .await
+        {
+            let event = if status == "succeeded" {
+                "run.succeeded"
+            } else {
+                "run.failed"
+            };
+            crate::server::webhooks::dispatch(
+                state,
+                event,
+                Some((repository.owner.clone(), repository.name.clone())),
+                serde_json::json!({
+                    "run_id": parent.id,
+                    "repo": format!("{}/{}", repository.owner, repository.name),
+                    "branch": parent.branch,
+                    "commit": parent.commit,
+                    "status": status,
+                }),
+            );
+        }
     }
     if let Ok(mut secrets) = state.ephemeral_secrets.lock() {
         secrets.remove(id);
@@ -1112,6 +1220,10 @@ mod tests {
                 eval_log_id: None,
                 config: Value::Null,
                 error: None,
+                parent_run_id: None,
+                run_number: None,
+                attempt: 1,
+                pr_number: None,
             }
         }
         fn run(id: &str) -> run::Model {

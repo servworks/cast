@@ -274,7 +274,9 @@ async fn manual_trigger_resolves_head_deduplicates_and_restarts_terminal_runs() 
     assert_eq!(response.status(), StatusCode::OK);
     let value: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
     assert_eq!(value["action"], "restarted");
-    assert_eq!(value["run_id"], first.id);
+    let restarted_id = value["run_id"].as_str().unwrap().to_owned();
+    assert_ne!(restarted_id, first.id);
+    assert_eq!(value["parent_run_id"], first.id);
     let new_head = commit_trigger_source(&source, false).await?;
     let response = app
         .clone()
@@ -282,19 +284,23 @@ async fn manual_trigger_resolves_head_deduplicates_and_restarts_terminal_runs() 
             "POST",
             path,
             Some(&token),
-            json!({"commit":head,"url":"file:///untrusted"}),
+            json!({"url":"file:///untrusted"}),
         ))
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let runs = run::Entity::find().all(&state.db).await?;
-    assert_eq!(runs.len(), 2);
+    assert_eq!(runs.len(), 3);
     assert!(
         runs.iter()
             .any(|r| r.commit == new_head && r.status == "queued")
     );
     assert!(
         runs.iter()
-            .any(|r| r.id == first.id && r.status == "cancelled")
+            .any(|r| r.id == restarted_id && r.status == "cancelled")
+    );
+    assert!(
+        runs.iter()
+            .any(|r| r.id == first.id && r.status == "failed")
     );
     repo::Entity::update_many()
         .col_expr(repo::Column::Enabled, Expr::value(false))
@@ -307,7 +313,7 @@ async fn manual_trigger_resolves_head_deduplicates_and_restarts_terminal_runs() 
             .status(),
         StatusCode::BAD_REQUEST
     );
-    assert_eq!(run::Entity::find().count(&state.db).await?, 2);
+    assert_eq!(run::Entity::find().count(&state.db).await?, 3);
     Ok(())
 }
 
@@ -754,20 +760,30 @@ async fn scoped_run_control_and_framed_log_endpoints() -> Result<()> {
             .status(),
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        router
-            .oneshot(request(
-                "POST",
-                &format!("/api/v1/runs/{run_id}/restart"),
-                Some(&control),
-                Value::Null
-            ))
-            .await?
-            .status(),
-        StatusCode::OK
-    );
+    let restart = router
+        .oneshot(request(
+            "POST",
+            &format!("/api/v1/runs/{run_id}/restart"),
+            Some(&control),
+            Value::Null,
+        ))
+        .await?;
+    assert_eq!(restart.status(), StatusCode::OK);
+    let restarted: Value = serde_json::from_slice(&to_bytes(restart.into_body(), 65536).await?)?;
+    let new_run_id = restarted["run_id"].as_str().unwrap();
+    assert_ne!(new_run_id, run_id);
+    assert_eq!(restarted["parent_run_id"], run_id);
+    assert_eq!(restarted["attempt"], 2);
     assert_eq!(
         run::Entity::find_by_id(run_id)
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .status,
+        "cancelled"
+    );
+    assert_eq!(
+        run::Entity::find_by_id(new_run_id)
             .one(&state.db)
             .await?
             .unwrap()
@@ -778,19 +794,19 @@ async fn scoped_run_control_and_framed_log_endpoints() -> Result<()> {
         job::Entity::find_by_id("job")
             .one(&state.db)
             .await?
-            .is_none()
+            .is_some()
     );
     assert!(
         job_runtime::Entity::find_by_id("job")
             .one(&state.db)
             .await?
-            .is_none()
+            .is_some()
     );
     assert!(
         job_restart::Entity::find_by_id("job")
             .one(&state.db)
             .await?
-            .is_none()
+            .is_some()
     );
     Ok(())
 }
@@ -862,19 +878,19 @@ async fn builders_are_admin_only_and_machine_state_is_reconciled() -> Result<()>
             );
         }
     }
-    assert_eq!(
-        router
-            .clone()
-            .oneshot(request(
-                "POST",
-                "/api/v1/builders",
-                Some(&admin),
-                input.clone()
-            ))
-            .await?
-            .status(),
-        StatusCode::NO_CONTENT
-    );
+    let created = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/builders",
+            Some(&admin),
+            input.clone(),
+        ))
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_body: Value = serde_json::from_slice(&to_bytes(created.into_body(), 65536).await?)?;
+    assert_eq!(created_body["name"], "tron");
+    assert_eq!(created_body["draining"], false);
     let path = root.path().join("machines");
     let first = std::fs::read_to_string(&path)?;
     let private_key = root.path().join("runtime/builder-key");
@@ -897,7 +913,7 @@ async fn builders_are_admin_only_and_machine_state_is_reconciled() -> Result<()>
             .oneshot(request("POST", "/api/v1/builders", Some(&admin), input))
             .await?
             .status(),
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let second = std::fs::read_to_string(&path)?;
     assert!(!second.contains("@builder:"));

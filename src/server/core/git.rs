@@ -509,6 +509,15 @@ mod tests {
             default_branch: "main".into(),
             poll_interval: 60,
             credentials_ref: None,
+            private: false,
+            forge: None,
+            description: None,
+            default_priority: None,
+            build_timeout_secs: None,
+            eval_timeout_secs: None,
+            max_concurrent_jobs: None,
+            retention_run_age_secs: None,
+            retention_runs_per_repo: None,
         };
         input.validate()?;
         assert_eq!(input.url, remote);

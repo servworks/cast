@@ -56,7 +56,11 @@ async fn promote_generation(
     {
         return Ok(());
     }
-    let key = format!("{}/{}", run.repo_id, hex::encode(Sha256::digest(job.attr.as_bytes())));
+    let key = format!(
+        "{}/{}",
+        run.repo_id,
+        hex::encode(Sha256::digest(job.attr.as_bytes()))
+    );
     if root_record::Entity::find_by_id(&key)
         .one(&state.db)
         .await?
@@ -341,6 +345,10 @@ mod tests {
             eval_log_id: None,
             config: Value::Null,
             error: None,
+            parent_run_id: None,
+            run_number: None,
+            attempt: 1,
+            pr_number: None,
         };
         let mut job = job::Model {
             id: "first".into(),
@@ -566,6 +574,10 @@ mod tests {
             eval_log_id: None,
             config: Value::Null,
             error: None,
+            parent_run_id: None,
+            run_number: None,
+            attempt: 1,
+            pr_number: None,
         };
         let job = job::Model {
             id: "job-1".into(),

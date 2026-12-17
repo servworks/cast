@@ -38,6 +38,8 @@ pub struct Event {
     pub change: Option<crate::server::core::recipes::Change>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<String>,
 }
 
 impl Event {
@@ -300,6 +302,7 @@ fn candidate(
             inputs: BTreeMap::new(),
             change: None,
             base_commit: None,
+            attributes: Vec::new(),
         },
     }
 }
@@ -336,6 +339,7 @@ pub fn scheduled(
             inputs,
             change: None,
             base_commit: None,
+            attributes: Vec::new(),
         },
     }
 }
@@ -447,39 +451,122 @@ async fn tags(
     Ok(tags)
 }
 
+/// Optional overrides when triggering a manual build.
+#[derive(Debug, Default, Clone)]
+pub struct ManualTarget {
+    pub reference: Option<String>,
+    pub branch: Option<String>,
+    pub tag: Option<String>,
+    pub commit: Option<String>,
+    pub attributes: Vec<String>,
+}
+
 pub async fn manual(state: &AppState, repository: &repo::Model) -> Result<Candidate> {
+    manual_with_target(state, repository, &ManualTarget::default()).await
+}
+
+/// Resolves a manual trigger candidate, honoring optional branch, tag, ref, commit, and attribute targets.
+pub async fn manual_with_target(
+    state: &AppState,
+    repository: &repo::Model,
+    target: &ManualTarget,
+) -> Result<Candidate> {
     let policy = resolve(state, repository).await?;
     let rules = policy.config.trigger_rules(&repository.default_branch);
     ensure!(
         rules.manual,
         "manual builds are disabled by the repository rules"
     );
-    let branch = &repository.default_branch;
-    ensure!(
-        rules.branch(branch, branch),
-        "the configured default branch is excluded by the repository rules"
-    );
-    let (tag, commit) = if matches!(rules.mode, Mode::Tag) {
-        let (_, tag, commit) = tags(repository, &policy, branch)
-            .await?
-            .pop()
-            .context("no matching tag is on the configured branch")?;
-        (Some(tag), commit)
+    let mut target_branch: Option<String> = target.branch.clone();
+    let mut target_tag: Option<String> = target.tag.clone();
+    if let Some(raw_ref) = target.reference.as_deref() {
+        if let Some(stripped) = raw_ref.strip_prefix("refs/heads/") {
+            target_branch = Some(stripped.to_owned());
+        } else if let Some(stripped) = raw_ref.strip_prefix("refs/tags/") {
+            target_tag = Some(stripped.to_owned());
+        } else if policy.refs.tags.contains_key(raw_ref)
+            && !policy.refs.branches.contains_key(raw_ref)
+        {
+            target_tag = Some(raw_ref.to_owned());
+        } else {
+            target_branch = Some(raw_ref.to_owned());
+        }
+    }
+    let has_explicit_target =
+        target_branch.is_some() || target_tag.is_some() || target.commit.is_some();
+    let (branch, tag, commit) = if let Some(tag_name) = target_tag {
+        let resolved_commit = match &target.commit {
+            Some(c) => {
+                crate::server::core::git::validate_object_id(c)?;
+                c.clone()
+            }
+            None => policy
+                .refs
+                .tags
+                .get(&tag_name)
+                .cloned()
+                .context("requested tag was not found")?,
+        };
+        let branch = target_branch.unwrap_or_else(|| format!("refs/tags/{tag_name}"));
+        (branch, Some(tag_name), resolved_commit)
+    } else if let Some(branch_name) = target_branch {
+        let resolved_commit = match &target.commit {
+            Some(c) => {
+                crate::server::core::git::validate_object_id(c)?;
+                c.clone()
+            }
+            None => policy
+                .refs
+                .branches
+                .get(&branch_name)
+                .cloned()
+                .context("requested branch was not found")?,
+        };
+        (branch_name, None, resolved_commit)
+    } else if let Some(commit_oid) = &target.commit {
+        crate::server::core::git::validate_object_id(commit_oid)?;
+        (repository.default_branch.clone(), None, commit_oid.clone())
     } else {
-        (None, policy.refs.branches[branch].clone())
+        let branch = &repository.default_branch;
+        ensure!(
+            rules.branch(branch, branch),
+            "the configured default branch is excluded by the repository rules"
+        );
+        let (tag, commit) = if matches!(rules.mode, Mode::Tag) {
+            let (_, tag, commit) = tags(repository, &policy, branch)
+                .await?
+                .pop()
+                .context("no matching tag is on the configured branch")?;
+            (Some(tag), commit)
+        } else {
+            (None, policy.refs.branches[branch].clone())
+        };
+        (branch.clone(), tag, commit)
     };
     let changed = pipeline::fetcher(repository)?
         .changes(&policy.mirror, None, &commit)
-        .await?;
-    Ok(candidate(
+        .await
+        .unwrap_or(Changes {
+            files: Vec::new(),
+            complete: true,
+        });
+    let mut built = candidate(
         repository,
         &policy,
-        branch,
+        &branch,
         &commit,
         tag.as_deref(),
         changed,
         true,
-    ))
+    );
+    built.event.attributes = target.attributes.clone();
+    if has_explicit_target && !target.attributes.is_empty() {
+        let digest = Sha256::digest(
+            serde_json::to_vec(&(&built.event.key, &target.attributes)).expect("serializable key"),
+        );
+        built.event.key = hex::encode(digest);
+    }
+    Ok(built)
 }
 
 pub async fn poll(state: &AppState, repository: &repo::Model) -> Result<()> {

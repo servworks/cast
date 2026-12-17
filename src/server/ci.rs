@@ -405,6 +405,7 @@ fn store_directory(path: &std::path::Path) -> Result<PathBuf> {
 }
 
 async fn terminal(state: &AppState, id: &str, status: &str, error: Option<String>) -> Result<()> {
+    let error_for_hook = error.clone();
     let updated = job::Entity::update_many()
         .col_expr(job::Column::Status, Expr::value(status))
         .col_expr(job::Column::Error, Expr::value(error))
@@ -415,6 +416,32 @@ async fn terminal(state: &AppState, id: &str, status: &str, error: Option<String
         .await?;
     if updated.rows_affected == 1 {
         crate::server::feed::append_job(state, id, "job.finished", Default::default()).await?;
+        if status == "failed"
+            && let Ok(Some(job_row)) = job::Entity::find_by_id(id).one(&state.db).await
+            && let Ok(Some(run_row)) = run::Entity::find_by_id(&job_row.run_id)
+                .one(&state.db)
+                .await
+            && run_row.repo_id != crate::server::api::exec::ADHOC_REPO_ID
+            && let Ok(Some(repository)) =
+                crate::server::database::entities::repo::Entity::find_by_id(&run_row.repo_id)
+                    .one(&state.db)
+                    .await
+        {
+            crate::server::webhooks::dispatch(
+                state,
+                "job.failed",
+                Some((repository.owner.clone(), repository.name.clone())),
+                serde_json::json!({
+                    "job_id": job_row.id,
+                    "run_id": run_row.id,
+                    "repo": format!("{}/{}", repository.owner, repository.name),
+                    "attr": job_row.attr,
+                    "system": job_row.system,
+                    "builder": job_row.builder,
+                    "error": error_for_hook,
+                }),
+            );
+        }
     }
     Ok(())
 }
@@ -2139,6 +2166,7 @@ mod tests {
             credentials_ref: Set(None),
             added_by: Set("system".into()),
             created_at: Set(0),
+            ..Default::default()
         }
         .insert(&state.db)
         .await?;
@@ -2156,6 +2184,7 @@ mod tests {
             eval_log_id: Set(None),
             config: Set(serde_json::json!({})),
             error: Set(None),
+            ..Default::default()
         }
         .insert(&state.db)
         .await?;

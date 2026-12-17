@@ -48,6 +48,8 @@ impl MigratorTrait for Migrator {
             Box::new(SshKeys),
             Box::new(RunPriority),
             Box::new(GenericExec),
+            Box::new(PlatformMaturity),
+            Box::new(ProvenanceAndWebhooks),
         ]
     }
 }
@@ -256,6 +258,166 @@ impl MigrationTrait for GenericExec {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         for table in ["action_cache", "adhoc_run", "cas_blob"] {
+            manager
+                .drop_table(Table::drop().table(Alias::new(table)).to_owned())
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+struct PlatformMaturity;
+impl MigrationName for PlatformMaturity {
+    fn name(&self) -> &str {
+        "m0027_platform_maturity"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for PlatformMaturity {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        for sql in [
+            "ALTER TABLE \"repo\" ADD COLUMN \"private\" boolean NOT NULL DEFAULT false",
+            "ALTER TABLE \"repo\" ADD COLUMN \"forge\" text",
+            "ALTER TABLE \"repo\" ADD COLUMN \"description\" text",
+            "ALTER TABLE \"repo\" ADD COLUMN \"default_priority\" integer",
+            "ALTER TABLE \"repo\" ADD COLUMN \"build_timeout_secs\" bigint",
+            "ALTER TABLE \"repo\" ADD COLUMN \"eval_timeout_secs\" bigint",
+            "ALTER TABLE \"repo\" ADD COLUMN \"max_concurrent_jobs\" integer",
+            "ALTER TABLE \"repo\" ADD COLUMN \"retention_run_age_secs\" bigint",
+            "ALTER TABLE \"repo\" ADD COLUMN \"retention_runs_per_repo\" integer",
+            "ALTER TABLE \"builder\" ADD COLUMN \"draining\" boolean NOT NULL DEFAULT false",
+            "ALTER TABLE \"secret\" ADD COLUMN \"environment\" text",
+            "ALTER TABLE \"secret\" ADD COLUMN \"description\" text",
+            "ALTER TABLE \"secret\" ADD COLUMN \"key_id\" text",
+            "ALTER TABLE \"run\" ADD COLUMN \"parent_run_id\" text",
+            "ALTER TABLE \"run\" ADD COLUMN \"run_number\" integer",
+            "ALTER TABLE \"run\" ADD COLUMN \"attempt\" integer NOT NULL DEFAULT 1",
+            "ALTER TABLE \"run\" ADD COLUMN \"pr_number\" integer",
+        ] {
+            db.execute_unprepared(sql).await?;
+        }
+        manager
+            .create_index(
+                Index::create()
+                    .name("run_parent_lookup")
+                    .table(Alias::new("run"))
+                    .col(Alias::new("parent_run_id"))
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("run_repo_number_lookup")
+                    .table(Alias::new("run"))
+                    .col(Alias::new("repo_id"))
+                    .col(Alias::new("run_number"))
+                    .to_owned(),
+            )
+            .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for name in ["run_repo_number_lookup", "run_parent_lookup"] {
+            manager
+                .drop_index(Index::drop().name(name).table(Alias::new("run")).to_owned())
+                .await?;
+        }
+        let db = manager.get_connection();
+        for sql in [
+            "ALTER TABLE \"run\" DROP COLUMN \"pr_number\"",
+            "ALTER TABLE \"run\" DROP COLUMN \"attempt\"",
+            "ALTER TABLE \"run\" DROP COLUMN \"run_number\"",
+            "ALTER TABLE \"run\" DROP COLUMN \"parent_run_id\"",
+            "ALTER TABLE \"secret\" DROP COLUMN \"key_id\"",
+            "ALTER TABLE \"secret\" DROP COLUMN \"description\"",
+            "ALTER TABLE \"secret\" DROP COLUMN \"environment\"",
+            "ALTER TABLE \"builder\" DROP COLUMN \"draining\"",
+            "ALTER TABLE \"repo\" DROP COLUMN \"retention_runs_per_repo\"",
+            "ALTER TABLE \"repo\" DROP COLUMN \"retention_run_age_secs\"",
+            "ALTER TABLE \"repo\" DROP COLUMN \"max_concurrent_jobs\"",
+            "ALTER TABLE \"repo\" DROP COLUMN \"eval_timeout_secs\"",
+            "ALTER TABLE \"repo\" DROP COLUMN \"build_timeout_secs\"",
+            "ALTER TABLE \"repo\" DROP COLUMN \"default_priority\"",
+            "ALTER TABLE \"repo\" DROP COLUMN \"description\"",
+            "ALTER TABLE \"repo\" DROP COLUMN \"forge\"",
+            "ALTER TABLE \"repo\" DROP COLUMN \"private\"",
+        ] {
+            db.execute_unprepared(sql).await?;
+        }
+        Ok(())
+    }
+}
+
+struct ProvenanceAndWebhooks;
+impl MigrationName for ProvenanceAndWebhooks {
+    fn name(&self) -> &str {
+        "m0028_provenance_and_webhooks"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for ProvenanceAndWebhooks {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let mut prov = frozen::provenance();
+        prov.foreign_key(
+            ForeignKey::create()
+                .name("provenance_job_fk")
+                .from(Alias::new("provenance"), Alias::new("job_id"))
+                .to(Alias::new("job"), Alias::new("id"))
+                .on_delete(ForeignKeyAction::Cascade),
+        );
+        manager.create_table(prov).await?;
+        for (name, col) in [
+            ("provenance_job_lookup", Alias::new("job_id")),
+            ("provenance_run_lookup", Alias::new("run_id")),
+        ] {
+            manager
+                .create_index(
+                    Index::create()
+                        .name(name)
+                        .table(Alias::new("provenance"))
+                        .col(col)
+                        .to_owned(),
+                )
+                .await?;
+        }
+
+        manager.create_table(frozen::webhook()).await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("webhook_repo_lookup")
+                    .table(Alias::new("webhook"))
+                    .col(Alias::new("repo_owner"))
+                    .col(Alias::new("repo_name"))
+                    .to_owned(),
+            )
+            .await?;
+
+        let mut deliveries = frozen::webhook_delivery();
+        deliveries.foreign_key(
+            ForeignKey::create()
+                .name("webhook_delivery_webhook_fk")
+                .from(Alias::new("webhook_delivery"), Alias::new("webhook_id"))
+                .to(Alias::new("webhook"), Alias::new("id"))
+                .on_delete(ForeignKeyAction::Cascade),
+        );
+        manager.create_table(deliveries).await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("webhook_delivery_webhook_lookup")
+                    .table(Alias::new("webhook_delivery"))
+                    .col(Alias::new("webhook_id"))
+                    .col(Alias::new("created_at"))
+                    .to_owned(),
+            )
+            .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for table in ["webhook_delivery", "webhook", "provenance"] {
             manager
                 .drop_table(Table::drop().table(Alias::new(table)).to_owned())
                 .await?;

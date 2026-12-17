@@ -1341,19 +1341,25 @@ async fn the_newest_created_or_restarted_run_owns_a_commit_across_follower_resta
     finished.update(&f.state.db).await?;
     let restart = format!("/api/v1/runs/{}/restart", older.id);
     assert_eq!(f.control(&token, &restart).await?, StatusCode::OK);
+    use sea_orm::{ColumnTrait as _, QueryFilter as _};
+    let restarted = run::Entity::find()
+        .filter(run::Column::ParentRunId.eq(&older.id))
+        .one(&f.state.db)
+        .await?
+        .expect("restarted child run");
     drop(follower);
     let mut follower = f.follower()?;
     drain(&mut follower).await?;
     assert_eq!(f.statuses()[3..], [queued]);
     finish(&f, &newer, "cancelled").await?;
-    finish(&f, &older, "failed").await?;
+    finish(&f, &restarted, "failed").await?;
     drop(follower);
     drain(&mut f.follower()?).await?;
     assert_eq!(f.statuses()[4..], [aggregate("failure", "Build failed")]);
     let recorded = f.forge.statuses.lock().unwrap().clone();
     let url = |parent: &run::Model| format!("https://ci.example/runs/{}", parent.id);
     assert_eq!(recorded[2].1["target_url"], url(&newer));
-    assert_eq!(recorded[4].1["target_url"], url(&older));
+    assert_eq!(recorded[4].1["target_url"], url(&restarted));
     Ok(())
 }
 

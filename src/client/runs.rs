@@ -61,11 +61,23 @@ pub async fn execute(api: &Api, command: RunCommand) -> Result<u8> {
                 tokio::time::sleep(interval).await;
             }
         }
-        RunCommand::Restart { id } => {
+        RunCommand::Restart {
+            id,
+            failed_only,
+            priority,
+        } => {
+            let body = if failed_only || priority.is_some() {
+                Some(json!({
+                    "failed_only": failed_only,
+                    "priority": priority,
+                }))
+            } else {
+                None
+            };
             api.request(
                 Method::POST,
                 &format!("runs/{}/restart", component(&id)?),
-                None,
+                body,
             )
             .await?
         }
@@ -73,6 +85,39 @@ pub async fn execute(api: &Api, command: RunCommand) -> Result<u8> {
             api.request(
                 Method::POST,
                 &format!("runs/{}/cancel", component(&id)?),
+                None,
+            )
+            .await?
+        }
+        RunCommand::Compare { from, to } => {
+            api.query(
+                Method::GET,
+                "runs/compare",
+                &[("from", component(&from)?), ("to", component(&to)?)],
+                None,
+            )
+            .await?
+        }
+        RunCommand::Priority { id, priority } => {
+            api.request(
+                Method::POST,
+                &format!("runs/{}/priority", component(&id)?),
+                Some(json!({"priority": priority})),
+            )
+            .await?
+        }
+        RunCommand::CancelAll { repo } => {
+            let body = repo.map(|r| json!({"repo": r}));
+            api.request(Method::POST, "runs/cancel-all", body).await?
+        }
+        RunCommand::Delete { id } => {
+            api.request(Method::DELETE, &format!("runs/{}", component(&id)?), None)
+                .await?
+        }
+        RunCommand::Provenance { id } => {
+            api.request(
+                Method::GET,
+                &format!("runs/{}/provenance", component(&id)?),
                 None,
             )
             .await?

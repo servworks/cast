@@ -140,6 +140,7 @@ async fn ensure_adhoc_repo(state: &AppState) -> Result<String, ApiError> {
         credentials_ref: Set(None),
         added_by: Set("system".into()),
         created_at: Set(database::now()),
+        ..Default::default()
     }
     .insert(&state.db)
     .await;
@@ -261,6 +262,7 @@ async fn submit_exec(
         eval_log_id: Set(None),
         config: Set(json!({})),
         error: Set(None),
+        ..Default::default()
     }
     .insert(&state.db)
     .await?;

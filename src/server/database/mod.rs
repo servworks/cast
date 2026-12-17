@@ -72,6 +72,15 @@ pub async fn add_repo(
         credentials_ref: Set(input.credentials_ref),
         added_by: Set(added_by.into()),
         created_at: Set(now()),
+        private: Set(input.private),
+        forge: Set(input.forge),
+        description: Set(input.description),
+        default_priority: Set(input.default_priority),
+        build_timeout_secs: Set(input.build_timeout_secs),
+        eval_timeout_secs: Set(input.eval_timeout_secs),
+        max_concurrent_jobs: Set(input.max_concurrent_jobs),
+        retention_run_age_secs: Set(input.retention_run_age_secs),
+        retention_runs_per_repo: Set(input.retention_runs_per_repo),
     }
     .insert(db)
     .await?)
@@ -102,6 +111,15 @@ mod tests {
             default_branch: "main".into(),
             poll_interval: 60,
             credentials_ref: None,
+            private: false,
+            forge: None,
+            description: None,
+            default_priority: None,
+            build_timeout_secs: None,
+            eval_timeout_secs: None,
+            max_concurrent_jobs: None,
+            retention_run_age_secs: None,
+            retention_runs_per_repo: None,
         }
     }
 

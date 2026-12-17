@@ -29,6 +29,116 @@ pub(crate) fn flake_directory(worktree: &Path, flake_dir: &Path) -> Result<std::
     Ok(directory)
 }
 
+/// Parses a `flake.lock` JSON document into normalized node metadata keyed by node name.
+pub fn parse_flake_lock_nodes(lock: &Value) -> BTreeMap<String, Value> {
+    let mut parsed = BTreeMap::new();
+    let Some(nodes) = lock.get("nodes").and_then(Value::as_object) else {
+        return parsed;
+    };
+    let root_name = lock.get("root").and_then(Value::as_str).unwrap_or("root");
+    let direct_targets: std::collections::HashSet<String> = nodes
+        .get(root_name)
+        .and_then(|root| root.get("inputs"))
+        .and_then(Value::as_object)
+        .map(|inputs| {
+            inputs
+                .values()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (name, node) in nodes {
+        if name == root_name {
+            continue;
+        }
+        let locked = node.get("locked").and_then(Value::as_object);
+        let original = node.get("original").and_then(Value::as_object);
+        let pick_str = |key: &str| {
+            locked
+                .and_then(|m| m.get(key))
+                .or_else(|| original.and_then(|m| m.get(key)))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let last_modified = locked
+            .and_then(|m| m.get("lastModified"))
+            .and_then(Value::as_i64);
+        parsed.insert(
+            name.clone(),
+            json!({
+                "type": pick_str("type"),
+                "owner": pick_str("owner"),
+                "repo": pick_str("repo"),
+                "url": pick_str("url"),
+                "rev": pick_str("rev"),
+                "nar_hash": pick_str("narHash"),
+                "last_modified": last_modified,
+                "direct": direct_targets.contains(name),
+            }),
+        );
+    }
+    parsed
+}
+
+/// Extracts flattened flake input nodes from a persisted `run_manifest.content` JSON payload.
+pub fn extract_manifest_flake_inputs(content: &Value) -> BTreeMap<String, Value> {
+    let mut combined = BTreeMap::new();
+    let Some(locks) = content.get("inputs").and_then(Value::as_array) else {
+        return combined;
+    };
+    for lock in locks {
+        let Some(nodes) = lock.get("nodes").and_then(Value::as_object) else {
+            continue;
+        };
+        let recipe = lock.get("recipe").and_then(Value::as_str);
+        for (name, info) in nodes {
+            let key = match recipe {
+                Some(r) if locks.len() > 1 => format!("{r}:{name}"),
+                _ => name.clone(),
+            };
+            combined.insert(key, info.clone());
+        }
+    }
+    combined
+}
+
+/// Computes added, removed, and changed flake input revisions between two lock snapshots.
+pub fn diff_flake_inputs(from: &BTreeMap<String, Value>, to: &BTreeMap<String, Value>) -> Value {
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut changed = Vec::new();
+    for (name, to_node) in to {
+        match from.get(name) {
+            None => added.push(json!({"name": name, "node": to_node})),
+            Some(from_node) => {
+                if from_node.get("rev") != to_node.get("rev")
+                    || from_node.get("nar_hash") != to_node.get("nar_hash")
+                {
+                    changed.push(json!({
+                        "name": name,
+                        "from_rev": from_node.get("rev").cloned().unwrap_or(Value::Null),
+                        "to_rev": to_node.get("rev").cloned().unwrap_or(Value::Null),
+                        "from_nar_hash": from_node.get("nar_hash").cloned().unwrap_or(Value::Null),
+                        "to_nar_hash": to_node.get("nar_hash").cloned().unwrap_or(Value::Null),
+                        "from_last_modified": from_node.get("last_modified").cloned().unwrap_or(Value::Null),
+                        "to_last_modified": to_node.get("last_modified").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+            }
+        }
+    }
+    for (name, from_node) in from {
+        if !to.contains_key(name) {
+            removed.push(json!({"name": name, "node": from_node}));
+        }
+    }
+    json!({
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+    })
+}
+
 pub fn input_locks(worktree: &Path, config: &RepoConfig) -> Result<Value> {
     let mut plans: Vec<(Option<String>, RepoConfig)> = match &config.recipes {
         Some(recipes) => recipes
@@ -44,7 +154,7 @@ pub fn input_locks(worktree: &Path, config: &RepoConfig) -> Result<Value> {
     let mut locks = Vec::new();
     for (recipe, plan) in plans {
         let path = flake_directory(&root, &plan.flake_dir)?.join(&plan.lock_file);
-        let lock = match std::fs::symlink_metadata(&path) {
+        let (lock, nodes) = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => {
                 ensure!(
                     metadata.is_file() && path.canonicalize()?.starts_with(&root),
@@ -55,10 +165,12 @@ pub fn input_locks(worktree: &Path, config: &RepoConfig) -> Result<Value> {
                     "lock file exceeds 16 MiB"
                 );
                 let bytes = std::fs::read(&path)?;
-                serde_json::from_slice::<Value>(&bytes).context("invalid input lock file")?;
-                Some(hex::encode(Sha256::digest(&bytes)))
+                let parsed_lock =
+                    serde_json::from_slice::<Value>(&bytes).context("invalid input lock file")?;
+                let nodes = parse_flake_lock_nodes(&parsed_lock);
+                (Some(hex::encode(Sha256::digest(&bytes))), nodes)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, BTreeMap::new()),
             Err(error) => return Err(error.into()),
         };
         let excluded = if plan.attribute.is_some() {
@@ -78,10 +190,15 @@ pub fn input_locks(worktree: &Path, config: &RepoConfig) -> Result<Value> {
             .map(DiscoveryRoot::name)
             .collect()
         };
-        locks.push(
-            json!({"recipe": recipe, "flake_dir": plan.flake_dir, "lock_file": plan.lock_file,
-            "lock_sha256": lock, "selection": plan.selection(), "unselected_roots": excluded}),
-        );
+        locks.push(json!({
+            "recipe": recipe,
+            "flake_dir": plan.flake_dir,
+            "lock_file": plan.lock_file,
+            "lock_sha256": lock,
+            "nodes": nodes,
+            "selection": plan.selection(),
+            "unselected_roots": excluded,
+        }));
     }
     Ok(json!(locks))
 }

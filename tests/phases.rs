@@ -761,6 +761,7 @@ async fn forge_external_release_links_publish_without_uploading_tarballs() -> Re
         eval_log_id: Set(None),
         config: Set(json!({})),
         error: Set(None),
+        ..Default::default()
     }
     .insert(&state.db)
     .await?;
@@ -1117,6 +1118,7 @@ async fn s3_artifact_log_and_cas_eviction_fallback_and_hydration() -> Result<()>
         eval_log_id: Set(None),
         config: Set(json!({})),
         error: Set(None),
+        ..Default::default()
     }
     .insert(&state.db)
     .await?;

@@ -11,7 +11,9 @@ use tokio::sync::watch;
 
 use crate::server::{
     AppState, database,
-    database::entities::{build_attempt, job, job_reuse, log, publish_queue, root_record, run},
+    database::entities::{
+        build_attempt, job, job_reuse, log, publish_queue, repo, root_record, run,
+    },
 };
 
 const FINISHED: [&str; 3] = ["succeeded", "failed", "cancelled"];
@@ -217,15 +219,69 @@ async fn delete_runs(state: &AppState, ids: &[String]) -> Result<()> {
     Ok(())
 }
 
+pub fn select_with_overrides(
+    runs: &[Candidate],
+    rooted: &HashSet<String>,
+    now: i64,
+    default_age: Duration,
+    default_keep: usize,
+    overrides: &HashMap<String, (Option<Duration>, Option<usize>)>,
+) -> Vec<String> {
+    let mut ordered: Vec<_> = runs.iter().collect();
+    ordered.sort_by(|left, right| (right.created_at, &right.id).cmp(&(left.created_at, &left.id)));
+    let mut newest_branch = HashSet::new();
+    let mut per_repo = HashMap::<&str, usize>::new();
+    let mut selected = Vec::new();
+    for run in ordered {
+        let (age, keep) = overrides
+            .get(&run.repo_id)
+            .map(|(age, keep)| (age.unwrap_or(default_age), keep.unwrap_or(default_keep)))
+            .unwrap_or((default_age, default_keep));
+        let newest = newest_branch.insert((run.repo_id.as_str(), run.branch.as_str()));
+        let rank = per_repo.entry(run.repo_id.as_str()).or_default();
+        *rank += 1;
+        if age.is_zero() {
+            continue;
+        }
+        let cutoff = now.saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
+        if !newest
+            && *rank > keep
+            && FINISHED.contains(&run.status.as_str())
+            && run.finished_at.is_some_and(|finished| finished < cutoff)
+            && !rooted.contains(&run.id)
+        {
+            selected.push(run.id.clone());
+        }
+    }
+    selected
+}
+
 pub async fn collect(state: &AppState, dry_run: bool) -> Result<Report> {
     let config = &state.config.retention;
     let mut report = Report::default();
-    let runs = select(
+    let overrides: HashMap<String, (Option<Duration>, Option<usize>)> = repo::Entity::find()
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .filter(|row| row.retention_run_age_secs.is_some() || row.retention_runs_per_repo.is_some())
+        .map(|row| {
+            let age = row
+                .retention_run_age_secs
+                .and_then(|s| u64::try_from(s).ok())
+                .map(Duration::from_secs);
+            let keep = row
+                .retention_runs_per_repo
+                .and_then(|n| usize::try_from(n).ok());
+            (row.id, (age, keep))
+        })
+        .collect();
+    let runs = select_with_overrides(
         &candidates(state).await?,
         &rooted(state).await?,
         database::now(),
         config.run_age,
         config.runs_per_repo,
+        &overrides,
     );
     report.runs = runs.len();
     if !dry_run {
@@ -584,6 +640,7 @@ mod tests {
             credentials_ref: Set(None),
             added_by: Set("system".into()),
             created_at: Set(database::now()),
+            ..Default::default()
         }
         .insert(&state.db)
         .await?;
@@ -604,6 +661,7 @@ mod tests {
                 eval_log_id: Set(None),
                 config: Set(serde_json::json!({})),
                 error: Set(None),
+                ..Default::default()
             }
             .insert(&state.db)
             .await?;

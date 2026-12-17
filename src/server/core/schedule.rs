@@ -91,6 +91,43 @@ impl Cron {
             .rev()
             .find(|minute| self.matches(*minute))
     }
+
+    /// Finds the earliest matching UTC minute strictly after `after` within the next 4 years.
+    pub fn next(&self, after: i64) -> Option<i64> {
+        let mut cursor = after + 1;
+        let limit = after + 4 * 366 * 1440;
+        while cursor <= limit {
+            let days = cursor.div_euclid(1440);
+            let within = cursor.rem_euclid(1440);
+            let (_, month, day) = civil(days);
+            if !self.fields[3][month] {
+                cursor = (days + 1) * 1440;
+                continue;
+            }
+            let weekday = (days + 4).rem_euclid(7) as usize;
+            let day_matches = match self.any_day {
+                (true, true) => true,
+                (false, true) => self.fields[2][day],
+                (true, false) => self.fields[4][weekday],
+                (false, false) => self.fields[2][day] || self.fields[4][weekday],
+            };
+            if !day_matches {
+                cursor = (days + 1) * 1440;
+                continue;
+            }
+            let hour = (within / 60) as usize;
+            if !self.fields[1][hour] {
+                cursor = days * 1440 + (hour as i64 + 1) * 60;
+                continue;
+            }
+            let min = (within % 60) as usize;
+            if self.fields[0][min] {
+                return Some(cursor);
+            }
+            cursor += 1;
+        }
+        None
+    }
 }
 
 fn civil(days: i64) -> (i64, usize, usize) {

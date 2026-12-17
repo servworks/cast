@@ -442,6 +442,20 @@ async fn fail(state: &AppState, queued: &publish_queue::Model, message: &str) ->
         .await?;
     tx.commit().await?;
     release(state, &queued.id).await?;
+    crate::server::webhooks::dispatch(
+        state,
+        "publication.failed",
+        Some((snapshot.owner.clone(), snapshot.project.clone())),
+        serde_json::json!({
+            "publication_id": queued.id,
+            "job_id": queued.job_id,
+            "run_id": snapshot.run_id,
+            "repo": format!("{}/{}", snapshot.owner, snapshot.project),
+            "attr": snapshot.attr,
+            "target_cache": queued.target_cache,
+            "error": message,
+        }),
+    );
     scheduler::finish_run(state, &snapshot.run_id).await
 }
 
@@ -633,6 +647,30 @@ async fn token(path: Option<&PathBuf>, label: &str) -> Result<String> {
     Ok(value.trim().to_owned())
 }
 
+async fn resolve_token_or_credential(
+    state: &AppState,
+    path: Option<&PathBuf>,
+    cred_name: &str,
+    label: &str,
+) -> Result<String> {
+    if path.is_some() {
+        return token(path, label).await;
+    }
+    if let Ok(Some(value)) =
+        crate::server::secrets::get_daemon_credential_value(state, cred_name).await
+    {
+        return Ok(value);
+    }
+    if cred_name == "pin-token"
+        && state.config.publish.pin_endpoint.is_none()
+        && let Ok(Some(value)) =
+            crate::server::secrets::get_daemon_credential_value(state, "bank-token").await
+    {
+        return Ok(value);
+    }
+    token(path, label).await
+}
+
 async fn resolve_publish_token(state: &AppState, is_pin: bool) -> Result<String> {
     let config = &state.config.publish;
     let fallback_file = if is_pin {
@@ -647,9 +685,11 @@ async fn resolve_publish_token(state: &AppState, is_pin: bool) -> Result<String>
         config.bank_token_file.as_ref()
     };
     let label = if is_pin { "pin" } else { "bank" };
+    let cred_name = if is_pin { "pin-token" } else { "bank-token" };
     if let Some(exchange_url) = &config.token_exchange_url {
         let subject_file = config.subject_token_file.as_ref().or(fallback_file);
-        let subject_token = token(subject_file, label).await?;
+        let subject_token =
+            resolve_token_or_credential(state, subject_file, cred_name, label).await?;
         let audience = if is_pin {
             config
                 .pin_audience
@@ -681,7 +721,7 @@ async fn resolve_publish_token(state: &AppState, is_pin: bool) -> Result<String>
         };
         return exchanger.get_token().await;
     }
-    token(fallback_file, label).await
+    resolve_token_or_credential(state, fallback_file, cred_name, label).await
 }
 
 pub fn pin_key(endpoint: &url::Url, name: &str) -> Result<(url::Url, String)> {
@@ -857,6 +897,33 @@ async fn publish(
     publisher
         .publish(&snapshot.paths(), &queued.target_cache)
         .await?;
+    if state.mldsa65_signer.is_some() {
+        use crate::server::database::entities::provenance as prov_entity;
+        let existing = prov_entity::Entity::find()
+            .filter(prov_entity::Column::JobId.eq(&queued.job_id))
+            .one(&state.db)
+            .await?;
+        if existing.is_none()
+            && let (Some(run_row), Some(job_row)) = (
+                run::Entity::find_by_id(&snapshot.run_id)
+                    .one(&state.db)
+                    .await?,
+                job::Entity::find_by_id(&queued.job_id)
+                    .one(&state.db)
+                    .await?,
+            )
+            && let Err(err) = crate::server::provenance::record_job_provenance(
+                state,
+                &run_row,
+                &job_row,
+                &snapshot.outputs,
+                None,
+            )
+            .await
+        {
+            tracing::warn!(job = %queued.job_id, %err, "recording provenance during publish failed");
+        }
+    }
     if let Some(name) = &queued.pin_name {
         let primary = snapshot
             .primary()

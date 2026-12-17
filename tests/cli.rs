@@ -173,6 +173,7 @@ impl Fixture {
             eval_log_id: Set(Some(id.into())),
             config: Set(json!({})),
             error: Set(None),
+            ..Default::default()
         }
         .insert(&self.state.db)
         .await?;

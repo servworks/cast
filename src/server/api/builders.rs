@@ -1,11 +1,11 @@
 use crate::server::core::builder::Builder;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post, put},
 };
-use sea_orm::{EntityTrait, QueryOrder};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -20,7 +20,12 @@ use crate::server::{
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/builders", get(list).post(save))
-        .route("/api/v1/builders/{name}", axum::routing::delete(remove))
+        .route(
+            "/api/v1/builders/{name}",
+            get(get_one).patch(patch).delete(remove),
+        )
+        .route("/api/v1/builders/{name}/drain", post(drain))
+        .route("/api/v1/builders/{name}/undrain", post(undrain))
         .route("/api/v1/builders/{name}/check", post(check))
         .route("/api/v1/builders/{name}/inspect", post(inspect))
         .route("/api/v1/builders/{name}/capabilities", get(capabilities))
@@ -31,7 +36,66 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/v1/builders/{name}/hostkey", post(hostkey))
         .route("/api/v1/systems", get(systems))
-        .route("/api/v1/systems/{system}", put(set_system))
+        .route(
+            "/api/v1/systems/{system}",
+            put(set_system).delete(delete_system),
+        )
+}
+
+#[derive(Default, Deserialize)]
+struct IncludeQuery {
+    #[serde(default)]
+    include: Option<String>,
+}
+
+impl IncludeQuery {
+    fn has(&self, item: &str) -> bool {
+        self.include.as_deref().is_some_and(|raw| {
+            raw.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(item))
+        })
+    }
+
+    fn any(&self) -> bool {
+        self.include
+            .as_deref()
+            .is_some_and(|raw| !raw.trim().is_empty())
+    }
+}
+
+async fn builder_json(
+    state: &AppState,
+    row: builder::Model,
+    systems: Vec<String>,
+    hidden: bool,
+    include_caps: bool,
+    include_policy: bool,
+) -> Result<Value, ApiError> {
+    let name = row.name.clone();
+    let mut value = serde_json::to_value(&row).map_err(|error| ApiError::Internal(error.into()))?;
+    value["systems"] =
+        serde_json::to_value(systems).map_err(|error| ApiError::Internal(error.into()))?;
+    if include_caps {
+        value["capabilities"] = json!(crate::server::workers::capabilities(state, &name).await?);
+    }
+    if include_policy {
+        let policy = crate::server::secrets::policy(state, &name).await?;
+        let mut p = match policy {
+            Some(policy) => json!({"trusted": policy.trusted, "labels": policy.labels}),
+            None => json!({"trusted": false, "labels": []}),
+        };
+        if let Some((slots, probe)) = crate::server::ci::job_settings(state, &name).await? {
+            p["slots"] = json!(slots);
+            p["job_probe"] = json!(probe);
+        }
+        value["policy"] = p;
+    }
+    if hidden && let Some(fields) = value.as_object_mut() {
+        for field in ["address", "user", "host_key", "last_error"] {
+            fields.remove(field);
+        }
+    }
+    Ok(value)
 }
 
 async fn admin(identity: &Identity, state: &AppState) -> Result<(), ApiError> {
@@ -114,44 +178,146 @@ async fn cancel_probe(
 async fn list(
     State(state): State<AppState>,
     identity: Identity,
+    Query(query): Query<IncludeQuery>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
+    let include_caps = query.has("capabilities");
+    let include_policy = query.has("policy");
+    if query.any() && (include_caps || include_policy) {
+        admin(&identity, &state).await?;
+    }
     let hidden = identity.hides_infrastructure(&state);
     let rows = builder::Entity::find()
         .order_by_asc(builder::Column::Name)
         .all(&state.db)
         .await?;
     let machines = builders::list(&state).await?;
-    let values = rows
-        .into_iter()
-        .map(|row| {
-            let systems = machines
-                .iter()
-                .find(|machine| machine.name == row.name)
-                .map(|machine| &machine.systems);
-            let mut value =
-                serde_json::to_value(&row).map_err(|error| ApiError::Internal(error.into()))?;
-            value["systems"] =
-                serde_json::to_value(systems).map_err(|error| ApiError::Internal(error.into()))?;
-            if hidden && let Some(fields) = value.as_object_mut() {
-                for field in ["address", "user", "host_key", "last_error"] {
-                    fields.remove(field);
-                }
-            }
-            Ok(value)
-        })
-        .collect::<Result<_, ApiError>>()?;
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        let systems = machines
+            .iter()
+            .find(|machine| machine.name == row.name)
+            .map(|machine| machine.systems.iter().cloned().collect())
+            .unwrap_or_default();
+        values
+            .push(builder_json(&state, row, systems, hidden, include_caps, include_policy).await?);
+    }
     Ok(Json(values))
+}
+
+async fn get_one(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(query): Query<IncludeQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let include_caps = query.has("capabilities");
+    let include_policy = query.has("policy");
+    if query.any() && (include_caps || include_policy) {
+        admin(&identity, &state).await?;
+    }
+    let hidden = identity.hides_infrastructure(&state);
+    let row = builder::Entity::find()
+        .filter(builder::Column::Name.eq(&name))
+        .one(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let systems: Vec<String> = system_map::Entity::find()
+        .filter(system_map::Column::BuilderName.eq(&name))
+        .order_by_asc(system_map::Column::System)
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|m| m.system)
+        .collect();
+    Ok(Json(
+        builder_json(&state, row, systems, hidden, include_caps, include_policy).await?,
+    ))
 }
 
 pub(crate) async fn save(
     State(state): State<AppState>,
     identity: Identity,
     Json(input): Json<Builder>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     admin(&identity, &state).await?;
     builders::validate(&state, &input).map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    builders::save(&state, input).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let systems: Vec<String> = input.systems.iter().cloned().collect();
+    let (saved, created) = builders::save_with_status(&state, input).await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let body = builder_json(&state, saved, systems, false, false, false).await?;
+    Ok((status, Json(body)))
+}
+
+async fn patch(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Json(update): Json<builders::BuilderPatch>,
+) -> Result<Json<Value>, ApiError> {
+    admin(&identity, &state).await?;
+    let saved = builders::patch(&state, &name, update)
+        .await
+        .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?
+        .ok_or(ApiError::NotFound)?;
+    let systems: Vec<String> = system_map::Entity::find()
+        .filter(system_map::Column::BuilderName.eq(&name))
+        .order_by_asc(system_map::Column::System)
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|m| m.system)
+        .collect();
+    Ok(Json(
+        builder_json(&state, saved, systems, false, false, false).await?,
+    ))
+}
+
+async fn drain(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    admin(&identity, &state).await?;
+    let saved = builders::set_draining(&state, &name, true)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let systems: Vec<String> = system_map::Entity::find()
+        .filter(system_map::Column::BuilderName.eq(&name))
+        .order_by_asc(system_map::Column::System)
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|m| m.system)
+        .collect();
+    Ok(Json(
+        builder_json(&state, saved, systems, false, false, false).await?,
+    ))
+}
+
+async fn undrain(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    admin(&identity, &state).await?;
+    let saved = builders::set_draining(&state, &name, false)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let systems: Vec<String> = system_map::Entity::find()
+        .filter(system_map::Column::BuilderName.eq(&name))
+        .order_by_asc(system_map::Column::System)
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|m| m.system)
+        .collect();
+    Ok(Json(
+        builder_json(&state, saved, systems, false, false, false).await?,
+    ))
 }
 
 pub(crate) async fn remove(
@@ -178,6 +344,7 @@ async fn systems(State(state): State<AppState>) -> Result<Json<Vec<system_map::M
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SystemInput {
+    #[serde(alias = "builder_name")]
     builder: String,
 }
 
@@ -196,6 +363,20 @@ async fn set_system(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn delete_system(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(system): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    admin(&identity, &state).await?;
+    crate::server::core::builder::validate_word(&system)
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    if !builders::remove_system(&state, &system).await? {
+        return Err(ApiError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(crate) async fn check(
     State(state): State<AppState>,
     identity: Identity,
@@ -205,9 +386,15 @@ pub(crate) async fn check(
     let input = builders::get(&state, &name)
         .await?
         .ok_or(ApiError::NotFound)?;
+    let checked_at = crate::server::database::now();
     Ok(Json(match builders::check(&state, &input).await {
-        Ok(()) => json!({"reachable": true}),
-        Err(error) => json!({"reachable": false, "error": format!("{error:#}")}),
+        Ok(()) => json!({"name": name, "reachable": true, "checked_at": checked_at}),
+        Err(error) => json!({
+            "name": name,
+            "reachable": false,
+            "checked_at": checked_at,
+            "error": format!("{error:#}"),
+        }),
     }))
 }
 

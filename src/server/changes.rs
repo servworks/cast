@@ -160,6 +160,7 @@ pub async fn open(
                 meta: request.meta.clone(),
             }),
             base_commit: Some(base_commit),
+            attributes: Vec::new(),
         },
         branch,
         commit: commit.into(),

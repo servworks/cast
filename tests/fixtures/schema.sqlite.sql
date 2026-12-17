@@ -46,6 +46,12 @@ CREATE INDEX "oidc_login_expiry" ON "oidc_login" ("expires_at");
 -- index pin_owner_name_lookup
 CREATE INDEX "pin_owner_name_lookup" ON "pin_owner" ("name");
 
+-- index provenance_job_lookup
+CREATE INDEX "provenance_job_lookup" ON "provenance" ("job_id");
+
+-- index provenance_run_lookup
+CREATE INDEX "provenance_run_lookup" ON "provenance" ("run_id");
+
 -- index publish_due_lookup
 CREATE INDEX "publish_due_lookup" ON "publish_queue" ("status", "next_attempt_at");
 
@@ -67,8 +73,14 @@ CREATE INDEX "run_created_lookup" ON "run" ("created_at");
 -- index run_event_unique
 CREATE UNIQUE INDEX "run_event_unique" ON "run_event" ("key");
 
+-- index run_parent_lookup
+CREATE INDEX "run_parent_lookup" ON "run" ("parent_run_id");
+
 -- index run_queue_priority
 CREATE INDEX "run_queue_priority" ON "run" ("status", "priority", "created_at");
+
+-- index run_repo_number_lookup
+CREATE INDEX "run_repo_number_lookup" ON "run" ("repo_id", "run_number");
 
 -- index run_status_lookup
 CREATE INDEX "run_status_lookup" ON "run" ("status");
@@ -94,6 +106,12 @@ CREATE INDEX "trigger_delivery_received" ON "trigger_delivery" ("received_at");
 -- index web_session_expiry
 CREATE INDEX "web_session_expiry" ON "web_session" ("expires_at");
 
+-- index webhook_delivery_webhook_lookup
+CREATE INDEX "webhook_delivery_webhook_lookup" ON "webhook_delivery" ("webhook_id", "created_at");
+
+-- index webhook_repo_lookup
+CREATE INDEX "webhook_repo_lookup" ON "webhook" ("repo_owner", "repo_name");
+
 -- table action_cache
 CREATE TABLE "action_cache" ( "id" varchar NOT NULL PRIMARY KEY, "env_path" varchar NOT NULL, "system" varchar NOT NULL, "job_name" varchar NOT NULL, "status" varchar NOT NULL, "outputs_json" varchar NOT NULL, "artifacts_json" varchar NOT NULL, "artifact_dir" varchar NOT NULL, "total_bytes" bigint NOT NULL, "created_at" bigint NOT NULL, "last_hit_at" bigint NOT NULL );
 
@@ -107,7 +125,7 @@ CREATE TABLE "build_attempt" ( "id" varchar NOT NULL PRIMARY KEY, "job_id" varch
 CREATE TABLE "build_observation" ( "id" varchar NOT NULL PRIMARY KEY, "attempt_id" varchar NOT NULL, "sequence" bigint NOT NULL, "observed_at" bigint NOT NULL, "kind" varchar NOT NULL, "derivation" varchar NOT NULL, "endpoint" varchar, "authorized" boolean NOT NULL, "evidence" json_text NOT NULL, FOREIGN KEY ("attempt_id") REFERENCES "build_attempt" ("id") ON DELETE CASCADE );
 
 -- table builder
-CREATE TABLE "builder" ( "id" varchar NOT NULL PRIMARY KEY, "name" varchar NOT NULL, "address" varchar NOT NULL, "user" varchar NOT NULL, "jobs" integer NOT NULL, "speed" integer NOT NULL, "features" json_text NOT NULL, "host_key" varchar NOT NULL, "enabled" boolean NOT NULL, "last_check" bigint, "last_error" varchar );
+CREATE TABLE "builder" ( "id" varchar NOT NULL PRIMARY KEY, "name" varchar NOT NULL, "address" varchar NOT NULL, "user" varchar NOT NULL, "jobs" integer NOT NULL, "speed" integer NOT NULL, "features" json_text NOT NULL, "host_key" varchar NOT NULL, "enabled" boolean NOT NULL, "last_check" bigint, "last_error" varchar , "draining" boolean NOT NULL DEFAULT false);
 
 -- table cas_blob
 CREATE TABLE "cas_blob" ( "id" varchar NOT NULL PRIMARY KEY, "size" bigint NOT NULL, "created_at" bigint NOT NULL, "last_used_at" bigint NOT NULL );
@@ -142,6 +160,9 @@ CREATE TABLE "pin_generation" ( "id" varchar NOT NULL PRIMARY KEY, "run_created_
 -- table pin_owner
 CREATE TABLE "pin_owner" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar NOT NULL, "endpoint" varchar NOT NULL, "name" varchar NOT NULL, "claimed_at" bigint NOT NULL, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE );
 
+-- table provenance
+CREATE TABLE "provenance" ( "id" varchar NOT NULL PRIMARY KEY, "job_id" varchar NOT NULL, "run_id" varchar NOT NULL, "repo_owner" varchar NOT NULL, "repo_name" varchar NOT NULL, "out_path" varchar NOT NULL, "subject_digest" varchar NOT NULL, "predicate_type" varchar NOT NULL, "envelope_json" varchar NOT NULL, "signer_key_id" varchar, "bank_referrer_digest" varchar, "created_at" bigint NOT NULL, FOREIGN KEY ("job_id") REFERENCES "job" ("id") ON DELETE CASCADE );
+
 -- table publish_payload
 CREATE TABLE "publish_payload" ( "id" varchar NOT NULL PRIMARY KEY, "snapshot" json_text NOT NULL, "created_at" bigint NOT NULL, "post_index" integer NOT NULL, FOREIGN KEY ("id") REFERENCES "publish_queue" ("id") ON DELETE CASCADE );
 
@@ -149,7 +170,7 @@ CREATE TABLE "publish_payload" ( "id" varchar NOT NULL PRIMARY KEY, "snapshot" j
 CREATE TABLE "publish_queue" ( "id" varchar NOT NULL PRIMARY KEY, "job_id" varchar NOT NULL, "target_cache" varchar NOT NULL, "pin_name" varchar, "attempts" integer NOT NULL, "last_error" varchar, "next_attempt_at" bigint NOT NULL, "status" varchar NOT NULL );
 
 -- table repo
-CREATE TABLE "repo" ( "id" varchar NOT NULL PRIMARY KEY, "url" varchar NOT NULL, "owner" varchar NOT NULL, "name" varchar NOT NULL, "default_branch" varchar NOT NULL, "enabled" boolean NOT NULL, "poll_interval" bigint NOT NULL, "credentials_ref" varchar, "added_by" varchar NOT NULL, "created_at" bigint NOT NULL );
+CREATE TABLE "repo" ( "id" varchar NOT NULL PRIMARY KEY, "url" varchar NOT NULL, "owner" varchar NOT NULL, "name" varchar NOT NULL, "default_branch" varchar NOT NULL, "enabled" boolean NOT NULL, "poll_interval" bigint NOT NULL, "credentials_ref" varchar, "added_by" varchar NOT NULL, "created_at" bigint NOT NULL , "private" boolean NOT NULL DEFAULT false, "forge" text, "description" text, "default_priority" integer, "build_timeout_secs" bigint, "eval_timeout_secs" bigint, "max_concurrent_jobs" integer, "retention_run_age_secs" bigint, "retention_runs_per_repo" integer);
 
 -- table repo_cache
 CREATE TABLE "repo_cache" ( "id" varchar NOT NULL PRIMARY KEY, "caches" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "repo" ("id") ON DELETE CASCADE );
@@ -164,7 +185,7 @@ CREATE TABLE "root_record" ( "id" varchar NOT NULL PRIMARY KEY, "run_created_at"
 CREATE TABLE "root_snapshot" ( "id" varchar NOT NULL PRIMARY KEY, "generation" varchar NOT NULL, "outputs" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "root_record" ("id") ON DELETE CASCADE );
 
 -- table run
-CREATE TABLE "run" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar NOT NULL, "branch" varchar NOT NULL, "commit" varchar NOT NULL, "tree_hash" varchar, "status" varchar NOT NULL, "created_at" bigint NOT NULL, "started_at" bigint, "finished_at" bigint, "eval_log_id" varchar, "config" json_text NOT NULL, "error" varchar, "priority" integer NOT NULL DEFAULT 0, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE, FOREIGN KEY ("eval_log_id") REFERENCES "log" ("id") ON DELETE SET NULL );
+CREATE TABLE "run" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar NOT NULL, "branch" varchar NOT NULL, "commit" varchar NOT NULL, "tree_hash" varchar, "status" varchar NOT NULL, "created_at" bigint NOT NULL, "started_at" bigint, "finished_at" bigint, "eval_log_id" varchar, "config" json_text NOT NULL, "error" varchar, "priority" integer NOT NULL DEFAULT 0, "parent_run_id" text, "run_number" integer, "attempt" integer NOT NULL DEFAULT 1, "pr_number" integer, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE, FOREIGN KEY ("eval_log_id") REFERENCES "log" ("id") ON DELETE SET NULL );
 
 -- table run_context
 CREATE TABLE "run_context" ( "id" varchar NOT NULL PRIMARY KEY, "context" json_text NOT NULL, FOREIGN KEY ("id") REFERENCES "run" ("id") ON DELETE CASCADE );
@@ -182,7 +203,7 @@ CREATE TABLE "run_manifest" ( "id" varchar NOT NULL PRIMARY KEY, "run_id" varcha
 CREATE TABLE "run_policy" ( "id" varchar NOT NULL PRIMARY KEY, "reuse_failures" boolean NOT NULL, FOREIGN KEY ("id") REFERENCES "run" ("id") ON DELETE CASCADE );
 
 -- table secret
-CREATE TABLE "secret" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar, "name" varchar NOT NULL, "refs" json_text NOT NULL, "nonce" varchar NOT NULL, "ciphertext" varchar NOT NULL, "created_at" bigint NOT NULL, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE );
+CREATE TABLE "secret" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar, "name" varchar NOT NULL, "refs" json_text NOT NULL, "nonce" varchar NOT NULL, "ciphertext" varchar NOT NULL, "created_at" bigint NOT NULL, "environment" text, "description" text, "key_id" text, FOREIGN KEY ("repo_id") REFERENCES "repo" ("id") ON DELETE CASCADE );
 
 -- table setting
 CREATE TABLE "setting" ( "id" varchar NOT NULL PRIMARY KEY, "value" varchar NOT NULL );
@@ -201,6 +222,12 @@ CREATE TABLE "trigger_delivery" ( "id" varchar NOT NULL PRIMARY KEY, "provider" 
 
 -- table web_session
 CREATE TABLE "web_session" ( "id" varchar NOT NULL PRIMARY KEY, "subject" varchar NOT NULL, "name" varchar NOT NULL, "admin" boolean NOT NULL, "csrf" varchar NOT NULL, "provider" varchar NOT NULL, "expires_at" bigint NOT NULL );
+
+-- table webhook
+CREATE TABLE "webhook" ( "id" varchar NOT NULL PRIMARY KEY, "repo_owner" varchar, "repo_name" varchar, "url" varchar NOT NULL, "format" varchar NOT NULL, "events_json" varchar NOT NULL, "secret_ciphertext" varchar, "enabled" boolean NOT NULL, "created_at" bigint NOT NULL, "updated_at" bigint NOT NULL );
+
+-- table webhook_delivery
+CREATE TABLE "webhook_delivery" ( "id" varchar NOT NULL PRIMARY KEY, "webhook_id" varchar NOT NULL, "event" varchar NOT NULL, "payload_json" varchar NOT NULL, "status_code" integer, "response_body" varchar, "attempts" integer NOT NULL, "succeeded" boolean NOT NULL, "error" varchar, "created_at" bigint NOT NULL, "delivered_at" bigint, FOREIGN KEY ("webhook_id") REFERENCES "webhook" ("id") ON DELETE CASCADE );
 
 -- table worker_capability
 CREATE TABLE "worker_capability" ( "id" varchar NOT NULL PRIMARY KEY, "builder_id" varchar NOT NULL, "system" varchar NOT NULL, "generation" varchar NOT NULL, "fingerprint" varchar NOT NULL, "request" json_text NOT NULL, "status" varchar NOT NULL, "requested_at" bigint NOT NULL, "verified_at" bigint, "proof" json_text NOT NULL, "error" varchar, FOREIGN KEY ("builder_id") REFERENCES "builder" ("id") ON DELETE CASCADE );

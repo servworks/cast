@@ -622,6 +622,7 @@ async fn nar_tar_endpoint_streams_store_output_safely() -> Result<()> {
         created_at: Set(now),
         started_at: Set(Some(now)),
         finished_at: Set(Some(now)),
+        ..Default::default()
     }
     .insert(&state.db)
     .await?;
@@ -1246,6 +1247,7 @@ async fn adhoc_isolation_attempts_feed_reuse_priority_secrets_and_exec_scope() -
         eval_log_id: Set(None),
         config: Set(json!({})),
         error: Set(None),
+        ..Default::default()
     }
     .insert(&state.db)
     .await?;
@@ -1290,6 +1292,7 @@ async fn adhoc_isolation_attempts_feed_reuse_priority_secrets_and_exec_scope() -
         eval_log_id: Set(None),
         config: Set(json!({})),
         error: Set(None),
+        ..Default::default()
     }
     .insert(&state.db)
     .await?;
@@ -1419,6 +1422,7 @@ async fn publish_job_artifacts_uses_event_tag_streams_and_rejects_duplicate_base
         eval_log_id: Set(None),
         config: Set(json!({})),
         error: Set(None),
+        ..Default::default()
     }
     .insert(&state.db)
     .await?;
