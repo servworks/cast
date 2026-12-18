@@ -38,7 +38,8 @@ use crate::server::{
         self,
         entities::{
             build_attempt, build_observation, builder, job, job_eval, job_reuse,
-            provenance as provenance_entity, publish_queue, repo, run, run_event, run_manifest,
+            provenance as provenance_entity, publish_queue, repo,
+            repo_settings as repo_settings_entity, run, run_event, run_manifest,
         },
     },
 };
@@ -556,12 +557,161 @@ fn paginated_response<T: serde::Serialize>(
     Ok(response)
 }
 
+fn parse_semver_key(raw: &str) -> Option<(u64, u64, u64, bool, String)> {
+    let stripped = raw.strip_prefix("refs/tags/").unwrap_or(raw);
+    let stripped = stripped
+        .strip_prefix('v')
+        .or_else(|| stripped.strip_prefix('V'))
+        .unwrap_or(stripped);
+    let (core, rest) = match stripped.split_once(['-', '+']) {
+        Some((c, r)) => (c, Some(r)),
+        None => (stripped, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = match parts.next() {
+        Some(p) => p.parse::<u64>().ok()?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(p) => p.parse::<u64>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_stable = rest.is_none() || stripped.contains('+') && !stripped.contains('-');
+    let pre = rest.unwrap_or("").to_owned();
+    Some((major, minor, patch, is_stable, pre))
+}
+
+fn compare_tags_desc(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_semver_key(a), parse_semver_key(b)) {
+        (Some(ka), Some(kb)) => kb.cmp(&ka).then_with(|| b.cmp(a)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.cmp(a),
+    }
+}
+
+async fn load_repo_tags_map(
+    state: &AppState,
+    repo_ids: &[String],
+) -> Result<HashMap<String, BTreeMap<String, String>>, ApiError> {
+    if repo_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = repo_settings_entity::Entity::find()
+        .filter(repo_settings_entity::Column::Id.is_in(repo_ids.to_vec()))
+        .all(&state.reader)
+        .await?;
+    let mut out = HashMap::new();
+    for row in rows {
+        if let Ok(refs) = serde_json::from_value::<crate::server::core::git::References>(row.refs)
+            && !refs.tags.is_empty()
+        {
+            out.insert(row.id, refs.tags);
+        }
+    }
+    Ok(out)
+}
+
+fn latest_tag_from_map(tags: &BTreeMap<String, String>) -> Option<String> {
+    let mut names: Vec<&str> = tags.keys().map(String::as_str).collect();
+    names.sort_by(|a, b| compare_tags_desc(a, b));
+    names.first().map(|s| (*s).to_owned())
+}
+
+async fn enrich_runs(state: &AppState, runs: Vec<run::Model>) -> Result<Vec<Value>, ApiError> {
+    if runs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let run_ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
+    let mut repo_ids: Vec<String> = runs.iter().map(|r| r.repo_id.clone()).collect();
+    repo_ids.sort();
+    repo_ids.dedup();
+
+    let events: HashMap<String, crate::server::rules::Event> = run_event::Entity::find()
+        .filter(run_event::Column::Id.is_in(run_ids))
+        .all(&state.reader)
+        .await?
+        .into_iter()
+        .filter_map(|row| {
+            serde_json::from_value::<crate::server::rules::Event>(row.context)
+                .ok()
+                .map(|ev| (row.id, ev))
+        })
+        .collect();
+    let repo_tags = load_repo_tags_map(state, &repo_ids).await?;
+
+    let mut out = Vec::with_capacity(runs.len());
+    for record in runs {
+        let ev = events.get(&record.id);
+        let mut matched_tags: Vec<String> = repo_tags
+            .get(&record.repo_id)
+            .map(|tags| {
+                tags.iter()
+                    .filter(|(_, oid)| oid.as_str() == record.commit.as_str())
+                    .map(|(name, _)| name.strip_prefix("refs/tags/").unwrap_or(name).to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let explicit_tag = ev
+            .and_then(|e| e.tag.as_deref())
+            .map(|t| t.strip_prefix("refs/tags/").unwrap_or(t))
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                record
+                    .branch
+                    .strip_prefix("refs/tags/")
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+            });
+
+        if let Some(ref t) = explicit_tag
+            && !matched_tags.iter().any(|x| x == t)
+        {
+            matched_tags.push(t.clone());
+        }
+        matched_tags.sort_by(|a, b| compare_tags_desc(a, b));
+        matched_tags.dedup();
+
+        let primary_tag = explicit_tag.or_else(|| matched_tags.first().cloned());
+
+        let mut value =
+            serde_json::to_value(record).map_err(|error| ApiError::Internal(error.into()))?;
+        if let Some(tag) = primary_tag {
+            value["tag"] = json!(tag);
+        }
+        if !matched_tags.is_empty() {
+            value["tags"] = json!(matched_tags);
+        }
+        if let Some(event) = ev {
+            value["trigger"] = json!({
+                "kind": event.kind,
+                "tag": event.tag,
+                "manual": event.manual,
+                "source": event.source,
+                "policy_commit": event.policy_commit,
+            });
+        }
+        out.push(value);
+    }
+    Ok(out)
+}
+
 fn public_repo(
     state: &AppState,
     identity: &Identity,
     repo: repo::Model,
+    latest_tag: Option<String>,
 ) -> Result<Value, ApiError> {
     let mut value = serde_json::to_value(repo).map_err(|error| ApiError::Internal(error.into()))?;
+    if let Some(tag) = latest_tag {
+        value["latest_tag"] = json!(tag);
+    }
     if identity.hides_infrastructure(state)
         && let Some(fields) = value.as_object_mut()
     {
@@ -575,7 +725,7 @@ async fn repos(
     State(state): State<AppState>,
     identity: Identity,
 ) -> Result<Json<Vec<Value>>, ApiError> {
-    repo::Entity::find()
+    let visible: Vec<repo::Model> = repo::Entity::find()
         .filter(repo::Column::Id.ne(exec::ADHOC_REPO_ID))
         .order_by_asc(repo::Column::Owner)
         .order_by_asc(repo::Column::Name)
@@ -583,7 +733,15 @@ async fn repos(
         .await?
         .into_iter()
         .filter(|repo| can_read_repo(&identity, repo))
-        .map(|repo| public_repo(&state, &identity, repo))
+        .collect();
+    let repo_ids: Vec<String> = visible.iter().map(|r| r.id.clone()).collect();
+    let tags_map = load_repo_tags_map(&state, &repo_ids).await?;
+    visible
+        .into_iter()
+        .map(|repo| {
+            let latest = tags_map.get(&repo.id).and_then(latest_tag_from_map);
+            public_repo(&state, &identity, repo, latest)
+        })
         .collect::<Result<_, _>>()
         .map(Json)
 }
@@ -680,7 +838,8 @@ async fn query_runs(
             .limit(limit as u64)
             .all(&state.reader)
             .await?;
-        return paginated_response(page, total, limit, offset, envelope);
+        let enriched = enrich_runs(state, page).await?;
+        return paginated_response(enriched, total, limit, offset, envelope);
     }
 
     let candidates = select
@@ -729,7 +888,8 @@ async fn query_runs(
         .collect();
     let total = filtered.len();
     let page: Vec<run::Model> = filtered.into_iter().skip(offset).take(limit).collect();
-    paginated_response(page, total, limit, offset, envelope)
+    let enriched = enrich_runs(state, page).await?;
+    paginated_response(enriched, total, limit, offset, envelope)
 }
 
 async fn runs(
@@ -774,11 +934,10 @@ async fn get_run(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let record = load_visible_run(&state, &identity, &id).await?;
-    let mut value = serde_json::to_value(record).map_err(|e| ApiError::Internal(e.into()))?;
-    if let Some(event) = crate::server::rules::event(&state, &id).await? {
-        value["trigger"] = json!({"kind":event.kind, "tag":event.tag, "manual":event.manual,
-            "source":event.source, "policy_commit":event.policy_commit});
-    }
+    let mut enriched = enrich_runs(&state, vec![record]).await?;
+    let value = enriched.pop().ok_or_else(|| {
+        ApiError::Internal(anyhow::anyhow!("run enrichment produced empty result"))
+    })?;
     Ok(Json(value))
 }
 
@@ -1284,7 +1443,9 @@ async fn get_repo_inner(
         return Err(ApiError::NotFound);
     }
     require_repo_read(&identity, &repo)?;
-    Ok(Json(public_repo(&state, &identity, repo)?))
+    let tags_map = load_repo_tags_map(&state, std::slice::from_ref(&repo.id)).await?;
+    let latest = tags_map.get(&repo.id).and_then(latest_tag_from_map);
+    Ok(Json(public_repo(&state, &identity, repo, latest)?))
 }
 
 pub(crate) async fn add_repo(

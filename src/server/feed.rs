@@ -116,6 +116,7 @@ pub async fn record_run<C: ConnectionTrait>(db: &C, id: &str) -> Result<()> {
     }
     let (kind, mut data) = match parent.status.as_str() {
         "queued" => ("run.created", Map::new()),
+        "evaluating" => ("run.evaluating", Map::new()),
         "building" => ("run.planned", plan(&parent.config)),
         "succeeded" | "failed" | "cancelled" => {
             record_finished(db, &parent).await?;

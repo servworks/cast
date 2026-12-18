@@ -757,6 +757,7 @@ async fn evaluate(
     if changed.rows_affected == 0 {
         return Ok(());
     }
+    let _ = crate::server::feed::append_run(state, &run.id).await;
     let repository = repo::Entity::find_by_id(&run.repo_id)
         .one(&state.db)
         .await?
