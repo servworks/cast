@@ -416,10 +416,25 @@ pub fn openapi_document() -> Value {
             &[("post", "Retry a failed publication")],
         ),
         (
+            "/api/v1/publications/{id}/cancel",
+            &[("post", "Cancel a pending or failed publication")],
+        ),
+        (
+            "/api/v1/publications/{id}",
+            &[("delete", "Cancel a pending or failed publication")],
+        ),
+        (
             "/api/v1/publications/retry-failed",
             &[(
                 "post",
                 "Retry all failed publications (optionally filtered by repo or run_id)",
+            )],
+        ),
+        (
+            "/api/v1/publications/cancel-failed",
+            &[(
+                "post",
+                "Cancel all failed publications (optionally filtered by repo or run_id)",
             )],
         ),
         (

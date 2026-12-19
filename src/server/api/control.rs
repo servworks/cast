@@ -43,7 +43,13 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/publications/retry-failed",
             post(retry_failed_publications),
         )
+        .route(
+            "/api/v1/publications/cancel-failed",
+            post(cancel_failed_publications),
+        )
         .route("/api/v1/publications/{id}/retry", post(retry_publication))
+        .route("/api/v1/publications/{id}/cancel", post(cancel_publication))
+        .route("/api/v1/publications/{id}", delete(cancel_publication))
 }
 
 #[derive(Deserialize)]
@@ -1059,6 +1065,111 @@ pub(crate) async fn retry_publication(
     }
     Ok(Json(
         json!({"id": id, "run_id": job.run_id, "status": "queued"}),
+    ))
+}
+
+async fn cancel_failed_publications(
+    State(state): State<AppState>,
+    identity: Identity,
+    Query(query): Query<RetryFailedRequest>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let body_req: RetryFailedRequest = parse_optional_json(&body)?;
+    let filter_repo = query.repo.or(body_req.repo);
+    let filter_run = query.run_id.or(body_req.run_id);
+
+    if let Some(target_repo) = &filter_repo {
+        access::require(
+            &identity,
+            &state,
+            Some(target_repo),
+            crate::server::token::Permission::Control,
+        )
+        .await?;
+    } else if let Some(target_run) = &filter_run {
+        authorize(&state, &identity, target_run).await?;
+    } else {
+        access::require(
+            &identity,
+            &state,
+            None,
+            crate::server::token::Permission::Admin,
+        )
+        .await?;
+    }
+
+    let failed = publish_queue::Entity::find()
+        .filter(publish_queue::Column::Status.eq("failed"))
+        .all(&state.db)
+        .await?;
+    let mut cancelled = Vec::new();
+    let mut skipped = Vec::new();
+    for row in failed {
+        let payload = publish_payload::Entity::find_by_id(&row.id)
+            .one(&state.db)
+            .await?;
+        let snapshot: Option<publishing::Snapshot> =
+            payload.and_then(|p| serde_json::from_value(p.snapshot).ok());
+        if let Some(ref want_repo) = filter_repo {
+            let actual = snapshot
+                .as_ref()
+                .map(|s| format!("{}/{}", s.owner, s.project));
+            if actual.as_deref() != Some(want_repo.as_str()) {
+                continue;
+            }
+        }
+        if let Some(ref want_run) = filter_run {
+            let actual = snapshot.as_ref().map(|s| s.run_id.as_str());
+            if actual != Some(want_run.as_str()) {
+                continue;
+            }
+        }
+        match publishing::cancel_publication(&state, &row.id).await {
+            Ok(true) => cancelled.push(row.id),
+            Ok(false) => {}
+            Err(error) => skipped.push(json!({"id": row.id, "error": format!("{error:#}")})),
+        }
+    }
+    Ok(Json(json!({
+        "cancelled": cancelled.len(),
+        "ids": cancelled,
+        "skipped": skipped,
+    })))
+}
+
+pub(crate) async fn cancel_publication(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let publication = publish_queue::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let run_id = if let Some(job) = job::Entity::find_by_id(&publication.job_id)
+        .one(&state.db)
+        .await?
+    {
+        authorize(&state, &identity, &job.run_id).await?;
+        Some(job.run_id)
+    } else {
+        access::require(
+            &identity,
+            &state,
+            None,
+            crate::server::token::Permission::Admin,
+        )
+        .await?;
+        None
+    };
+    if !crate::server::publishing::cancel_publication(&state, &id)
+        .await
+        .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?
+    {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(
+        json!({"id": id, "run_id": run_id, "status": "cancelled"}),
     ))
 }
 

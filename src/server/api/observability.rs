@@ -163,11 +163,10 @@ async fn queues(
     let mut pub_pending = 0usize;
     let mut pub_failed = 0usize;
     for row in pub_rows {
-        let visible = pub_jobs
-            .get(&row.job_id)
-            .and_then(|j| pub_runs.get(&j.run_id))
-            .and_then(|r| repos.get(&r.repo_id))
-            .is_none_or(|r| super::can_read_repo(&identity, r));
+        let pub_job = pub_jobs.get(&row.job_id);
+        let pub_run = pub_job.and_then(|j| pub_runs.get(&j.run_id));
+        let pub_repo = pub_run.and_then(|r| repos.get(&r.repo_id));
+        let visible = pub_repo.is_none_or(|r| super::can_read_repo(&identity, r));
         if !visible {
             continue;
         }
@@ -179,6 +178,9 @@ async fn queues(
         pub_items.push(json!({
             "id": row.id,
             "job_id": row.job_id,
+            "run_id": pub_job.map(|j| j.run_id.as_str()),
+            "repo": pub_repo.map(|r| format!("{}/{}", r.owner, r.name)),
+            "attr": pub_job.map(|j| j.attr.as_str()),
             "target_cache": row.target_cache,
             "pin_name": row.pin_name,
             "status": row.status,

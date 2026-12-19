@@ -516,6 +516,54 @@ pub async fn retry_failed(state: &AppState, id: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Cancels a queued, uploading, blocked, or failed publication and releases its GC roots.
+pub async fn cancel_publication(state: &AppState, id: &str) -> Result<bool> {
+    let Some(queued) = publish_queue::Entity::find_by_id(id).one(&state.db).await? else {
+        return Ok(false);
+    };
+    if queued.status == "cancelled" {
+        return Ok(true);
+    }
+    ensure!(
+        !matches!(queued.status.as_str(), "succeeded" | "published"),
+        "succeeded publications cannot be cancelled"
+    );
+    let snapshot: Option<Snapshot> = publish_payload::Entity::find_by_id(id)
+        .one(&state.db)
+        .await?
+        .and_then(|p| serde_json::from_value(p.snapshot).ok());
+    let _control = state.run_control.lock().await;
+    let tx = state.db.begin().await?;
+    publish_queue::Entity::update_many()
+        .col_expr(publish_queue::Column::Status, Expr::value("cancelled"))
+        .col_expr(
+            publish_queue::Column::LastError,
+            Expr::value(Option::<String>::None),
+        )
+        .filter(publish_queue::Column::Id.eq(id))
+        .exec(&tx)
+        .await?;
+    if let Some(ref snap) = snapshot {
+        job::Entity::update_many()
+            .col_expr(job::Column::Status, Expr::value("cancelled"))
+            .col_expr(job::Column::Error, Expr::value(Option::<String>::None))
+            .col_expr(job::Column::FinishedAt, Expr::value(database::now()))
+            .filter(job::Column::Id.eq(&queued.job_id))
+            .filter(job::Column::LogId.eq(&snap.generation))
+            .filter(job::Column::Status.eq("building"))
+            .exec(&tx)
+            .await?;
+        crate::server::feed::record_run(&tx, &snap.run_id).await?;
+    }
+    tx.commit().await?;
+    release(state, id).await?;
+    if let Some(ref snap) = snapshot {
+        scheduler::finish_run(state, &snap.run_id).await?;
+    }
+    state.feed.notify();
+    Ok(true)
+}
+
 fn backoff(attempt: i32) -> i64 {
     (5000_i64 << attempt.saturating_sub(1).clamp(0, 10)).min(3_600_000)
 }
