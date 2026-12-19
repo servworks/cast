@@ -48,6 +48,10 @@ pub fn routes() -> Router<AppState> {
             post(cancel_failed_publications),
         )
         .route("/api/v1/publications/{id}/retry", post(retry_publication))
+        .route(
+            "/api/v1/publications/{id}/override",
+            post(override_publication),
+        )
         .route("/api/v1/publications/{id}/cancel", post(cancel_publication))
         .route("/api/v1/publications/{id}", delete(cancel_publication))
 }
@@ -1066,6 +1070,41 @@ pub(crate) async fn retry_publication(
     Ok(Json(
         json!({"id": id, "run_id": job.run_id, "status": "queued"}),
     ))
+}
+
+pub(crate) async fn override_publication(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    access::require(
+        &identity,
+        &state,
+        None,
+        crate::server::token::Permission::Admin,
+    )
+    .await?;
+    let publication = publish_queue::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let job = job::Entity::find_by_id(&publication.job_id)
+        .one(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if !crate::server::publishing::override_pin_and_retry(&state, &id)
+        .await
+        .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?
+    {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(json!({
+        "id": id,
+        "run_id": job.run_id,
+        "pin_name": publication.pin_name,
+        "status": "queued",
+        "overridden": true,
+    })))
 }
 
 async fn cancel_failed_publications(

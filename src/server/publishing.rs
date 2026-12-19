@@ -516,6 +516,24 @@ pub async fn retry_failed(state: &AppState, id: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Releases any conflicting pin claim for a failed publication and requeues it.
+pub async fn override_pin_and_retry(state: &AppState, id: &str) -> Result<bool> {
+    let Some(queued) = publish_queue::Entity::find_by_id(id).one(&state.db).await? else {
+        return Ok(false);
+    };
+    ensure!(
+        queued.status == "failed",
+        "only failed publications can be overridden"
+    );
+    if let Some(pin_name) = queued.pin_name.as_deref().filter(|s| !s.is_empty()) {
+        pin_owner::Entity::delete_many()
+            .filter(pin_owner::Column::Name.eq(pin_name))
+            .exec(&state.db)
+            .await?;
+    }
+    retry_failed(state, id).await
+}
+
 /// Cancels a queued, uploading, blocked, or failed publication and releases its GC roots.
 pub async fn cancel_publication(state: &AppState, id: &str) -> Result<bool> {
     let Some(queued) = publish_queue::Entity::find_by_id(id).one(&state.db).await? else {
@@ -848,15 +866,16 @@ async fn reserve_pin(
     let tx = state.db.begin().await?;
     match pin_owner::Entity::find_by_id(&key).one(&tx).await? {
         Some(owner) if owner.repo_id != snapshot.repo_id => {
-            let holder = repo::Entity::find_by_id(&owner.repo_id)
-                .one(&tx)
-                .await?
-                .map_or(owner.repo_id, |repo| {
-                    format!("{}/{}", repo.owner, repo.name)
-                });
-            return Err(crate::server::core::publish::permanent(anyhow::anyhow!(
-                "pin {name} is owned by {holder}; an administrator can release or transfer it"
-            )));
+            if let Some(repo) = repo::Entity::find_by_id(&owner.repo_id).one(&tx).await? {
+                let holder = format!("{}/{}", repo.owner, repo.name);
+                return Err(crate::server::core::publish::permanent(anyhow::anyhow!(
+                    "pin {name} is owned by {holder}; an administrator can release or transfer it"
+                )));
+            }
+            let mut active: pin_owner::ActiveModel = owner.into();
+            active.repo_id = Set(snapshot.repo_id.clone());
+            active.claimed_at = Set(database::now());
+            active.update(&tx).await?;
         }
         Some(_) => {}
         None => {

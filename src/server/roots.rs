@@ -13,7 +13,7 @@ use tokio::process::Command;
 
 use crate::server::{
     AppState,
-    database::entities::{job, repo, root_record, root_snapshot, run},
+    database::entities::{job, pin_owner, repo, root_record, root_snapshot, run},
 };
 
 pub fn temporary(state: &AppState, run_id: &str, job_id: &str) -> Result<PathBuf> {
@@ -180,6 +180,10 @@ pub async fn delete_repo(state: &AppState, id: &str) -> Result<bool> {
         .map(|job| job.run_id)
         .collect();
     let deleted = repo::Entity::delete_by_id(id).exec(&transaction).await?;
+    pin_owner::Entity::delete_many()
+        .filter(pin_owner::Column::RepoId.eq(id))
+        .exec(&transaction)
+        .await?;
     root_record::Entity::delete_many()
         .filter(root_record::Column::Id.starts_with(format!("{id}/")))
         .exec(&transaction)
