@@ -50,23 +50,7 @@ async fn list_tokens(
         .order_by_asc(token::Column::Id)
         .all(&state.reader)
         .await?;
-    let tokens: Vec<Value> = rows
-        .into_iter()
-        .map(|row| {
-            json!({
-                "jti": row.id,
-                "subject": row.subject,
-                "name": row.name,
-                "admin": row.admin,
-                "parent_jti": row.parent_jti,
-                "scopes": row.scopes,
-                "expires_at": row.expiry,
-                "revoked": row.revoked,
-                "issued_by": row.issued_by,
-                "created_at": Value::Null,
-            })
-        })
-        .collect();
+    let tokens: Vec<Value> = rows.into_iter().map(token_row_json).collect();
     Ok(Json(json!({
         "total": tokens.len(),
         "tokens": tokens,
@@ -196,7 +180,7 @@ async fn create_token(
         issued_by: Set(issued_by.clone()),
         revoked: Set(false),
         parent_jti: Set(None),
-        admin: Set(claims.admin),
+        admin: Set(Some(claims.admin)),
     }
     .insert(&state.db)
     .await?;
@@ -218,12 +202,21 @@ async fn create_token(
     ))
 }
 
+fn scopes_has_wildcard_admin(scopes: &Value) -> bool {
+    serde_json::from_value::<Access>(scopes.clone())
+        .ok()
+        .is_some_and(|access| access.repos.get("*/*").is_some_and(|p| p.admin))
+}
+
 fn token_row_json(row: token::Model) -> Value {
+    let admin = row
+        .admin
+        .unwrap_or_else(|| scopes_has_wildcard_admin(&row.scopes));
     json!({
         "jti": row.id,
         "subject": row.subject,
         "name": row.name,
-        "admin": row.admin,
+        "admin": admin,
         "parent_jti": row.parent_jti,
         "scopes": row.scopes,
         "expires_at": row.expiry,
@@ -315,9 +308,22 @@ async fn rotate_token(
     }
 
     let access: Access = serde_json::from_value(existing.scopes.clone()).unwrap_or_default();
-    let is_admin = req
-        .admin
-        .unwrap_or_else(|| existing.admin || access.repos.get("*/*").is_some_and(|p| p.admin));
+    let is_admin = match (req.admin, existing.admin) {
+        (Some(explicit), _) => explicit,
+        (None, Some(known)) => known || access.repos.get("*/*").is_some_and(|p| p.admin),
+        (None, None) => {
+            if access.repos.get("*/*").is_some_and(|p| p.admin) {
+                true
+            } else if access.repos.is_empty() && !access.exec {
+                return Err(ApiError::ConflictMessage(
+                    "legacy token admin status is unknown; pass explicit admin flag to rotate"
+                        .into(),
+                ));
+            } else {
+                false
+            }
+        }
+    };
     let alg = req
         .alg
         .as_deref()
@@ -357,7 +363,7 @@ async fn rotate_token(
         issued_by: Set(issued_by.clone()),
         revoked: Set(false),
         parent_jti: Set(parent_jti.clone()),
-        admin: Set(claims.admin),
+        admin: Set(Some(claims.admin)),
     }
     .insert(&tx)
     .await?;
@@ -406,7 +412,7 @@ async fn revoke_token(
             issued_by: Set(format!("api:{}", identity.sub)),
             revoked: Set(true),
             parent_jti: Set(None),
-            admin: Set(false),
+            admin: Set(Some(false)),
         }
         .insert(&state.db)
         .await?;

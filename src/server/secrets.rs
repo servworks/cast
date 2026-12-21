@@ -394,15 +394,25 @@ pub async fn rotate_all_secrets(state: &AppState) -> Result<usize> {
         let Some(ref stored) = row.secret_ciphertext else {
             continue;
         };
-        let Some(rest) = stored.strip_prefix("v1:") else {
+        let aad = format!("webhook:{}", row.id);
+        let plain = if let Some(rest) = stored.strip_prefix("v1:") {
+            let (nonce, ciphertext) = rest
+                .split_once(':')
+                .with_context(|| format!("malformed webhook secret ciphertext for {}", row.id))?;
+            decrypt_with_keys(&keys, &aad, nonce, ciphertext)
+                .with_context(|| format!("decrypting webhook {} secret during rotation", row.id))?
+        } else if let Some(rest) = stored.strip_prefix("fb:") {
+            crate::server::webhooks::decrypt_fallback_secret(state, &row.id, rest).with_context(
+                || {
+                    format!(
+                        "decrypting fallback webhook {} secret during rotation",
+                        row.id
+                    )
+                },
+            )?
+        } else {
             continue;
         };
-        let (nonce, ciphertext) = rest
-            .split_once(':')
-            .with_context(|| format!("malformed webhook secret ciphertext for {}", row.id))?;
-        let aad = format!("webhook:{}", row.id);
-        let plain = decrypt_with_keys(&keys, &aad, nonce, ciphertext)
-            .with_context(|| format!("decrypting webhook {} secret during rotation", row.id))?;
         let (new_nonce, new_ciphertext) = encrypt_with_key(primary, &aad, &plain)?;
         let mut active = row.into_active_model();
         active.secret_ciphertext = Set(Some(format!("v1:{new_nonce}:{new_ciphertext}")));

@@ -223,7 +223,7 @@ column ssh_key.subject character varying NO
 column system_map.builder_name character varying NO 
 column system_map.id character varying NO 
 column system_map.system character varying NO 
-column token.admin boolean NO false
+column token.admin boolean YES 
 column token.expiry bigint NO 
 column token.id character varying NO 
 column token.issued_by character varying NO 

@@ -52,6 +52,7 @@ pub enum ApiError {
     NotFound,
     BadRequest(String),
     Conflict,
+    ConflictMessage(String),
     Gone(String),
     Internal(anyhow::Error),
 }
@@ -108,6 +109,7 @@ impl IntoResponse for ApiError {
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "not found".into()),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad_request", message),
             Self::Conflict => (StatusCode::CONFLICT, "conflict", "already exists".into()),
+            Self::ConflictMessage(message) => (StatusCode::CONFLICT, "conflict", message),
             Self::Gone(message) => (StatusCode::GONE, "gone", message),
             Self::Internal(error) => {
                 tracing::error!(%error, "request failed");

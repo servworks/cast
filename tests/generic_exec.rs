@@ -72,7 +72,7 @@ async fn mint_token(state: &AppState, sub: &str, perms: Permissions) -> Result<S
         issued_by: Set("test".into()),
         revoked: Set(false),
         parent_jti: Set(None),
-        admin: Set(claims.admin),
+        admin: Set(Some(claims.admin)),
     }
     .insert(&state.db)
     .await?;

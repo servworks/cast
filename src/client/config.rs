@@ -107,6 +107,15 @@ mod tests {
             )?,
         );
         config.default_server = Some("test".into());
+        assert!(
+            config.save(&path).is_err(),
+            "save without an explicit app must refuse inline tokens"
+        );
+        assert!(
+            !toml::to_string(&config)?.contains("secret"),
+            "client config must never serialize tokens"
+        );
+        config.servers.get_mut("test").unwrap().token = None;
         config.save(&path)?;
         let raw = std::fs::read_to_string(&path)?;
         assert!(

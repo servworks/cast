@@ -223,6 +223,19 @@ pub async fn encrypt_secret(state: &AppState, webhook_id: &str, plaintext: &str)
     Ok(format!("fb:{nonce}:{ct}"))
 }
 
+pub(crate) fn decrypt_fallback_secret(
+    state: &AppState,
+    webhook_id: &str,
+    rest: &str,
+) -> Result<Vec<u8>> {
+    let (nonce, ct) = rest
+        .split_once(':')
+        .context("malformed encrypted webhook secret")?;
+    let aad = format!("webhook:{webhook_id}");
+    let key = fallback_key(state)?;
+    open_with_key(&key, &aad, nonce, ct)
+}
+
 /// Decrypts a stored `webhook.secret_ciphertext` value.
 pub async fn decrypt_secret(state: &AppState, webhook_id: &str, stored: &str) -> Result<String> {
     let aad = format!("webhook:{webhook_id}");
@@ -230,11 +243,7 @@ pub async fn decrypt_secret(state: &AppState, webhook_id: &str, stored: &str) ->
         return crate::server::secrets::open_text(state, &aad, rest).await;
     }
     if let Some(rest) = stored.strip_prefix("fb:") {
-        let (nonce, ct) = rest
-            .split_once(':')
-            .context("malformed encrypted webhook secret")?;
-        let key = fallback_key(state)?;
-        let bytes = open_with_key(&key, &aad, nonce, ct)?;
+        let bytes = decrypt_fallback_secret(state, webhook_id, rest)?;
         return String::from_utf8(bytes).context("webhook secret is not UTF-8");
     }
     bail!("unsupported webhook secret ciphertext format")

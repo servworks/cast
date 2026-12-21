@@ -305,7 +305,7 @@ async fn mint_login_token(
         issued_by: Set(issued_by.to_owned()),
         revoked: Set(false),
         parent_jti: Set(parent_jti),
-        admin: Set(claims.admin),
+        admin: Set(Some(claims.admin)),
     }
     .insert(&state.db)
     .await?;
@@ -387,6 +387,8 @@ fn access_within_caller(requested: &Access, caller_admin: bool, caller: &Access)
                             && !b.contains('/')
                             && !a.contains("**")
                             && !b.contains("**")
+                            && glob::Pattern::new(a).is_ok()
+                            && glob::Pattern::new(b).is_ok()
                     }))
                 || oath::claims::pattern_covered_by(pat, req_pat, true);
             if covers {
@@ -735,7 +737,7 @@ pub async fn upsert_revocation_tombstone(
         issued_by: Set("revocation".into()),
         revoked: Set(true),
         parent_jti: Set(None),
-        admin: Set(false),
+        admin: Set(Some(false)),
     })
     .on_conflict(
         OnConflict::column(token::Column::Id)
@@ -836,6 +838,16 @@ mod tests {
         ));
         assert!(!access_within_caller(
             &read_access("team/a/b"),
+            false,
+            &read_access("*/*"),
+        ));
+        assert!(!access_within_caller(
+            &read_access("*[!/]*"),
+            false,
+            &read_access("*/*"),
+        ));
+        assert!(!access_within_caller(
+            &read_access("a[!/]b"),
             false,
             &read_access("*/*"),
         ));

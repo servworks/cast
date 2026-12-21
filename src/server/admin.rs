@@ -217,8 +217,7 @@ fn run_keygen(global: &GlobalArgs, alg: &str, out: Option<&Path>) -> Result<u8> 
             if let Some(path) = out {
                 oath::token::write_secret_file(path, &seed_b64)?;
                 let pub_path = oath::token::pubkey_path_for(path);
-                std::fs::write(&pub_path, format!("{pk_b64}\n"))
-                    .with_context(|| format!("writing {}", pub_path.display()))?;
+                oath::token::write_public_file(&pub_path, &pk_b64)?;
                 let val = json!({
                     "alg": "ML-DSA-65",
                     "secret_file": path.display().to_string(),
@@ -511,7 +510,7 @@ pub async fn execute(
                         issued_by: Set("tombstone".into()),
                         revoked: Set(true),
                         parent_jti: Set(None),
-                        admin: Set(false),
+                        admin: Set(Some(false)),
                     }
                     .insert(&db)
                     .await?;
@@ -686,7 +685,7 @@ async fn issue(
         issued_by: Set("cast admin".into()),
         revoked: Set(false),
         parent_jti: Set(None),
-        admin: Set(claims.admin),
+        admin: Set(Some(claims.admin)),
     }
     .insert(db)
     .await?;

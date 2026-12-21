@@ -478,10 +478,8 @@ impl MigrationTrait for TokenParentJtiAndAdmin {
                 .await?;
         }
         if !manager.has_column("token", "admin").await? {
-            db.execute_unprepared(
-                "ALTER TABLE \"token\" ADD COLUMN \"admin\" boolean NOT NULL DEFAULT false",
-            )
-            .await?;
+            db.execute_unprepared("ALTER TABLE \"token\" ADD COLUMN \"admin\" boolean")
+                .await?;
         }
         Ok(())
     }

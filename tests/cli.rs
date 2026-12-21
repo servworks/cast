@@ -100,7 +100,7 @@ impl Fixture {
             issued_by: Set("fixture".into()),
             revoked: Set(false),
             parent_jti: Set(None),
-            admin: Set(claims.admin),
+            admin: Set(Some(claims.admin)),
         }
         .insert(&self.state.db)
         .await?;

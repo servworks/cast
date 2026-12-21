@@ -64,7 +64,7 @@ async fn issue_token(state: &AppState, pattern: &str, permissions: Permissions) 
         issued_by: Set("test".into()),
         revoked: Set(false),
         parent_jti: Set(None),
-        admin: Set(claims.admin),
+        admin: Set(Some(claims.admin)),
     }
     .insert(&state.db)
     .await?;
@@ -1854,6 +1854,73 @@ async fn rotate_key_reencrypts_webhook_secrets() -> Result<()> {
     assert_eq!(
         cast::server::webhooks::decrypt_secret(&state, &wh_id, &new_ct).await?,
         "whsec-before-rotation"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rotate_key_upgrades_fallback_webhook_secrets() -> Result<()> {
+    let (root, mut state) = setup_app(None).await?;
+    let admin = issue_token(
+        &state,
+        "*/*",
+        Permissions {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let app = api::router(state.clone());
+    let created = app
+        .oneshot(req(
+            "POST",
+            "/api/v1/webhooks",
+            Some(&admin),
+            json!({
+                "url": "https://hooks.example.org/fallback",
+                "format": "generic",
+                "events": ["run.failed"],
+                "secret": "whsec-fallback-upgrade"
+            }),
+        ))
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let wh_id = json_of(created).await?["id"].as_str().unwrap().to_owned();
+
+    let before = cast::server::database::entities::webhook::Entity::find_by_id(&wh_id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    let fb_ct = before.secret_ciphertext.clone().unwrap();
+    assert!(fb_ct.starts_with("fb:"));
+
+    let key_file = root.path().join("primary.key");
+    std::fs::write(&key_file, "33".repeat(32))?;
+    std::sync::Arc::make_mut(&mut state.config).secrets.key_file = Some(key_file);
+
+    let app = api::router(state.clone());
+    let resp = app
+        .oneshot(req(
+            "POST",
+            "/api/v1/secrets/rotate-key",
+            Some(&admin),
+            Value::Null,
+        ))
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_of(resp).await?;
+    assert_eq!(body["rotated"], 1);
+
+    let after = cast::server::database::entities::webhook::Entity::find_by_id(&wh_id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    let v1_ct = after.secret_ciphertext.clone().unwrap();
+    assert!(v1_ct.starts_with("v1:"));
+    assert_eq!(
+        cast::server::webhooks::decrypt_secret(&state, &wh_id, &v1_ct).await?,
+        "whsec-fallback-upgrade"
     );
     Ok(())
 }

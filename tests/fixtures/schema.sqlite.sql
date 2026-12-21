@@ -215,7 +215,7 @@ CREATE TABLE "ssh_key" ( "id" varchar NOT NULL PRIMARY KEY, "subject" varchar NO
 CREATE TABLE "system_map" ( "id" varchar NOT NULL PRIMARY KEY, "system" varchar NOT NULL, "builder_name" varchar NOT NULL, FOREIGN KEY ("builder_name") REFERENCES "builder" ("name") ON DELETE CASCADE ON UPDATE CASCADE );
 
 -- table token
-CREATE TABLE "token" ( "id" varchar NOT NULL PRIMARY KEY, "name" varchar NOT NULL, "subject" varchar NOT NULL, "scopes" json_text NOT NULL, "expiry" bigint NOT NULL, "issued_by" varchar NOT NULL, "revoked" boolean NOT NULL , "parent_jti" text, "admin" boolean NOT NULL DEFAULT false);
+CREATE TABLE "token" ( "id" varchar NOT NULL PRIMARY KEY, "name" varchar NOT NULL, "subject" varchar NOT NULL, "scopes" json_text NOT NULL, "expiry" bigint NOT NULL, "issued_by" varchar NOT NULL, "revoked" boolean NOT NULL , "parent_jti" text, "admin" boolean);
 
 -- table trigger_delivery
 CREATE TABLE "trigger_delivery" ( "id" varchar NOT NULL PRIMARY KEY, "provider" varchar NOT NULL, "body_hash" varchar NOT NULL, "repo_id" varchar NOT NULL, "repo_url" varchar NOT NULL, "branch" varchar NOT NULL, "commit" varchar NOT NULL, "status" varchar NOT NULL, "attempts" integer NOT NULL, "next_attempt_at" bigint NOT NULL, "received_at" bigint NOT NULL, "last_error" varchar );

@@ -54,7 +54,7 @@ entity!(publish_queue, "publish_queue", {
 });
 entity!(token, "token", {
     name: String, subject: String, scopes: Json, expiry: i64, issued_by: String, revoked: bool,
-    parent_jti: Option<String>, admin: bool,
+    parent_jti: Option<String>, admin: Option<bool>,
 });
 entity!(setting, "setting", { value: String });
 entity!(web_session, "web_session", {

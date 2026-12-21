@@ -536,7 +536,7 @@ async fn bearer_auth_never_falls_back_and_never_mints_browser_sessions() -> Resu
         issued_by: Set("test".into()),
         revoked: Set(false),
         parent_jti: Set(None),
-        admin: Set(claims.admin),
+        admin: Set(Some(claims.admin)),
     }
     .insert(&state.db)
     .await?;
@@ -784,7 +784,7 @@ async fn unified_auth_endpoints_jti_policy_and_ssh_login_work() -> Result<()> {
         issued_by: Set("tombstone".into()),
         revoked: Set(true),
         parent_jti: Set(None),
-        admin: Set(false),
+        admin: Set(Some(false)),
     }
     .insert(&state.db)
     .await?;
@@ -1335,7 +1335,7 @@ async fn cli_login_csrf_callback_expiry_cap_proxy_dups_and_ssh_rate_limit() -> R
         issued_by: Set("test".into()),
         revoked: Set(false),
         parent_jti: Set(None),
-        admin: Set(alice_read_claims.admin),
+        admin: Set(Some(alice_read_claims.admin)),
     }
     .insert(&state.db)
     .await?;
@@ -1649,7 +1649,7 @@ async fn server_admin_token_rotation_preserves_admin_and_double_rotate_conflicts
         issued_by: Set("test".into()),
         revoked: Set(false),
         parent_jti: Set(None),
-        admin: Set(true),
+        admin: Set(Some(true)),
     }
     .insert(&state.db)
     .await?;
@@ -1769,7 +1769,7 @@ async fn transitive_parent_jti_cascade_and_fail_closed_chains() -> Result<()> {
         issued_by: Set("test".into()),
         revoked: Set(false),
         parent_jti: Set(None),
-        admin: Set(true),
+        admin: Set(Some(true)),
     }
     .insert(&state.db)
     .await?;
@@ -1813,7 +1813,7 @@ async fn transitive_parent_jti_cascade_and_fail_closed_chains() -> Result<()> {
         .await?
         .unwrap();
     assert_eq!(t2_row.parent_jti.as_deref(), Some(t1_claims.jti.as_str()));
-    assert!(t2_row.admin);
+    assert_eq!(t2_row.admin, Some(true));
 
     let kp = root.path().join("chain_key");
     let st = std::process::Command::new("ssh-keygen")
@@ -2009,7 +2009,7 @@ async fn transitive_parent_jti_cascade_and_fail_closed_chains() -> Result<()> {
         issued_by: Set("test".into()),
         revoked: Set(false),
         parent_jti: Set(Some(cyc_b_claims.jti.clone())),
-        admin: Set(false),
+        admin: Set(Some(false)),
     }
     .insert(&state.db)
     .await?;
@@ -2022,7 +2022,7 @@ async fn transitive_parent_jti_cascade_and_fail_closed_chains() -> Result<()> {
         issued_by: Set("test".into()),
         revoked: Set(false),
         parent_jti: Set(Some(cyc_a_claims.jti.clone())),
-        admin: Set(false),
+        admin: Set(Some(false)),
     }
     .insert(&state.db)
     .await?;
@@ -2062,7 +2062,7 @@ async fn transitive_parent_jti_cascade_and_fail_closed_chains() -> Result<()> {
             issued_by: Set("test".into()),
             revoked: Set(false),
             parent_jti: Set(prev_jti.take()),
-            admin: Set(false),
+            admin: Set(Some(false)),
         }
         .insert(&state.db)
         .await?;
@@ -2082,5 +2082,181 @@ async fn transitive_parent_jti_cascade_and_fail_closed_chains() -> Result<()> {
             .status(),
         StatusCode::UNAUTHORIZED
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_null_admin_token_rotation_guards_against_downgrade() -> Result<()> {
+    let (_root, state) = app(false).await?;
+    let router = router(state.clone());
+
+    let (admin_tok, admin_claims, _) = state.token_key.as_ref().unwrap().issue_with_options(
+        "root-admin".into(),
+        Duration::from_secs(3600),
+        true,
+        Access::default(),
+        None,
+        None,
+    )?;
+    token::ActiveModel {
+        id: Set(admin_claims.jti),
+        name: Set("root-admin".into()),
+        subject: Set("root-admin".into()),
+        scopes: Set(serde_json::to_value(&admin_claims.access)?),
+        expiry: Set(admin_claims.exp as i64),
+        issued_by: Set("test".into()),
+        revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(Some(true)),
+    }
+    .insert(&state.db)
+    .await?;
+    let admin_hdr = format!("Bearer {admin_tok}");
+
+    let future_exp = oath::token::unix_now() as i64 + 3600;
+
+    // Pre-m0030 --server-admin token: admin is NULL, scopes are empty.
+    token::ActiveModel {
+        id: Set("legacy-halo-ui".into()),
+        name: Set("halo-ui".into()),
+        subject: Set("halo-ui".into()),
+        scopes: Set(json!({})),
+        expiry: Set(future_exp),
+        issued_by: Set("cast admin".into()),
+        revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(None),
+    }
+    .insert(&state.db)
+    .await?;
+
+    // Ambiguous rotation must fail with 409 without revoking the legacy token.
+    let ambig = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/tokens/legacy-halo-ui/rotate",
+            &[("authorization", admin_hdr.as_str())],
+            "",
+        ))
+        .await?;
+    assert_eq!(ambig.status(), StatusCode::CONFLICT);
+    let ambig_json = json_body(ambig).await?;
+    assert!(
+        ambig_json["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("legacy token admin status is unknown"),
+        "unexpected conflict body: {ambig_json}"
+    );
+    let still_active = token::Entity::find_by_id("legacy-halo-ui")
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert!(!still_active.revoked);
+
+    // Explicit admin: true rotates cleanly and preserves admin privileges.
+    let explicit = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/tokens/legacy-halo-ui/rotate",
+            &[
+                ("authorization", admin_hdr.as_str()),
+                ("content-type", "application/json"),
+            ],
+            r#"{"admin":true}"#,
+        ))
+        .await?;
+    assert_eq!(explicit.status(), StatusCode::CREATED);
+    let explicit_json = json_body(explicit).await?;
+    assert_eq!(explicit_json["admin"], true);
+    let new_jti = explicit_json["jti"].as_str().unwrap();
+    let new_row = token::Entity::find_by_id(new_jti)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(new_row.admin, Some(true));
+    assert!(
+        token::Entity::find_by_id("legacy-halo-ui")
+            .one(&state.db)
+            .await?
+            .unwrap()
+            .revoked
+    );
+
+    // Pre-m0030 wildcard-admin token: admin is NULL, scopes has */* admin.
+    let wildcard_scopes = serde_json::to_value(Access {
+        repos: BTreeMap::from([(
+            "*/*".into(),
+            Permissions {
+                admin: true,
+                ..Default::default()
+            },
+        )]),
+        exec: false,
+    })?;
+    token::ActiveModel {
+        id: Set("legacy-wildcard".into()),
+        name: Set("legacy-wildcard".into()),
+        subject: Set("legacy-wildcard".into()),
+        scopes: Set(wildcard_scopes),
+        expiry: Set(future_exp),
+        issued_by: Set("cast admin".into()),
+        revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(None),
+    }
+    .insert(&state.db)
+    .await?;
+
+    let get_wc = router
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/tokens/legacy-wildcard",
+            &[("authorization", admin_hdr.as_str())],
+            "",
+        ))
+        .await?;
+    assert_eq!(get_wc.status(), StatusCode::OK);
+    assert_eq!(json_body(get_wc).await?["admin"], true);
+
+    let rot_wc = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/tokens/legacy-wildcard/rotate",
+            &[("authorization", admin_hdr.as_str())],
+            "",
+        ))
+        .await?;
+    assert_eq!(rot_wc.status(), StatusCode::CREATED);
+    assert_eq!(json_body(rot_wc).await?["admin"], true);
+
+    // Post-m0030 non-admin token with empty scopes: admin is Some(false), rotates cleanly.
+    token::ActiveModel {
+        id: Set("post-m0030-nonadmin".into()),
+        name: Set("post-m0030-nonadmin".into()),
+        subject: Set("reader".into()),
+        scopes: Set(json!({})),
+        expiry: Set(future_exp),
+        issued_by: Set("cast admin".into()),
+        revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(Some(false)),
+    }
+    .insert(&state.db)
+    .await?;
+    let rot_nonadmin = router
+        .oneshot(request(
+            "POST",
+            "/api/v1/tokens/post-m0030-nonadmin/rotate",
+            &[("authorization", admin_hdr.as_str())],
+            "",
+        ))
+        .await?;
+    assert_eq!(rot_nonadmin.status(), StatusCode::CREATED);
+    assert_eq!(json_body(rot_nonadmin).await?["admin"], false);
     Ok(())
 }

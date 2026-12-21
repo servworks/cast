@@ -81,7 +81,7 @@ async fn issue_token(state: &AppState, pattern: &str, permissions: Permissions) 
         issued_by: Set("test".into()),
         revoked: Set(false),
         parent_jti: Set(None),
-        admin: Set(claims.admin),
+        admin: Set(Some(claims.admin)),
     }
     .insert(&state.db)
     .await?;
