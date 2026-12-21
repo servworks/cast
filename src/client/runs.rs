@@ -1,19 +1,23 @@
-use std::{path::Path, time::Duration};
+use std::{io::Read, path::Path, time::Duration};
 
-use crate::server::core::api::RunStatus;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use oath::cli::{GlobalArgs, OutputFormat, Table, emit_output, print_kv};
 use reqwest::Method;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::process::Command;
 
-use crate::client::{
-    cli::RunCommand,
-    http::{Api, component, print_json, repo_path},
+use crate::{
+    client::{
+        cli::{RunCommand, RunProvenanceCommand},
+        http::{Api, component, print_json, repo_path},
+        job,
+    },
+    server::core::api::RunStatus,
 };
 
-pub async fn execute(api: &Api, command: RunCommand) -> Result<u8> {
-    let value = match command {
-        RunCommand::List { repo, branch, all } => {
+pub async fn execute(api: &Api, global: &GlobalArgs, command: RunCommand) -> Result<u8> {
+    match command {
+        RunCommand::Ls { repo, branch, all } => {
             let repo = if repo.is_some() || all {
                 repo
             } else {
@@ -29,16 +33,49 @@ pub async fn execute(api: &Api, command: RunCommand) -> Result<u8> {
                 .as_deref()
                 .map(|branch| vec![("branch", branch)])
                 .unwrap_or_default();
-            api.query(Method::GET, &path, &query, None).await?
+            let val = api.query(Method::GET, &path, &query, None).await?;
+            emit_output(global, &val, |fmt| print_runs_table(&val, fmt))?;
+            Ok(0)
         }
-        RunCommand::Show { id } => show(api, &id).await?,
+        RunCommand::Show { id } => {
+            let val = show(api, &id).await?;
+            emit_output(global, &val, |fmt| print_run_detail(&val, fmt))?;
+            Ok(0)
+        }
         RunCommand::Manifests { id } => {
-            api.request(
-                Method::GET,
-                &format!("runs/{}/manifests", component(&id)?),
-                None,
-            )
-            .await?
+            let val = api
+                .request(
+                    Method::GET,
+                    &format!("runs/{}/manifests", component(&id)?),
+                    None,
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                let mut t = Table::new(&["ID", "RUN_ID", "CREATED_AT"]);
+                if let Some(arr) = val.as_array() {
+                    for m in arr {
+                        let created = m["created_at"].to_string();
+                        t.row([
+                            m["id"].as_str().unwrap_or("-"),
+                            m["run_id"].as_str().unwrap_or("-"),
+                            created.as_str(),
+                        ]);
+                    }
+                }
+                t.print(fmt);
+            })?;
+            Ok(0)
+        }
+        RunCommand::FlakeInputs { id } => {
+            let val = api
+                .request(
+                    Method::GET,
+                    &format!("runs/{}/flake-inputs", component(&id)?),
+                    None,
+                )
+                .await?;
+            emit_output(global, &val, |fmt| print_flake_inputs(&val, fmt))?;
+            Ok(0)
         }
         RunCommand::Watch { id, interval } => {
             let mut previous = Value::Null;
@@ -47,7 +84,11 @@ pub async fn execute(api: &Api, command: RunCommand) -> Result<u8> {
                 let status: RunStatus = serde_json::from_value(value["run"]["status"].clone())
                     .context("invalid run status")?;
                 if value != previous {
-                    print_json(&value)?;
+                    if global.is_json() {
+                        print_json(&value)?;
+                    } else if !global.quiet {
+                        print_run_detail(&value, global.effective_format());
+                    }
                     previous = value;
                 }
                 if status.is_terminal() {
@@ -74,57 +115,266 @@ pub async fn execute(api: &Api, command: RunCommand) -> Result<u8> {
             } else {
                 None
             };
-            api.request(
-                Method::POST,
-                &format!("runs/{}/restart", component(&id)?),
-                body,
-            )
-            .await?
+            let val = api
+                .request(
+                    Method::POST,
+                    &format!("runs/{}/restart", component(&id)?),
+                    body,
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("Run", val["id"].as_str().unwrap_or("-").to_owned()),
+                        ("Status", val["status"].as_str().unwrap_or("-").to_owned()),
+                        ("Attempt", val["attempt"].to_string()),
+                    ],
+                    fmt,
+                );
+            })?;
+            Ok(0)
         }
         RunCommand::Cancel { id } => {
-            api.request(
-                Method::POST,
-                &format!("runs/{}/cancel", component(&id)?),
-                None,
-            )
-            .await?
+            let _ = api
+                .request(
+                    Method::POST,
+                    &format!("runs/{}/cancel", component(&id)?),
+                    None,
+                )
+                .await?;
+            let val = json!({ "id": id, "status": "cancelled" });
+            emit_output(global, &val, |fmt| {
+                print_kv(&[("Cancelled run", id.clone())], fmt);
+            })?;
+            Ok(0)
         }
         RunCommand::Compare { from, to } => {
-            api.query(
-                Method::GET,
-                "runs/compare",
-                &[("from", component(&from)?), ("to", component(&to)?)],
-                None,
-            )
-            .await?
+            let val = api
+                .query(
+                    Method::GET,
+                    "runs/compare",
+                    &[("from", component(&from)?), ("to", component(&to)?)],
+                    None,
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("From", from.clone()),
+                        ("To", to.clone()),
+                        ("Summary", val["summary"].to_string()),
+                    ],
+                    fmt,
+                );
+            })?;
+            Ok(0)
         }
         RunCommand::Priority { id, priority } => {
-            api.request(
-                Method::POST,
-                &format!("runs/{}/priority", component(&id)?),
-                Some(json!({"priority": priority})),
-            )
-            .await?
+            let val = api
+                .request(
+                    Method::POST,
+                    &format!("runs/{}/priority", component(&id)?),
+                    Some(json!({"priority": priority})),
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("Run", id.clone()),
+                        ("Priority", val["priority"].to_string()),
+                    ],
+                    fmt,
+                );
+            })?;
+            Ok(0)
         }
         RunCommand::CancelAll { repo } => {
             let body = repo.map(|r| json!({"repo": r}));
-            api.request(Method::POST, "runs/cancel-all", body).await?
+            let val = api.request(Method::POST, "runs/cancel-all", body).await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(&[("Cancelled", val["cancelled"].to_string())], fmt);
+            })?;
+            Ok(0)
         }
-        RunCommand::Delete { id } => {
-            api.request(Method::DELETE, &format!("runs/{}", component(&id)?), None)
-                .await?
+        RunCommand::Rm { id } => {
+            let _ = api
+                .request(Method::DELETE, &format!("runs/{}", component(&id)?), None)
+                .await?;
+            let val = json!({ "id": id, "deleted": true });
+            emit_output(global, &val, |fmt| {
+                print_kv(&[("Deleted run", id.clone())], fmt);
+            })?;
+            Ok(0)
         }
-        RunCommand::Provenance { id } => {
-            api.request(
-                Method::GET,
-                &format!("runs/{}/provenance", component(&id)?),
-                None,
-            )
-            .await?
+        RunCommand::Provenance { command } => match command {
+            RunProvenanceCommand::Show { id } => {
+                let val = api
+                    .request(
+                        Method::GET,
+                        &format!("runs/{}/provenance", component(&id)?),
+                        None,
+                    )
+                    .await?;
+                emit_output(global, &val, |fmt| print_provenance_table(&val, fmt))?;
+                Ok(0)
+            }
+            RunProvenanceCommand::Verify {
+                job_id,
+                provenance_id,
+                envelope,
+                pubkey,
+            } => {
+                let mut body = Map::new();
+                if let Some(j) = job_id {
+                    body.insert("job_id".into(), json!(j));
+                }
+                if let Some(p) = provenance_id {
+                    body.insert("provenance_id".into(), json!(p));
+                }
+                if let Some(raw_env) = envelope {
+                    let text = read_arg_or_file(&raw_env)?;
+                    let env_val: Value =
+                        serde_json::from_str(&text).context("--envelope must be valid JSON")?;
+                    body.insert("envelope".into(), env_val);
+                }
+                if let Some(raw_pk) = pubkey {
+                    let pk = read_arg_or_file(&raw_pk)?;
+                    body.insert("pubkey".into(), json!(pk.trim()));
+                }
+                if !body.contains_key("job_id")
+                    && !body.contains_key("provenance_id")
+                    && !body.contains_key("envelope")
+                {
+                    bail!("supply one of --job, --provenance, or --envelope");
+                }
+                let val = api
+                    .request(Method::POST, "provenance/verify", Some(Value::Object(body)))
+                    .await?;
+                let valid = val["valid"].as_bool().unwrap_or(false);
+                emit_output(global, &val, |fmt| {
+                    print_kv(
+                        &[
+                            ("Valid", valid.to_string()),
+                            ("Key ID", val["key_id"].as_str().unwrap_or("-").to_owned()),
+                            (
+                                "Subject",
+                                val["subject_digest"].as_str().unwrap_or("-").to_owned(),
+                            ),
+                            ("Detail", val["detail"].as_str().unwrap_or("-").to_owned()),
+                        ],
+                        fmt,
+                    );
+                })?;
+                Ok(if valid { 0 } else { 1 })
+            }
+        },
+        RunCommand::Job { command } => job(api, global, command).await,
+        RunCommand::Exec(_) => unreachable!("handled before API setup"),
+    }
+}
+
+fn read_arg_or_file(raw: &str) -> Result<String> {
+    if raw == "-" {
+        let mut buf = String::new();
+        std::io::stdin().lock().read_to_string(&mut buf)?;
+        Ok(buf)
+    } else if let Some(path) = raw.strip_prefix('@') {
+        std::fs::read_to_string(path).with_context(|| format!("reading {path}"))
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
+fn print_runs_table(val: &Value, fmt: OutputFormat) {
+    let mut t = Table::new(&["ID", "BRANCH", "STATUS", "COMMIT", "PRIORITY"]);
+    let items = val
+        .as_array()
+        .or_else(|| val.get("items").and_then(Value::as_array));
+    if let Some(arr) = items {
+        for r in arr {
+            let commit = r["commit"].as_str().unwrap_or("-");
+            let short = &commit[..commit.len().min(10)];
+            let prio = r["priority"].to_string();
+            t.row([
+                r["id"].as_str().unwrap_or("-"),
+                r["branch"].as_str().unwrap_or("-"),
+                r["status"].as_str().unwrap_or("-"),
+                short,
+                prio.as_str(),
+            ]);
         }
-    };
-    print_json(&value)?;
-    Ok(0)
+    }
+    t.print(fmt);
+}
+
+fn print_run_detail(val: &Value, fmt: OutputFormat) {
+    let run = &val["run"];
+    let commit = run["commit"].as_str().unwrap_or("-");
+    print_kv(
+        &[
+            ("Run", run["id"].as_str().unwrap_or("-").to_owned()),
+            ("Branch", run["branch"].as_str().unwrap_or("-").to_owned()),
+            ("Commit", commit[..commit.len().min(12)].to_owned()),
+            ("Status", run["status"].as_str().unwrap_or("-").to_owned()),
+            ("Priority", run["priority"].to_string()),
+        ],
+        fmt,
+    );
+    if let Some(jobs) = val.get("jobs").and_then(Value::as_array)
+        && !jobs.is_empty()
+    {
+        let mut t = Table::new(&["JOB_ID", "ATTR", "SYSTEM", "STATUS", "CACHE"]);
+        for j in jobs {
+            t.row([
+                j["id"].as_str().unwrap_or("-"),
+                j["attr"].as_str().unwrap_or("-"),
+                j["system"].as_str().unwrap_or("-"),
+                j["status"].as_str().unwrap_or("-"),
+                j["cache_status"].as_str().unwrap_or("-"),
+            ]);
+        }
+        t.print(fmt);
+    }
+}
+
+pub(crate) fn print_flake_inputs(val: &Value, fmt: OutputFormat) {
+    print_kv(
+        &[
+            ("Run", val["run_id"].as_str().unwrap_or("-").to_owned()),
+            ("Branch", val["branch"].as_str().unwrap_or("-").to_owned()),
+            ("Commit", val["commit"].as_str().unwrap_or("-").to_owned()),
+        ],
+        fmt,
+    );
+    if let Some(map) = val.get("inputs").and_then(Value::as_object)
+        && !map.is_empty()
+    {
+        let mut t = Table::new(&["INPUT", "REV", "TYPE"]);
+        for (name, info) in map {
+            let rev = info["rev"].as_str().unwrap_or("-");
+            t.row([
+                name.as_str(),
+                &rev[..rev.len().min(12)],
+                info["type"].as_str().unwrap_or("-"),
+            ]);
+        }
+        t.print(fmt);
+    }
+}
+
+pub(crate) fn print_provenance_table(val: &Value, fmt: OutputFormat) {
+    let mut t = Table::new(&["ID", "JOB_ID", "DIGEST", "KEY_ID"]);
+    if let Some(arr) = val.get("records").and_then(Value::as_array) {
+        for r in arr {
+            t.row([
+                r["id"].as_str().unwrap_or("-"),
+                r["job_id"].as_str().unwrap_or("-"),
+                r["subject_digest"].as_str().unwrap_or("-"),
+                r["signer_key_id"].as_str().unwrap_or("-"),
+            ]);
+        }
+    }
+    t.print(fmt);
 }
 
 async fn show(api: &Api, id: &str) -> Result<Value> {

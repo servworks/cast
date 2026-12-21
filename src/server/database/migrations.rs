@@ -50,6 +50,7 @@ impl MigratorTrait for Migrator {
             Box::new(GenericExec),
             Box::new(PlatformMaturity),
             Box::new(ProvenanceAndWebhooks),
+            Box::new(SshKeyParentJti),
         ]
     }
 }
@@ -421,6 +422,37 @@ impl MigrationTrait for ProvenanceAndWebhooks {
             manager
                 .drop_table(Table::drop().table(Alias::new(table)).to_owned())
                 .await?;
+        }
+        Ok(())
+    }
+}
+
+struct SshKeyParentJti;
+impl MigrationName for SshKeyParentJti {
+    fn name(&self) -> &str {
+        "m0029_ssh_key_parent_jti"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for SshKeyParentJti {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        for sql in [
+            "ALTER TABLE \"ssh_key\" ADD COLUMN \"parent_jti\" text",
+            "ALTER TABLE \"ssh_key\" ADD COLUMN \"expires_at\" bigint",
+        ] {
+            db.execute_unprepared(sql).await?;
+        }
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        for sql in [
+            "ALTER TABLE \"ssh_key\" DROP COLUMN \"expires_at\"",
+            "ALTER TABLE \"ssh_key\" DROP COLUMN \"parent_jti\"",
+        ] {
+            db.execute_unprepared(sql).await?;
         }
         Ok(())
     }

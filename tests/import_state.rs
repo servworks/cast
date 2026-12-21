@@ -379,7 +379,7 @@ async fn executable_dry_run_has_no_target_side_effects_and_apply_reports_conflic
     conflicting["team/http"]["poll_interval"] = json!(777);
     write_sources(&source, &conflicting, &builders)?;
     let failed = admin(&args).await?;
-    assert_eq!(failed.status.code(), Some(2));
+    assert_eq!(failed.status.code(), Some(1));
     assert!(failed.stdout.is_empty());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("conflicts"));
     let db = database::connect(&config.database.url).await?;

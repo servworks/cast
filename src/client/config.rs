@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 pub use oath::client::{ClientApp, ClientConfig as Config, ServerProfile as Server};
 
 pub const APP: ClientApp = ClientApp::new("cast", "CAST");
+pub const SSH_NAMESPACE: &str = "servworks-login:cast";
 
 pub fn default_path() -> Result<PathBuf> {
     APP.default_config_path()
@@ -13,7 +14,7 @@ pub fn ensure_transport(url: &url::Url, insecure: bool) -> Result<()> {
     oath::client::validate_server_url(url, insecure)
 }
 
-fn validate_url(url: &mut url::Url) -> Result<()> {
+pub fn validate_url(url: &mut url::Url) -> Result<()> {
     ensure!(
         matches!(url.scheme(), "http" | "https"),
         "server URL must use HTTP or HTTPS"
@@ -32,7 +33,7 @@ fn validate_url(url: &mut url::Url) -> Result<()> {
     Ok(())
 }
 
-fn validate_token(token: &str) -> Result<()> {
+pub fn validate_token(token: &str) -> Result<()> {
     ensure!(
         !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
         "token must be nonempty printable ASCII without whitespace"
@@ -49,9 +50,9 @@ pub fn new_server(mut url: url::Url, token: Option<String>, insecure_http: bool)
 }
 
 pub fn resolve_server(config: &Config, name: Option<&str>) -> Result<Server> {
-    let mut profile = config.selected(APP, name)?;
+    let (profile_name, mut profile) = config.selected_with_overrides(APP, name, None, None)?;
     validate_url(&mut profile.url)?;
-    let token = profile.resolved_token()?;
+    let token = profile.resolved_token_for(Some(APP), Some(&profile_name))?;
     if let Some(ref tok) = token {
         validate_token(tok)?;
     }
@@ -72,7 +73,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn credentials_roundtrip_atomically_with_private_permissions() -> Result<()> {
+    fn config_save_never_serializes_tokens_and_uses_private_permissions() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir()?;
         let path = root.path().join("config.toml");
@@ -87,10 +88,15 @@ mod tests {
         );
         config.default_server = Some("test".into());
         config.save(&path)?;
+        let raw = std::fs::read_to_string(&path)?;
+        assert!(
+            !raw.contains("secret"),
+            "client config must never persist tokens"
+        );
         let loaded = Config::load(&path)?;
         let selected = resolve_server(&loaded, None)?;
         assert_eq!(selected.url.as_str(), "https://example.org/cast/");
-        assert_eq!(selected.token.as_deref(), Some("secret"));
+        assert!(selected.token.is_none());
         assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
         Ok(())
     }
@@ -117,7 +123,6 @@ mod transport_tests {
         assert_eq!(read_token(&b"secret-token\n"[..])?, "secret-token");
         assert!(read_token(&b"\n"[..]).is_err());
 
-        // Stored non-loopback HTTP server requires explicit insecure_http = true on resolve.
         let mut cfg = Config {
             default_server: Some("plain".into()),
             ..Default::default()
@@ -129,6 +134,8 @@ mod transport_tests {
                 token: Some("tok".into()),
                 token_file: None,
                 issuer: None,
+                credential_helper: None,
+                credential_key: None,
                 insecure_http: false,
             },
         );

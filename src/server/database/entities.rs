@@ -114,6 +114,7 @@ entity!(worker_jobs, "worker_jobs", { slots: i32, probe: Option<Json> });
 entity!(ssh_key, "ssh_key", {
     subject: String, name: String, public_key: String, fingerprint: String,
     permissions_json: String, admin: bool, created_at: i64,
+    parent_jti: Option<String>, expires_at: Option<i64>,
 });
 entity!(cas_blob, "cas_blob", {
     size: i64, created_at: i64, last_used_at: i64,

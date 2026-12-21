@@ -24,7 +24,10 @@ let
     pname = "cast";
     version = "0.1.10";
     strictDeps = true;
-    nativeBuildInputs = [ pkgs.buildPackages.pkg-config ];
+    nativeBuildInputs = [
+      pkgs.buildPackages.pkg-config
+      pkgs.installShellFiles
+    ];
     nativeCheckInputs = [ pkgs.buildPackages.git ];
   } // extra;
   cargoArtifacts = craneLib.buildDepsOnly common;
@@ -32,6 +35,12 @@ in {
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
     doCheck = false;
+    postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
+      installShellCompletion --cmd cast \
+        --bash <($out/bin/cast system completions bash) \
+        --zsh <($out/bin/cast system completions zsh) \
+        --fish <($out/bin/cast system completions fish)
+    '';
     meta.mainProgram = "cast";
   });
 }

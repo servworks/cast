@@ -110,7 +110,9 @@ impl Fixture {
         command
             .args(args)
             .env("CAST_CONFIG", self.root.path().join("client.toml"))
-            .env_remove("XDG_CONFIG_HOME")
+            .env("XDG_CONFIG_HOME", self.root.path().join("xdg-config"))
+            .env("XDG_STATE_HOME", self.root.path().join("xdg-state"))
+            .env("XDG_RUNTIME_DIR", self.root.path().join("xdg-runtime"))
             .current_dir(self.root.path())
             .stdin(Stdio::null())
             .kill_on_drop(true);
@@ -134,7 +136,9 @@ impl Fixture {
     }
 
     async fn json(&self, args: &[&str]) -> Result<Value> {
-        Ok(serde_json::from_slice(&self.ok(args).await?)?)
+        let mut with_json = vec!["--json"];
+        with_json.extend_from_slice(args);
+        Ok(serde_json::from_slice(&self.ok(&with_json).await?)?)
     }
 
     async fn seed(&self, id: &str, status: &str, branch: &str) -> Result<Arc<LiveLog>> {
@@ -261,13 +265,13 @@ async fn attempt_history_observations_pagination_and_recovery_use_the_real_cli()
         .is_err()
     );
     let first = f
-        .json(&["job", "observations", &id, "--limit", "2"])
+        .json(&["run", "job", "observations", &id, "--limit", "2"])
         .await?;
     assert_eq!(first["next_after"], 2);
     assert_eq!(first["records"][1]["kind"], "execution");
     assert_eq!(first["records"][1]["endpoint"], endpoint);
     let last = f
-        .json(&["job", "observations", &id, "--after", "2"])
+        .json(&["run", "job", "observations", &id, "--after", "2"])
         .await?;
     assert_eq!(last["records"].as_array().unwrap().len(), 1);
     assert_eq!(last["records"][0]["authorized"], false);
@@ -275,7 +279,7 @@ async fn attempt_history_observations_pagination_and_recovery_use_the_real_cli()
     attempts::finish(&f.state, &id, &Err(anyhow::anyhow!("build cancelled"))).await?;
     let second = attempts::begin(&f.state, "provenance", "provenance", 2, true).await?;
     attempts::recover(&f.state).await?;
-    let rows = f.json(&["job", "attempts", "provenance"]).await?;
+    let rows = f.json(&["run", "job", "attempts", "provenance"]).await?;
     assert_eq!(rows.as_array().unwrap().len(), 2);
     assert!(
         rows.as_array()
@@ -291,9 +295,10 @@ async fn attempt_history_observations_pagination_and_recovery_use_the_real_cli()
             .iter()
             .any(|row| row["id"] == id && row["status"] == "cancelled")
     );
-    f.output(&["job", "observations", &id, "--limit", "1001"], 2)
+    f.output(&["run", "job", "observations", &id, "--limit", "1001"], 2)
         .await?;
-    f.output(&["job", "observations", "missing"], 2).await?;
+    f.output(&["run", "job", "observations", "missing"], 5)
+        .await?;
     job::Entity::delete_by_id("provenance")
         .exec(&f.state.db)
         .await?;
@@ -323,7 +328,17 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
             & 0o777,
         0o600
     );
-    assert_eq!(f.json(&["health"]).await?["status"], "ok");
+    // Zero secrets written in client.toml or under XDG_CONFIG_HOME; tokens stored in XDG_STATE_HOME.
+    let client_toml = std::fs::read_to_string(f.root.path().join("client.toml"))?;
+    assert!(!client_toml.contains("token ="));
+    assert!(!f.root.path().join("xdg-config").exists());
+    let state_tokens = f.root.path().join("xdg-state/oath/tokens.toml");
+    assert!(state_tokens.exists());
+    assert_eq!(
+        std::fs::metadata(&state_tokens)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(f.json(&["system", "health"]).await?["status"], "ok");
     f.ok(&[
         "repo",
         "add",
@@ -334,7 +349,7 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
         "30s",
     ])
     .await?;
-    assert_eq!(f.json(&["repo", "list"]).await?[0]["poll_interval"], 30);
+    assert_eq!(f.json(&["repo", "ls"]).await?[0]["poll_interval"], 30);
     assert_eq!(
         f.json(&["repo", "disable", "team/test"]).await?["enabled"],
         false
@@ -359,7 +374,7 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
     assert_eq!(updated["config"]["flake_dir"], "nix");
     assert_eq!(updated["config"]["trigger"]["mode"], "manual");
     let mut stdin_child = f
-        .command(&["repo", "settings", "team/test", "--set", "-"])
+        .command(&["--json", "repo", "settings", "team/test", "--set", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -391,7 +406,7 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
         "kvm,big-parallel",
     ])
     .await?;
-    let builder = &f.json(&["builder", "list"]).await?[0];
+    let builder = &f.json(&["builder", "ls"]).await?[0];
     assert_eq!(builder["jobs"], 7);
     assert_eq!(builder["enabled"], false);
     assert_eq!(builder["systems"].as_array().unwrap().len(), 2);
@@ -403,6 +418,7 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
         &[
             "builder",
             "probe",
+            "run",
             "remote",
             "--system",
             "x86_64-linux",
@@ -414,27 +430,37 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
     f.output(
         &[
             "builder",
-            "cancel-probe",
+            "probe",
+            "cancel",
             "remote",
             "--system",
             "x86_64-linux",
         ],
-        2,
+        5,
     )
     .await?;
     assert_eq!(
-        f.json(&["system", "list"]).await?.as_array().unwrap().len(),
+        f.json(&["builder", "system", "ls"])
+            .await?
+            .as_array()
+            .unwrap()
+            .len(),
         2
     );
-    f.ok(&["system", "set", "riscv64-linux", "remote"]).await?;
-    f.output(&["system", "set", "riscv64-linux", "missing"], 2)
+    f.ok(&["builder", "system", "set", "riscv64-linux", "remote"])
         .await?;
-    let check = f.output(&["builder", "check", "remote"], 1).await?;
+    f.output(&["builder", "system", "set", "riscv64-linux", "missing"], 5)
+        .await?;
+    let check = f
+        .output(&["--json", "builder", "check", "remote"], 1)
+        .await?;
     assert_eq!(
         serde_json::from_slice::<Value>(&check.stdout)?["reachable"],
         false
     );
-    let inspection = f.output(&["builder", "inspect", "remote"], 1).await?;
+    let inspection = f
+        .output(&["--json", "builder", "inspect", "remote"], 1)
+        .await?;
     let inspection: Value = serde_json::from_slice(&inspection.stdout)?;
     assert_eq!(inspection["inspection_status"], "unavailable");
     assert!(inspection["error"].as_str().unwrap().contains("SSH key"));
@@ -442,7 +468,7 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
         f.json(&["builder", "capabilities", "remote"]).await?,
         json!([])
     );
-    f.output(&["builder", "inspect", "missing"], 2).await?;
+    f.output(&["builder", "inspect", "missing"], 5).await?;
     f.output(
         &[
             "builder",
@@ -452,7 +478,7 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
             "localhost",
             "--enabled",
         ],
-        2,
+        1,
     )
     .await?;
     f.output(
@@ -465,7 +491,7 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
             "--jobs",
             "0",
         ],
-        2,
+        1,
     )
     .await?;
     let read = f
@@ -474,18 +500,25 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
             ..Default::default()
         })
         .await?;
-    f.ok(&["login", "reader", &f.address, &read, "--set-default"])
-        .await?;
-    f.output(&["builder", "capabilities", "remote"], 2).await?;
-    f.output(&["builder", "inspect", "remote"], 2).await?;
-    f.output(&["builder", "remove", "remote"], 2).await?;
-    f.output(&["repo", "remove", "team/test"], 2).await?;
-    f.ok(&["repo", "list", "--server", "fixture"]).await?;
-    f.ok(&["use", "fixture"]).await?;
-    f.ok(&["builder", "remove", "remote"]).await?;
-    assert_eq!(f.json(&["system", "list"]).await?, json!([]));
-    f.ok(&["repo", "remove", "team/test"]).await?;
-    assert_eq!(f.json(&["repo", "list"]).await?, json!([]));
+    f.ok(&[
+        "auth",
+        "login",
+        "reader",
+        &f.address,
+        &read,
+        "--set-default",
+    ])
+    .await?;
+    f.output(&["builder", "capabilities", "remote"], 4).await?;
+    f.output(&["builder", "inspect", "remote"], 4).await?;
+    f.output(&["builder", "rm", "remote"], 4).await?;
+    f.output(&["repo", "rm", "team/test"], 4).await?;
+    f.ok(&["repo", "ls", "--server", "fixture"]).await?;
+    f.ok(&["auth", "profile", "use", "fixture"]).await?;
+    f.ok(&["builder", "rm", "remote"]).await?;
+    assert_eq!(f.json(&["builder", "system", "ls"]).await?, json!([]));
+    f.ok(&["repo", "rm", "team/test"]).await?;
+    assert_eq!(f.json(&["repo", "ls"]).await?, json!([]));
     Ok(())
 }
 
@@ -524,10 +557,10 @@ async fn run_listing_matches_origin_and_encodes_branch_queries() -> Result<()> {
                 .success()
         );
     }
-    assert_eq!(f.json(&["run", "list"]).await?.as_array().unwrap().len(), 2);
+    assert_eq!(f.json(&["run", "ls"]).await?.as_array().unwrap().len(), 2);
     let show = f.json(&["run", "show", "first"]).await?;
     assert_eq!(f.json(&["run", "manifests", "first"]).await?, json!([]));
-    f.output(&["run", "manifests", "../repos"], 2).await?;
+    f.output(&["run", "manifests", "../repos"], 1).await?;
     assert_eq!(show["jobs"][0]["attr"], "checks.x86_64-linux.test");
     assert_eq!(show["jobs"][0]["cache_status"], "notBuilt");
     assert!(show["jobs"][0].get("started_at").is_some());
@@ -544,12 +577,12 @@ async fn run_listing_matches_origin_and_encodes_branch_queries() -> Result<()> {
             .await?
             .success()
     );
-    f.output(&["run", "list"], 2).await?;
-    f.ok(&["run", "list", "--all"]).await?;
-    f.ok(&["run", "list", "alias/project"]).await?;
-    f.output(&["run", "list", "alias/project", "--all"], 2)
+    f.output(&["run", "ls"], 1).await?;
+    f.ok(&["run", "ls", "--all"]).await?;
+    f.ok(&["run", "ls", "alias/project"]).await?;
+    f.output(&["run", "ls", "alias/project", "--all"], 2)
         .await?;
-    f.output(&["run", "show", "../repos"], 2).await?;
+    f.output(&["run", "show", "../repos"], 1).await?;
     f.output(&["run", "watch", "first", "--interval", "0s"], 2)
         .await?;
     let origin = tempfile::tempdir()?;
@@ -575,7 +608,7 @@ async fn run_listing_matches_origin_and_encodes_branch_queries() -> Result<()> {
     let nested = f.root.path().join("nested");
     std::fs::create_dir(&nested)?;
     let output = f
-        .command(&["run", "list"])
+        .command(&["--json", "run", "ls"])
         .current_dir(nested)
         .output()
         .await?;
@@ -594,7 +627,7 @@ async fn watch_reports_terminal_exit_codes_and_interrupt_does_not_cancel() -> Re
     let _live = f.seed("watch", "building", "main").await?;
     for (status, code) in [("succeeded", 0), ("failed", 1), ("cancelled", 3)] {
         f.status("watch", "building").await?;
-        let mut child = f.spawn(&["run", "watch", "watch", "--interval", "100ms"])?;
+        let mut child = f.spawn(&["--json", "run", "watch", "watch", "--interval", "100ms"])?;
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut bytes = Vec::new();
         tokio::time::timeout(
@@ -651,8 +684,8 @@ async fn watch_reports_terminal_exit_codes_and_interrupt_does_not_cancel() -> Re
         f.json(&["run", "restart", "watch"]).await?["status"],
         "queued"
     );
-    f.output(&["run", "restart", "watch"], 2).await?;
-    f.output(&["run", "watch", "missing"], 2).await?;
+    f.output(&["run", "restart", "watch"], 6).await?;
+    f.output(&["run", "watch", "missing"], 5).await?;
     Ok(())
 }
 
@@ -660,8 +693,8 @@ async fn watch_reports_terminal_exit_codes_and_interrupt_does_not_cancel() -> Re
 async fn logs_stream_raw_bytes_until_done_and_replay_retained_logs() -> Result<()> {
     let f = Fixture::new().await?;
     let live = f.seed("stream", "building", "main").await?;
-    assert_eq!(f.ok(&["log", "stream"]).await?, b"before\n");
-    let mut child = f.spawn(&["log", "stream", "--follow"])?;
+    assert_eq!(f.ok(&["run", "job", "log", "stream"]).await?, b"before\n");
+    let mut child = f.spawn(&["run", "job", "log", "stream", "--follow"])?;
     let mut stdout = child.stdout.take().unwrap();
     let mut prefix = [0; 7];
     tokio::time::timeout(Duration::from_secs(10), stdout.read_exact(&mut prefix)).await??;
@@ -675,15 +708,25 @@ async fn logs_stream_raw_bytes_until_done_and_replay_retained_logs() -> Result<(
     assert_eq!(suffix, b"\xe2\x82\xac\0\xff\n");
     assert_eq!(child.wait().await?.code(), Some(0));
     let expected = [prefix.as_slice(), suffix.as_slice()].concat();
-    assert_eq!(f.ok(&["log", "stream", "--follow"]).await?, expected);
-    assert_eq!(f.ok(&["log", "stream", "--eval"]).await?, expected);
+    assert_eq!(
+        f.ok(&["run", "job", "log", "stream", "--follow"]).await?,
+        expected
+    );
+    assert_eq!(
+        f.ok(&["run", "job", "log", "stream", "--eval"]).await?,
+        expected
+    );
     let truncated = f.seed("truncated", "failed", "main").await?;
     truncated.append(vec![b'x'; 4096]).await?;
     cast::server::logs::finish(&f.state, "truncated", &truncated).await?;
-    let stored = f.ok(&["log", "truncated"]).await?;
+    let stored = f.ok(&["run", "job", "log", "truncated"]).await?;
     assert!(stored.len() < 1200);
-    assert_eq!(f.ok(&["log", "truncated", "--follow"]).await?, stored);
-    f.output(&["log", "missing"], 2).await?;
+    assert_eq!(
+        f.ok(&["run", "job", "log", "truncated", "--follow"])
+            .await?,
+        stored
+    );
+    f.output(&["run", "job", "log", "missing"], 5).await?;
     Ok(())
 }
 
@@ -724,25 +767,40 @@ async fn redirects_broken_streams_unknown_states_and_invalid_config_fail_closed(
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    f.ok(&["login", "bad", &url, "fixture-token", "--set-default"])
+    f.ok(&[
+        "auth",
+        "login",
+        "bad",
+        &url,
+        "fixture-token",
+        "--set-default",
+    ])
+    .await?;
+    f.output(&["system", "health"], 1).await?;
+    let output = f
+        .output(&["run", "job", "log", "broken", "--follow"], 1)
         .await?;
-    f.output(&["health"], 2).await?;
-    let output = f.output(&["log", "broken", "--follow"], 2).await?;
     assert!(String::from_utf8_lossy(&output.stderr).contains("before completion"));
     server.abort();
-    f.ok(&["use", "fixture"]).await?;
+    f.ok(&["auth", "profile", "use", "fixture"]).await?;
     let _live = f.seed("unknown", "unexpected", "main").await?;
-    f.output(&["run", "watch", "unknown"], 2).await?;
-    f.output(&["login", "bad", "https://user:secret@example.org"], 2)
-        .await?;
-    f.output(&["login", "bad", "https://example.org", "bad\ntoken"], 2)
-        .await?;
-    f.output(&["use", "missing"], 2).await?;
+    f.output(&["run", "watch", "unknown"], 1).await?;
+    f.output(
+        &["auth", "login", "bad", "https://user:secret@example.org"],
+        1,
+    )
+    .await?;
+    f.output(
+        &["auth", "login", "bad", "https://example.org", "bad\ntoken"],
+        1,
+    )
+    .await?;
+    f.output(&["auth", "profile", "use", "missing"], 1).await?;
     std::fs::write(
         f.root.path().join("client.toml"),
         "default_server = 'bad'\n[servers.bad]\nurl = 'ftp://example.org/'",
     )?;
-    f.output(&["health"], 2).await?;
+    f.output(&["system", "health"], 1).await?;
     assert!(repo::Entity::find().all(&f.state.db).await?.len() == 1);
     Ok(())
 }
@@ -767,19 +825,23 @@ async fn job_artifacts_list_and_download_to_a_file_or_stdout() -> Result<()> {
         archive.parent().unwrap().join("index.json"),
         r#"[{"name":"dist","size":16}]"#,
     )?;
-    let listed: serde_json::Value =
-        serde_json::from_slice(&f.ok(&["artifact", "list", "packaged"]).await?)?;
+    let listed = f
+        .json(&["run", "job", "artifact", "ls", "packaged"])
+        .await?;
     assert_eq!(
         listed,
         serde_json::json!([{"name": "dist", "size": 16, "files": 0}])
     );
     assert_eq!(
-        f.ok(&["artifact", "get", "packaged", "dist"]).await?,
+        f.ok(&["run", "job", "artifact", "get", "packaged", "dist"])
+            .await?,
         b"\0archive-bytes\xff"
     );
     let target = tempfile::tempdir()?;
     let path = target.path().join("out.tar");
     f.ok(&[
+        "run",
+        "job",
         "artifact",
         "get",
         "packaged",
@@ -789,9 +851,10 @@ async fn job_artifacts_list_and_download_to_a_file_or_stdout() -> Result<()> {
     ])
     .await?;
     assert_eq!(std::fs::read(&path)?, b"\0archive-bytes\xff");
-    f.output(&["artifact", "get", "packaged", "other"], 2)
+    f.output(&["run", "job", "artifact", "get", "packaged", "other"], 5)
         .await?;
-    f.output(&["artifact", "list", "missing"], 2).await?;
+    f.output(&["run", "job", "artifact", "ls", "missing"], 5)
+        .await?;
     Ok(())
 }
 
@@ -799,11 +862,20 @@ async fn job_artifacts_list_and_download_to_a_file_or_stdout() -> Result<()> {
 async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> Result<()> {
     let f = Fixture::new().await?;
 
-    // whoami works with stored token
+    // whoami works with stored token (both hidden shortcut and `auth whoami`)
     let who = f.json(&["whoami"]).await?;
     assert_eq!(who["sub"], "cli-test");
     assert_eq!(who["admin"], true);
     assert_eq!(who["service"], "cast");
+    assert!(who["jti"].as_str().is_some());
+    assert!(who["exp"].as_u64().is_some());
+    assert!(who["groups"].is_array());
+    let auth_who = f.json(&["auth", "whoami"]).await?;
+    assert_eq!(auth_who["sub"], "cli-test");
+
+    // Human table/KV output by default (non-JSON)
+    let human_who = String::from_utf8(f.ok(&["auth", "whoami"]).await?)?;
+    assert!(human_who.contains("Subject:") && human_who.contains("cli-test"));
 
     // Generate Ed25519 SSH key, register via CLI, list, login --ssh, and revoke
     let key_path = f.root.path().join("cli_ed25519");
@@ -817,14 +889,25 @@ async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> 
             .success()
     );
     let added = f
-        .json(&["ssh-key", "add", "dev", pub_path.to_str().unwrap()])
+        .json(&[
+            "auth",
+            "ssh-key",
+            "add",
+            "dev",
+            pub_path.to_str().unwrap(),
+            "--repo",
+            "team/*:read,trigger",
+        ])
         .await?;
     let key_id = added["id"].as_str().unwrap().to_owned();
-    let listed = f.json(&["ssh-key", "list"]).await?;
+    assert!(added["parent_jti"].as_str().is_some());
+    assert!(added["expires_at"].as_i64().is_some());
+    let listed = f.json(&["auth", "ssh-key", "ls"]).await?;
     assert_eq!(listed["ssh_keys"].as_array().unwrap().len(), 1);
     assert_eq!(listed["ssh_keys"][0]["id"], key_id);
 
     f.ok(&[
+        "auth",
         "login",
         "ssh-profile",
         &f.address,
@@ -846,7 +929,7 @@ async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> 
         })
         .await?;
     let out = f
-        .command(&["whoami"])
+        .command(&["--json", "whoami"])
         .env("CAST_CONFIG", f.root.path().join("nonexistent.toml"))
         .env("CAST_URL", &f.address)
         .env("CAST_TOKEN", &one_shot_token)
@@ -873,7 +956,7 @@ async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> 
         ),
     )?;
     let tf_out = f
-        .command(&["whoami"])
+        .command(&["--json", "whoami"])
         .env("CAST_CONFIG", &tf_cfg)
         .output()
         .await?;
@@ -885,10 +968,13 @@ async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> 
     let tf_who: Value = serde_json::from_slice(&tf_out.stdout)?;
     assert_eq!(tf_who["sub"], "cli-test");
 
-    f.ok(&["ssh-key", "revoke", &key_id]).await?;
-    assert_eq!(f.json(&["ssh-key", "list"]).await?, json!({"ssh_keys": []}));
+    f.ok(&["auth", "ssh-key", "rm", &key_id]).await?;
+    assert_eq!(
+        f.json(&["auth", "ssh-key", "ls"]).await?,
+        json!({"ssh_keys": []})
+    );
 
-    // admin token keygen (no server config needed) + create + list + revoke tombstone
+    // admin token keygen + create + ls + revoke tombstone (both human and --json)
     let hs512_key = f.root.path().join("admin-hs512");
     let mldsa_key = f.root.path().join("admin-mldsa65");
     f.ok(&[
@@ -905,16 +991,18 @@ async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> 
         cast::server::token::parse_hs512_secret(&std::fs::read(&hs512_key)?)?.len(),
         64
     );
-    f.ok(&[
-        "admin",
-        "token",
-        "keygen",
-        "--alg",
-        "mldsa65",
-        "--out",
-        mldsa_key.to_str().unwrap(),
-    ])
-    .await?;
+    let mldsa_json = f
+        .json(&[
+            "admin",
+            "token",
+            "keygen",
+            "--alg",
+            "mldsa65",
+            "--out",
+            mldsa_key.to_str().unwrap(),
+        ])
+        .await?;
+    assert_eq!(mldsa_json["alg"], "ML-DSA-65");
     use fips204::traits::SerDes;
     let (derived_pk, _) = cast::server::token::parse_mldsa65_secret(&std::fs::read(&mldsa_key)?)?;
     let loaded_pk = cast::server::token::parse_mldsa65_pubkey(&std::fs::read(
@@ -935,6 +1023,7 @@ async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> 
             mldsa_key.display(),
         ),
     )?;
+    // Human mode returns raw token (required by systemd cast-ui-token.service!)
     let minted = String::from_utf8(
         f.ok(&[
             "admin",
@@ -951,17 +1040,25 @@ async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> 
         .await?,
     )?;
     assert_eq!(minted.trim().split('.').count(), 3);
-    let list_out = String::from_utf8(
-        f.ok(&[
+    // --json mode returns structured JSON
+    let minted_json = f
+        .json(&[
             "admin",
             "-f",
             server_toml.to_str().unwrap(),
-            "token",
-            "list",
+            "make-token",
+            "--sub",
+            "compat-bot",
+            "--read",
+            "team/*",
         ])
-        .await?,
-    )?;
-    assert!(list_out.contains("alice"));
+        .await?;
+    assert_eq!(minted_json["subject"], "compat-bot");
+    assert_eq!(minted_json["token"].as_str().unwrap().split('.').count(), 3);
+    let list_json = f
+        .json(&["admin", "-f", server_toml.to_str().unwrap(), "token", "ls"])
+        .await?;
+    assert!(list_json["tokens"].as_array().unwrap().len() >= 2);
     let revoke_out = String::from_utf8(
         f.ok(&[
             "admin",
@@ -985,5 +1082,11 @@ async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> 
         .await?,
     )?;
     assert!(list_after.contains("external-jti-1234") && list_after.contains("tombstone"));
+    // Step probe works via both hidden root `step` and `serve step`
+    let step_probe: Value = serde_json::from_slice(&f.ok(&["step", "--probe"]).await?)?;
+    assert!(step_probe["system"].as_str().is_some());
+    let serve_step_probe: Value =
+        serde_json::from_slice(&f.ok(&["serve", "step", "--probe"]).await?)?;
+    assert_eq!(serve_step_probe["system"], step_probe["system"]);
     Ok(())
 }

@@ -14,7 +14,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use oath::token::{
-    REVOCATION_SIGNATURE_HEADER, RevocationWebhookPayload, TokenExchangeResponse, WhoamiResponse,
+    REVOCATION_SIGNATURE_HEADER, RevocationWebhookPayload, TokenExchangeResponse, unix_now,
     verify_revocation_webhook,
 };
 use sea_orm::{
@@ -141,16 +141,19 @@ async fn logout(
     Ok(response)
 }
 
-async fn whoami(identity: Identity) -> Result<Json<WhoamiResponse>, ApiError> {
+async fn whoami(identity: Identity) -> Result<Json<Value>, ApiError> {
     if !identity.signed_in() {
         return Err(ApiError::Unauthorized);
     }
-    Ok(Json(WhoamiResponse {
-        sub: identity.sub,
-        admin: identity.admin,
-        auth_method: identity.auth_method.to_owned(),
-        service: "cast".into(),
-    }))
+    Ok(Json(json!({
+        "sub": identity.sub,
+        "admin": identity.admin,
+        "auth_method": identity.auth_method,
+        "service": "cast",
+        "jti": identity.claims.as_ref().map(|c| c.jti.as_str()),
+        "exp": identity.claims.as_ref().map(|c| c.exp),
+        "groups": identity.groups,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -329,8 +332,12 @@ struct AddSshKeyRequest {
     public_key: String,
     #[serde(default)]
     admin: Option<bool>,
-    #[serde(default)]
+    #[serde(default, alias = "claims")]
     permissions: Option<Access>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    expires_at: Option<i64>,
 }
 
 fn permission_subset(requested: &Permissions, granted: &Permissions) -> bool {
@@ -350,15 +357,17 @@ fn access_within_caller(requested: &Access, caller_admin: bool, caller: &Access)
     if requested.exec && !caller.exec {
         return false;
     }
-    requested.repos.iter().all(|(pattern, req_perm)| {
-        caller
-            .repos
-            .get(pattern)
-            .is_some_and(|granted| permission_subset(req_perm, granted))
-            || caller
-                .repos
-                .get("*/*")
-                .is_some_and(|granted| permission_subset(req_perm, granted))
+    requested.repos.iter().all(|(req_pat, req_perm)| {
+        let mut merged = Permissions::default();
+        for (pat, granted) in &caller.repos {
+            let covers = pat == req_pat
+                || (pat == "*/*" && req_pat.matches('/').count() == 1)
+                || oath::claims::pattern_covered_by(pat, req_pat, true);
+            if covers {
+                merged.merge_or(granted);
+            }
+        }
+        permission_subset(req_perm, &merged)
     })
 }
 
@@ -369,9 +378,6 @@ async fn add_ssh_key(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if !identity.signed_in() {
         return Err(ApiError::Unauthorized);
-    }
-    if identity.claims.is_some() && !identity.allows(None, Permission::Admin) {
-        return Err(ApiError::Forbidden);
     }
     let name = input.name.trim();
     if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
@@ -411,6 +417,40 @@ async fn add_ssh_key(
         }
     };
 
+    let now_secs = unix_now();
+    let requested_exp: Option<i64> = if let Some(ttl) = input.ttl_secs {
+        if ttl == 0 {
+            return Err(ApiError::BadRequest("ttl_secs must be positive".into()));
+        }
+        Some(
+            i64::try_from(now_secs.saturating_add(ttl))
+                .map_err(|_| ApiError::BadRequest("expiry overflow".into()))?,
+        )
+    } else if let Some(exp) = input.expires_at {
+        if exp <= now_secs as i64 {
+            return Err(ApiError::BadRequest(
+                "expires_at must be in the future".into(),
+            ));
+        }
+        Some(exp)
+    } else {
+        None
+    };
+
+    let (parent_jti, expires_at) = match &identity.claims {
+        Some(claims) => {
+            let parent = (!claims.jti.is_empty()).then(|| claims.jti.clone());
+            let caller_exp = i64::try_from(claims.exp)
+                .map_err(|_| ApiError::BadRequest("caller expiry overflow".into()))?;
+            let capped = match requested_exp {
+                Some(req) => Some(req.min(caller_exp)),
+                None => Some(caller_exp),
+            };
+            (parent, capped)
+        }
+        None => (None, requested_exp),
+    };
+
     let id = uuid::Uuid::new_v4().to_string();
     let permissions_json =
         serde_json::to_string(&key_access).map_err(|error| ApiError::Internal(error.into()))?;
@@ -423,6 +463,8 @@ async fn add_ssh_key(
         permissions_json: Set(permissions_json),
         admin: Set(key_admin),
         created_at: Set(database::now()),
+        parent_jti: Set(parent_jti.clone()),
+        expires_at: Set(expires_at),
     }
     .insert(&state.db)
     .await?;
@@ -434,6 +476,9 @@ async fn add_ssh_key(
             "name": name,
             "fingerprint": fingerprint,
             "subject": identity.sub,
+            "admin": key_admin,
+            "parent_jti": parent_jti,
+            "expires_at": expires_at,
         })),
     ))
 }
@@ -478,6 +523,8 @@ async fn list_ssh_keys(
                 "public_key": row.public_key,
                 "fingerprint": row.fingerprint,
                 "admin": row.admin,
+                "parent_jti": row.parent_jti,
+                "expires_at": row.expires_at,
                 "created_at": row.created_at,
             })
         })
@@ -605,8 +652,20 @@ async fn ssh_verify(
     {
         return Err(ApiError::Unauthorized);
     }
+    if let Some(exp) = row.expires_at
+        && (exp <= 0 || unix_now() >= exp as u64)
+    {
+        return Err(ApiError::Unauthorized);
+    }
+    if let Some(ref parent_jti) = row.parent_jti
+        && let Some(parent) = token::Entity::find_by_id(parent_jti).one(&state.db).await?
+        && (parent.revoked || (parent.expiry > 0 && unix_now() >= parent.expiry as u64))
+    {
+        return Err(ApiError::Unauthorized);
+    }
     let access: Access = serde_json::from_str(&row.permissions_json)
         .map_err(|error| ApiError::Internal(error.into()))?;
+    let max_exp = row.expires_at.and_then(|e| u64::try_from(e).ok());
     mint_login_token(
         &state,
         row.subject,
@@ -614,7 +673,7 @@ async fn ssh_verify(
         access,
         "ssh-login",
         SSH_LOGIN_TOKEN_VALIDITY,
-        None,
+        max_exp,
     )
     .await
 }

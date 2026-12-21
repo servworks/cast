@@ -1,10 +1,11 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use oath::{cli::GlobalArgs, client::HttpApiError};
 use reqwest::{Method, Response};
 use serde_json::Value;
 
-use crate::client::config::Server;
+use crate::client::config::{self, APP, Server};
 
 pub struct Api {
     client: reqwest::Client,
@@ -13,8 +14,8 @@ pub struct Api {
 
 impl Api {
     pub fn new(server: &Server) -> Result<Self> {
-        crate::client::config::ensure_transport(&server.url, server.insecure_http)?;
-        let resolved = crate::client::config::new_server(
+        config::ensure_transport(&server.url, server.insecure_http)?;
+        let resolved = config::new_server(
             server.url.clone(),
             server.resolved_token()?,
             server.insecure_http,
@@ -26,6 +27,25 @@ impl Api {
                 .read_timeout(Duration::from_secs(60))
                 .build()?,
             server: resolved,
+        })
+    }
+
+    pub async fn from_global(global: &GlobalArgs) -> Result<Self> {
+        let (name, mut prof, _) = global.load_selected(APP)?;
+        config::ensure_transport(&prof.url, prof.insecure_http)?;
+        config::validate_url(&mut prof.url)?;
+        let token = prof.resolved_token_async(APP, &name, "cast").await?;
+        if let Some(ref tok) = token {
+            config::validate_token(tok)?;
+        }
+        prof.token = token;
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(60))
+                .build()?,
+            server: prof,
         })
     }
 
@@ -56,10 +76,11 @@ impl Api {
         let status = response.status();
         if !status.is_success() {
             let body = bounded(response, 16 * 1024).await?;
-            anyhow::bail!(
-                "server returned {status}: {}",
-                String::from_utf8_lossy(&body)
-            );
+            return Err(HttpApiError::from_response(
+                status,
+                String::from_utf8_lossy(&body).into_owned(),
+            )
+            .into());
         }
         Ok(response)
     }
@@ -103,10 +124,11 @@ impl Api {
         let status = response.status();
         if !status.is_success() {
             let body = bounded(response, 16 * 1024).await?;
-            anyhow::bail!(
-                "server returned {status}: {}",
-                String::from_utf8_lossy(&body)
-            );
+            return Err(HttpApiError::from_response(
+                status,
+                String::from_utf8_lossy(&body).into_owned(),
+            )
+            .into());
         }
         let body = bounded(response, 16 * 1024 * 1024).await?;
         if body.is_empty() {

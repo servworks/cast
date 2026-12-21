@@ -911,18 +911,18 @@ async fn phase4_queues_analytics_metrics_tokens_gc_and_webhooks() -> Result<()> 
 async fn phase5_cli_help_and_live_subcommands_parity() -> Result<()> {
     let bin = env!("CARGO_BIN_EXE_cast");
 
-    // 1. Help smoke checks across all command groups.
+    // 1. Help smoke checks across all 9 top-level command groups.
     for args in [
         vec!["--help"],
+        vec!["serve", "--help"],
+        vec!["admin", "--help"],
+        vec!["auth", "--help"],
         vec!["repo", "--help"],
         vec!["run", "--help"],
-        vec!["job", "--help"],
         vec!["builder", "--help"],
-        vec!["webhook", "--help"],
-        vec!["token", "--help"],
-        vec!["pub", "--help"],
-        vec!["pin", "--help"],
-        vec!["api", "--help"],
+        vec!["publish", "--help"],
+        vec!["config", "--help"],
+        vec!["system", "--help"],
     ] {
         let out = Command::new(bin)
             .args(&args)
@@ -937,8 +937,12 @@ async fn phase5_cli_help_and_live_subcommands_parity() -> Result<()> {
         );
     }
 
-    // 2. Live CLI parity tests against a real HTTP server.
-    let (root, state, _) = setup_app(false, true).await?;
+    // 2. Live CLI parity tests against a real HTTP server (with secrets key configured for config cred/secret).
+    let (root, mut state, _) = setup_app(false, true).await?;
+    let sec_key_path = root.path().join("secrets.key");
+    std::fs::write(&sec_key_path, hex::encode([9u8; 32]))?;
+    Arc::make_mut(&mut state.config).secrets.key_file = Some(sec_key_path);
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = format!("http://{}", listener.local_addr()?);
     let app = api::router(state.clone());
@@ -953,15 +957,23 @@ async fn phase5_cli_help_and_live_subcommands_parity() -> Result<()> {
 
     let admin_tok = issue_token(&state, "*/*", admin_perms()).await?;
     let cfg_path = root.path().join("client.toml");
+    let xdg_cfg = root.path().join("xdg-config");
+    let xdg_state = root.path().join("xdg-state");
+    let xdg_rt = root.path().join("xdg-runtime");
 
     let run_cli = |args: &[&str]| {
         let cfg_path = cfg_path.clone();
+        let xdg_cfg = xdg_cfg.clone();
+        let xdg_state = xdg_state.clone();
+        let xdg_rt = xdg_rt.clone();
         let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         async move {
             let out = Command::new(bin)
                 .args(&args)
                 .env("CAST_CONFIG", &cfg_path)
-                .env_remove("XDG_CONFIG_HOME")
+                .env("XDG_CONFIG_HOME", &xdg_cfg)
+                .env("XDG_STATE_HOME", &xdg_state)
+                .env("XDG_RUNTIME_DIR", &xdg_rt)
                 .stdin(Stdio::null())
                 .output()
                 .await?;
@@ -975,18 +987,28 @@ async fn phase5_cli_help_and_live_subcommands_parity() -> Result<()> {
         }
     };
 
-    run_cli(&["login", "local", &addr, &admin_tok]).await?;
+    run_cli(&["auth", "login", "local", &addr, &admin_tok]).await?;
+    assert!(!xdg_cfg.exists(), "must never write under XDG_CONFIG_HOME");
+    assert!(!std::fs::read_to_string(&cfg_path)?.contains(&admin_tok));
 
-    // api schema
-    let schema: Value = serde_json::from_slice(&run_cli(&["api", "schema"]).await?)?;
+    // system schema
+    let schema: Value = serde_json::from_slice(&run_cli(&["system", "schema"]).await?)?;
     assert_eq!(schema["openapi"], "3.1.0");
+    assert!(schema["paths"].get("/api/v1/tokens/{jti}/rotate").is_some());
+    assert!(
+        schema["paths"]
+            .get("/api/v1/publications/{id}/override")
+            .is_some()
+    );
 
-    // repo add + show + edit + refs + flake-inputs + outputs + schedules + caches clear
+    // repo add + show + edit + refs + flake-inputs + outputs + schedule ls (--all and per-repo) + caches clear
     run_cli(&["repo", "add", "https://git.example/acme/demo.git"]).await?;
-    let shown: Value = serde_json::from_slice(&run_cli(&["repo", "show", "acme/demo"]).await?)?;
+    let shown: Value =
+        serde_json::from_slice(&run_cli(&["--json", "repo", "show", "acme/demo"]).await?)?;
     assert_eq!(shown["name"], "demo");
     let edited: Value = serde_json::from_slice(
         &run_cli(&[
+            "--json",
             "repo",
             "edit",
             "acme/demo",
@@ -1006,22 +1028,29 @@ async fn phase5_cli_help_and_live_subcommands_parity() -> Result<()> {
     assert_eq!(edited["default_priority"], 5);
     assert_eq!(edited["poll_interval"], 120);
 
-    let refs: Value = serde_json::from_slice(&run_cli(&["repo", "refs", "acme/demo"]).await?)?;
+    let refs: Value =
+        serde_json::from_slice(&run_cli(&["--json", "repo", "refs", "acme/demo"]).await?)?;
     assert!(refs["items"].is_array());
     let fi: Value =
-        serde_json::from_slice(&run_cli(&["repo", "flake-inputs", "acme/demo"]).await?)?;
+        serde_json::from_slice(&run_cli(&["--json", "repo", "flake-inputs", "acme/demo"]).await?)?;
     assert!(fi.get("inputs").is_some());
-    let outs: Value = serde_json::from_slice(&run_cli(&["repo", "outputs", "acme/demo"]).await?)?;
+    let outs: Value =
+        serde_json::from_slice(&run_cli(&["--json", "repo", "outputs", "acme/demo"]).await?)?;
     assert!(outs["items"].is_array());
-    let scheds: Value =
-        serde_json::from_slice(&run_cli(&["repo", "schedules", "acme/demo"]).await?)?;
+    let scheds: Value = serde_json::from_slice(
+        &run_cli(&["--json", "repo", "schedule", "ls", "acme/demo"]).await?,
+    )?;
     assert!(scheds["items"].is_array());
+    let all_scheds: Value =
+        serde_json::from_slice(&run_cli(&["--json", "repo", "schedule", "ls", "--all"]).await?)?;
+    assert!(all_scheds["items"].is_array());
     run_cli(&["repo", "caches", "acme/demo", "packages"]).await?;
-    let cleared: Value =
-        serde_json::from_slice(&run_cli(&["repo", "caches", "acme/demo", "clear"]).await?)?;
+    let cleared: Value = serde_json::from_slice(
+        &run_cli(&["--json", "repo", "caches", "acme/demo", "clear"]).await?,
+    )?;
     assert_eq!(cleared["default"], true);
 
-    // builder add + show + edit + drain + undrain + policy (GET & PUT) + system rm
+    // builder add + show + edit + drain + undrain + policy (GET & PUT) + builder system rm
     run_cli(&[
         "builder",
         "add",
@@ -1033,95 +1062,45 @@ async fn phase5_cli_help_and_live_subcommands_parity() -> Result<()> {
     ])
     .await?;
     let b_show: Value =
-        serde_json::from_slice(&run_cli(&["builder", "show", "cli-worker"]).await?)?;
+        serde_json::from_slice(&run_cli(&["--json", "builder", "show", "cli-worker"]).await?)?;
     assert_eq!(b_show["name"], "cli-worker");
-    let b_edit: Value =
-        serde_json::from_slice(&run_cli(&["builder", "edit", "cli-worker", "--jobs", "8"]).await?)?;
+    let b_edit: Value = serde_json::from_slice(
+        &run_cli(&["--json", "builder", "edit", "cli-worker", "--jobs", "8"]).await?,
+    )?;
     assert_eq!(b_edit["jobs"], 8);
     let b_drain: Value =
-        serde_json::from_slice(&run_cli(&["builder", "drain", "cli-worker"]).await?)?;
+        serde_json::from_slice(&run_cli(&["--json", "builder", "drain", "cli-worker"]).await?)?;
     assert_eq!(b_drain["draining"], true);
     let b_undrain: Value =
-        serde_json::from_slice(&run_cli(&["builder", "undrain", "cli-worker"]).await?)?;
+        serde_json::from_slice(&run_cli(&["--json", "builder", "undrain", "cli-worker"]).await?)?;
     assert_eq!(b_undrain["draining"], false);
     let pol_get: Value =
-        serde_json::from_slice(&run_cli(&["builder", "policy", "cli-worker"]).await?)?;
+        serde_json::from_slice(&run_cli(&["--json", "builder", "policy", "cli-worker"]).await?)?;
     assert_eq!(pol_get["trusted"], false);
     run_cli(&["builder", "policy", "cli-worker", "--trusted"]).await?;
     let pol_after: Value =
-        serde_json::from_slice(&run_cli(&["builder", "policy", "cli-worker"]).await?)?;
+        serde_json::from_slice(&run_cli(&["--json", "builder", "policy", "cli-worker"]).await?)?;
     assert_eq!(pol_after["trusted"], true);
-    run_cli(&["system", "rm", "x86_64-linux"]).await?;
+    run_cli(&["builder", "system", "rm", "x86_64-linux"]).await?;
 
-    // queue, analytics, feed, gc, pub, pin
-    let q: Value = serde_json::from_slice(&run_cli(&["queue", "--json"]).await?)?;
+    // system queue, analytics, feed, gc
+    let q: Value = serde_json::from_slice(&run_cli(&["--json", "system", "queue"]).await?)?;
     assert!(q["builders"].is_array());
-    let an: Value = serde_json::from_slice(&run_cli(&["analytics", "--days", "7"]).await?)?;
+    let an: Value =
+        serde_json::from_slice(&run_cli(&["--json", "system", "analytics", "--days", "7"]).await?)?;
     assert_eq!(an["window_days"], 7);
-    let fd: Value =
-        serde_json::from_slice(&run_cli(&["feed", "--after", "0", "--limit", "10"]).await?)?;
+    let fd: Value = serde_json::from_slice(
+        &run_cli(&["--json", "system", "feed", "--after", "0", "--limit", "10"]).await?,
+    )?;
     assert!(fd["events"].is_array());
-    let gc: Value = serde_json::from_slice(&run_cli(&["gc", "--dry-run"]).await?)?;
+    let gc: Value =
+        serde_json::from_slice(&run_cli(&["--json", "system", "gc", "--dry-run"]).await?)?;
     assert_eq!(gc["dry_run"], true);
-    let pubs: Value = serde_json::from_slice(&run_cli(&["pub", "list"]).await?)?;
-    assert!(pubs["items"].is_array());
 
-    // pin list + release by name
+    // publish queue ls + cancel + cancel-failed + rm
     let repo_row = database::find_repo(&state.db, "acme", "demo")
         .await?
         .unwrap();
-    let pin_key = "a".repeat(64);
-    pin_owner::ActiveModel {
-        id: Set(pin_key.clone()),
-        repo_id: Set(repo_row.id.clone()),
-        endpoint: Set("http://bank.local/".into()),
-        name: Set("prod-pin".into()),
-        claimed_at: Set(database::now()),
-    }
-    .insert(&state.db)
-    .await?;
-    let pins: Value = serde_json::from_slice(&run_cli(&["pin", "list"]).await?)?;
-    assert_eq!(pins.as_array().unwrap().len(), 1);
-    run_cli(&["pin", "release", "prod-pin"]).await?;
-
-    // token create + list + revoke via CLI
-    let tok: Value = serde_json::from_slice(
-        &run_cli(&["token", "create", "--sub", "cli-user", "--read", "acme/*"]).await?,
-    )?;
-    let tok_jti = tok["jti"].as_str().unwrap().to_owned();
-    let tok_list: Value = serde_json::from_slice(&run_cli(&["token", "list"]).await?)?;
-    assert!(
-        tok_list["tokens"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["jti"] == tok_jti)
-    );
-    run_cli(&["token", "revoke", &tok_jti]).await?;
-
-    // webhook add + list + edit + rm via CLI
-    let wh: Value = serde_json::from_slice(
-        &run_cli(&[
-            "webhook",
-            "add",
-            "https://hooks.example.com/cast",
-            "--format",
-            "discord",
-            "--event",
-            "run.failed",
-        ])
-        .await?,
-    )?;
-    let wh_id = wh["id"].as_str().unwrap().to_owned();
-    let wh_list: Value = serde_json::from_slice(&run_cli(&["webhook", "list"]).await?)?;
-    assert_eq!(wh_list["total"], 1);
-    let wh_edit: Value = serde_json::from_slice(
-        &run_cli(&["webhook", "edit", &wh_id, "--enabled", "false"]).await?,
-    )?;
-    assert_eq!(wh_edit["enabled"], false);
-    run_cli(&["webhook", "rm", &wh_id]).await?;
-
-    // Seed two runs + job + log for run compare, priority, cancel-all, delete, job show/cancel/provenance, log flags.
     let now = database::now();
     for (rid, status) in [("r-1", "succeeded"), ("r-2", "building")] {
         run::ActiveModel {
@@ -1176,34 +1155,252 @@ async fn phase5_cli_help_and_live_subcommands_parity() -> Result<()> {
     }
     .insert(&state.db)
     .await?;
+    for (pid, st) in [
+        ("pub-c1", "failed"),
+        ("pub-c2", "failed"),
+        ("pub-rm", "queued"),
+    ] {
+        publish_queue::ActiveModel {
+            id: Set(pid.into()),
+            job_id: Set("j-cli-1".into()),
+            target_cache: Set("packages".into()),
+            pin_name: Set(None),
+            attempts: Set(1),
+            last_error: Set((st == "failed").then_some("err".into())),
+            next_attempt_at: Set(now),
+            status: Set(st.into()),
+        }
+        .insert(&state.db)
+        .await?;
+    }
+    let pubs: Value =
+        serde_json::from_slice(&run_cli(&["--json", "publish", "queue", "ls"]).await?)?;
+    assert_eq!(pubs["total"], 3);
+    let cancelled_one: Value = serde_json::from_slice(
+        &run_cli(&["--json", "publish", "queue", "cancel", "pub-c1"]).await?,
+    )?;
+    assert_eq!(cancelled_one["status"], "cancelled");
+    let cancelled_failed: Value =
+        serde_json::from_slice(&run_cli(&["--json", "publish", "queue", "cancel-failed"]).await?)?;
+    assert_eq!(cancelled_failed["cancelled"], 1);
+    let removed_pub: Value =
+        serde_json::from_slice(&run_cli(&["--json", "publish", "queue", "rm", "pub-rm"]).await?)?;
+    assert_eq!(removed_pub["status"], "cancelled");
 
-    let cmp: Value = serde_json::from_slice(&run_cli(&["run", "compare", "r-1", "r-2"]).await?)?;
+    // publish pin ls + release by name
+    let pin_key = "a".repeat(64);
+    pin_owner::ActiveModel {
+        id: Set(pin_key.clone()),
+        repo_id: Set(repo_row.id.clone()),
+        endpoint: Set("http://bank.local/".into()),
+        name: Set("prod-pin".into()),
+        claimed_at: Set(database::now()),
+    }
+    .insert(&state.db)
+    .await?;
+    let pins: Value = serde_json::from_slice(&run_cli(&["--json", "publish", "pin", "ls"]).await?)?;
+    assert_eq!(pins.as_array().unwrap().len(), 1);
+    run_cli(&["publish", "pin", "release", "prod-pin"]).await?;
+
+    // auth token create + ls + show + rotate + revoke via CLI
+    let tok: Value = serde_json::from_slice(
+        &run_cli(&[
+            "--json", "auth", "token", "create", "--sub", "cli-user", "--read", "acme/*",
+        ])
+        .await?,
+    )?;
+    let tok_jti = tok["jti"].as_str().unwrap().to_owned();
+    let tok_list: Value =
+        serde_json::from_slice(&run_cli(&["--json", "auth", "token", "ls"]).await?)?;
+    assert!(
+        tok_list["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["jti"] == tok_jti)
+    );
+    let tok_show: Value =
+        serde_json::from_slice(&run_cli(&["--json", "auth", "token", "show", &tok_jti]).await?)?;
+    assert_eq!(tok_show["jti"], tok_jti);
+    assert_eq!(tok_show["subject"], "cli-user");
+    let rotated: Value = serde_json::from_slice(
+        &run_cli(&["--json", "auth", "token", "rotate", &tok_jti, "--ttl", "1h"]).await?,
+    )?;
+    assert_eq!(rotated["replaced_jti"], tok_jti);
+    let rotated_jti = rotated["jti"].as_str().unwrap().to_owned();
+    assert_ne!(rotated_jti, tok_jti);
+    let old_after: Value =
+        serde_json::from_slice(&run_cli(&["--json", "auth", "token", "show", &tok_jti]).await?)?;
+    assert_eq!(old_after["revoked"], true);
+    run_cli(&["auth", "token", "revoke", &rotated_jti]).await?;
+
+    // config cred set + ls + show + rm
+    let cred_set: Value = serde_json::from_slice(
+        &run_cli(&[
+            "--json",
+            "config",
+            "cred",
+            "set",
+            "bank-token",
+            "--value",
+            "super-secret-bank-tok",
+        ])
+        .await?,
+    )?;
+    assert_eq!(cred_set["name"], "bank-token");
+    assert_eq!(cred_set["configured"], true);
+    let cred_ls: Value =
+        serde_json::from_slice(&run_cli(&["--json", "config", "cred", "ls"]).await?)?;
+    assert_eq!(cred_ls.as_array().unwrap().len(), 1);
+    let cred_show: Value = serde_json::from_slice(
+        &run_cli(&["--json", "config", "cred", "show", "bank-token"]).await?,
+    )?;
+    assert_eq!(cred_show["configured"], true);
+    run_cli(&["config", "cred", "rm", "bank-token"]).await?;
+
+    // config secret set (via stdin) + ls + edit + rotate-key + rm
+    let mut set_sec = Command::new(bin)
+        .args([
+            "--json",
+            "config",
+            "secret",
+            "set",
+            "DEPLOY_KEY",
+            "--ref",
+            "main",
+            "--description",
+            "initial",
+        ])
+        .env("CAST_CONFIG", &cfg_path)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        use tokio::io::AsyncWriteExt;
+        set_sec
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"secret-val-123\n")
+            .await?;
+    }
+    let set_sec_out = set_sec.wait_with_output().await?;
+    assert!(
+        set_sec_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_sec_out.stderr)
+    );
+    let sec_edit: Value = serde_json::from_slice(
+        &run_cli(&[
+            "--json",
+            "config",
+            "secret",
+            "edit",
+            "DEPLOY_KEY",
+            "--env",
+            "prod",
+            "--description",
+            "updated",
+        ])
+        .await?,
+    )?;
+    assert_eq!(sec_edit["environment"], "prod");
+    assert_eq!(sec_edit["description"], "updated");
+    let sec_rot: Value =
+        serde_json::from_slice(&run_cli(&["--json", "config", "secret", "rotate-key"]).await?)?;
+    assert!(sec_rot.get("rotated").is_some());
+    run_cli(&["config", "secret", "rm", "DEPLOY_KEY"]).await?;
+
+    // config webhook add + ls + show + edit + rm via CLI
+    let wh: Value = serde_json::from_slice(
+        &run_cli(&[
+            "--json",
+            "config",
+            "webhook",
+            "add",
+            "https://hooks.example.com/cast",
+            "--payload-format",
+            "discord",
+            "--event",
+            "run.failed",
+        ])
+        .await?,
+    )?;
+    let wh_id = wh["id"].as_str().unwrap().to_owned();
+    let wh_list: Value =
+        serde_json::from_slice(&run_cli(&["--json", "config", "webhook", "ls"]).await?)?;
+    assert_eq!(wh_list["total"], 1);
+    let wh_show: Value =
+        serde_json::from_slice(&run_cli(&["--json", "config", "webhook", "show", &wh_id]).await?)?;
+    assert_eq!(wh_show["id"], wh_id);
+    let wh_edit: Value = serde_json::from_slice(
+        &run_cli(&[
+            "--json",
+            "config",
+            "webhook",
+            "edit",
+            &wh_id,
+            "--enabled",
+            "false",
+        ])
+        .await?,
+    )?;
+    assert_eq!(wh_edit["enabled"], false);
+    run_cli(&["config", "webhook", "rm", &wh_id]).await?;
+
+    // run compare, priority, flake-inputs, provenance show, job show/provenance/log/cancel, cancel-all, rm
+    let cmp: Value =
+        serde_json::from_slice(&run_cli(&["--json", "run", "compare", "r-1", "r-2"]).await?)?;
     assert!(cmp.get("summary").is_some());
-    let prio: Value = serde_json::from_slice(&run_cli(&["run", "priority", "r-2", "10"]).await?)?;
+    let prio: Value =
+        serde_json::from_slice(&run_cli(&["--json", "run", "priority", "r-2", "10"]).await?)?;
     assert_eq!(prio["priority"], 10);
-    let jshow: Value = serde_json::from_slice(&run_cli(&["job", "show", "j-cli-1"]).await?)?;
+    let rfi: Value =
+        serde_json::from_slice(&run_cli(&["--json", "run", "flake-inputs", "r-1"]).await?)?;
+    assert_eq!(rfi["run_id"], "r-1");
+    let jshow: Value =
+        serde_json::from_slice(&run_cli(&["--json", "run", "job", "show", "j-cli-1"]).await?)?;
     assert_eq!(jshow["id"], "j-cli-1");
-    let jprov: Value = serde_json::from_slice(&run_cli(&["job", "provenance", "j-cli-1"]).await?)?;
+    let jprov: Value = serde_json::from_slice(
+        &run_cli(&["--json", "run", "job", "provenance", "j-cli-1"]).await?,
+    )?;
     assert_eq!(jprov["count"], 0);
-    let rprov: Value = serde_json::from_slice(&run_cli(&["run", "provenance", "r-1"]).await?)?;
+    let rprov: Value =
+        serde_json::from_slice(&run_cli(&["--json", "run", "provenance", "show", "r-1"]).await?)?;
     assert_eq!(rprov["count"], 0);
 
-    // log --tail / --grep / --download
-    let tail_out = String::from_utf8(run_cli(&["log", "j-cli-1", "--tail", "1"]).await?)?;
+    // run job log --tail / --grep / --download
+    let tail_out =
+        String::from_utf8(run_cli(&["run", "job", "log", "j-cli-1", "--tail", "1"]).await?)?;
     assert_eq!(tail_out.trim(), "line three omega");
-    let grep_json: Value =
-        serde_json::from_slice(&run_cli(&["log", "j-cli-1", "--grep", "needle"]).await?)?;
+    let grep_json: Value = serde_json::from_slice(
+        &run_cli(&["run", "job", "log", "j-cli-1", "--grep", "needle"]).await?,
+    )?;
     assert_eq!(grep_json["total_matches"], 1);
     let dl_path = root.path().join("downloaded.log");
-    run_cli(&["log", "j-cli-1", "--download", dl_path.to_str().unwrap()]).await?;
+    run_cli(&[
+        "run",
+        "job",
+        "log",
+        "j-cli-1",
+        "--download",
+        dl_path.to_str().unwrap(),
+    ])
+    .await?;
     assert!(std::fs::read_to_string(&dl_path)?.contains("line two needle"));
 
-    let jcancel: Value = serde_json::from_slice(&run_cli(&["job", "cancel", "j-cli-1"]).await?)?;
+    let jcancel: Value =
+        serde_json::from_slice(&run_cli(&["--json", "run", "job", "cancel", "j-cli-1"]).await?)?;
     assert_eq!(jcancel["cancel_requested"], true);
-    let call: Value =
-        serde_json::from_slice(&run_cli(&["run", "cancel-all", "--repo", "acme/demo"]).await?)?;
+    let call: Value = serde_json::from_slice(
+        &run_cli(&["--json", "run", "cancel-all", "--repo", "acme/demo"]).await?,
+    )?;
     assert!(call["cancelled"].as_u64().is_some());
-    run_cli(&["run", "delete", "r-1"]).await?;
+    run_cli(&["run", "rm", "r-1"]).await?;
 
     server.abort();
     Ok(())

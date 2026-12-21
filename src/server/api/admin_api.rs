@@ -7,7 +7,7 @@ use axum::{
     body::Bytes,
     extract::{Path, State},
     http::StatusCode,
-    routing::{delete, get, post},
+    routing::{get, post},
 };
 use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, QueryOrder, Set};
 use serde::Deserialize;
@@ -27,7 +27,8 @@ const DEFAULT_TOKEN_VALIDITY_SECS: u64 = 30 * 86400;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/tokens", get(list_tokens).post(create_token))
-        .route("/api/v1/tokens/{jti}", delete(revoke_token))
+        .route("/api/v1/tokens/{jti}", get(get_token).delete(revoke_token))
+        .route("/api/v1/tokens/{jti}/rotate", post(rotate_token))
         .route("/api/v1/gc", post(run_gc))
 }
 
@@ -198,6 +199,156 @@ async fn create_token(
         Json(json!({
             "token": encoded,
             "jti": claims.jti,
+            "subject": claims.sub,
+            "name": token_name,
+            "alg": used_alg.as_str(),
+            "admin": claims.admin,
+            "scopes": scopes,
+            "expires_at": claims.exp,
+            "issued_by": issued_by,
+            "created_at": created_at,
+        })),
+    ))
+}
+
+fn token_row_json(row: token::Model) -> Value {
+    json!({
+        "jti": row.id,
+        "subject": row.subject,
+        "name": row.name,
+        "scopes": row.scopes,
+        "expires_at": row.expiry,
+        "revoked": row.revoked,
+        "issued_by": row.issued_by,
+        "created_at": Value::Null,
+    })
+}
+
+async fn get_token(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(jti): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &identity).await?;
+    let jti = jti.trim();
+    if jti.is_empty() || jti.len() > 256 || jti.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest("invalid token jti".into()));
+    }
+    let row = token::Entity::find_by_id(jti)
+        .one(&state.reader)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(token_row_json(row)))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotateTokenRequest {
+    #[serde(default)]
+    validity_secs: Option<u64>,
+    #[serde(default)]
+    validity: Option<String>,
+    #[serde(default)]
+    alg: Option<String>,
+    #[serde(default)]
+    admin: Option<bool>,
+}
+
+async fn rotate_token(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(jti): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    require_admin(&state, &identity).await?;
+    let key = state
+        .token_key
+        .as_ref()
+        .ok_or_else(|| ApiError::BadRequest("no token signing key configured on server".into()))?;
+    let jti = jti.trim().to_owned();
+    if jti.is_empty() || jti.len() > 256 || jti.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest("invalid token jti".into()));
+    }
+    let existing = token::Entity::find_by_id(&jti)
+        .one(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if existing.revoked {
+        return Err(ApiError::Conflict);
+    }
+
+    let trimmed: Vec<u8> = body
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .collect();
+    let req: RotateTokenRequest = if trimmed.is_empty() || trimmed == b"null" {
+        RotateTokenRequest::default()
+    } else {
+        serde_json::from_slice(&trimmed)
+            .map_err(|e| ApiError::BadRequest(format!("invalid rotate body: {e}")))?
+    };
+
+    let now_secs = oath::token::unix_now();
+    let validity = if let Some(secs) = req.validity_secs {
+        Duration::from_secs(secs)
+    } else if let Some(raw) = &req.validity {
+        humantime::parse_duration(raw)
+            .map_err(|e| ApiError::BadRequest(format!("invalid validity duration: {e}")))?
+    } else if existing.expiry > now_secs as i64 {
+        Duration::from_secs((existing.expiry as u64).saturating_sub(now_secs))
+    } else {
+        Duration::from_secs(DEFAULT_TOKEN_VALIDITY_SECS)
+    };
+    if validity.is_zero() {
+        return Err(ApiError::BadRequest("validity must be positive".into()));
+    }
+
+    let access: Access = serde_json::from_value(existing.scopes.clone()).unwrap_or_default();
+    let is_admin = req
+        .admin
+        .unwrap_or_else(|| access.repos.get("*/*").is_some_and(|p| p.admin));
+    let alg = req
+        .alg
+        .as_deref()
+        .map(str::parse::<TokenAlg>)
+        .transpose()
+        .map_err(|e| ApiError::BadRequest(format!("invalid signing algorithm: {e:#}")))?;
+
+    let subject = existing.subject.clone();
+    let token_name = existing.name.clone();
+    let (encoded, claims, used_alg) = key
+        .issue_with_options(subject.clone(), validity, is_admin, access, alg, None)
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+
+    let scopes = serde_json::to_value(&claims.access).map_err(|e| ApiError::Internal(e.into()))?;
+    let expires_at = i64::try_from(claims.exp)
+        .map_err(|_| ApiError::BadRequest("token expiry overflow".into()))?;
+    let issued_by = format!("api:{}", identity.sub);
+    let created_at = database::now();
+
+    let mut old_active = existing.into_active_model();
+    old_active.revoked = Set(true);
+    old_active.update(&state.db).await?;
+
+    token::ActiveModel {
+        id: Set(claims.jti.clone()),
+        name: Set(token_name.clone()),
+        subject: Set(claims.sub.clone()),
+        scopes: Set(scopes.clone()),
+        expiry: Set(expires_at),
+        issued_by: Set(issued_by.clone()),
+        revoked: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "token": encoded,
+            "jti": claims.jti,
+            "replaced_jti": jti,
             "subject": claims.sub,
             "name": token_name,
             "alg": used_alg.as_str(),

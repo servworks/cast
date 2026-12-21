@@ -69,7 +69,7 @@ cast.job {{ name = "second", needs = {{ "first" }}, run = "echo second-ran" }}
     let output = run(
         root.path(),
         cast,
-        &["exec", "read", "--event", "tag", "--tag", "v1.2.3"],
+        &["run", "exec", "read", "--event", "tag", "--tag", "v1.2.3"],
     )?;
     assert!(output.contains("[cast: discovering recipe all"), "{output}");
     assert!(output.contains("read-discovered"), "{output}");
@@ -77,12 +77,12 @@ cast.job {{ name = "second", needs = {{ "first" }}, run = "echo second-ran" }}
         output.contains("\"tag\":\"v1.2.3\""),
         "the emit is printed: {output}"
     );
-    let output = run(root.path(), cast, &["exec", "second"])?;
+    let output = run(root.path(), cast, &["run", "exec", "second"])?;
     assert!(
         output.contains("first-ran") && output.contains("second-ran"),
         "{output}"
     );
-    let output = run(root.path(), cast, &["exec", "second", "--only"])?;
+    let output = run(root.path(), cast, &["run", "exec", "second", "--only"])?;
     assert!(
         !output.contains("first-ran") && output.contains("second-ran"),
         "{output}"

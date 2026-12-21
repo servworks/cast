@@ -735,7 +735,7 @@ fn cli_exec_list_json_on_non_git_project() -> Result<()> {
     let ws = make_sample_workspace()?;
     let output = Command::new(env!("CARGO_BIN_EXE_cast"))
         .current_dir(ws.path())
-        .args(["exec", "--list", "--json"])
+        .args(["run", "exec", "--list", "--json"])
         .output()?;
     assert!(
         output.status.success(),
@@ -764,7 +764,7 @@ fn cli_exec_list_json_on_non_git_project() -> Result<()> {
 
     let human = Command::new(env!("CARGO_BIN_EXE_cast"))
         .current_dir(ws.path())
-        .args(["exec", "--list"])
+        .args(["run", "exec", "--list"])
         .output()?;
     assert!(human.status.success());
     let stdout = String::from_utf8_lossy(&human.stdout);

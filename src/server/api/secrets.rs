@@ -14,6 +14,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/secrets", get(list_global))
         .route(
+            "/api/v1/secrets/rotate-key",
+            axum::routing::post(rotate_key),
+        )
+        .route(
             "/api/v1/secrets/{secret}",
             put(set_global).patch(patch_global).delete(delete_global),
         )
@@ -124,6 +128,17 @@ async fn list_global(
     Ok(Json(json!(
         crate::server::secrets::list(&state, None).await?
     )))
+}
+
+async fn rotate_key(
+    State(state): State<AppState>,
+    identity: Identity,
+) -> Result<Json<Value>, ApiError> {
+    global(&state, &identity).await?;
+    let rotated = crate::server::secrets::rotate_all_secrets(&state)
+        .await
+        .map_err(bad)?;
+    Ok(Json(json!({ "rotated": rotated })))
 }
 
 async fn set_global(

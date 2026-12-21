@@ -35,6 +35,7 @@ pub struct Claims {
     pub aud: Audience,
     pub jti: String,
     pub admin: bool,
+    pub groups: Vec<String>,
     pub access: Access,
 }
 
@@ -97,6 +98,8 @@ struct RawClaims {
     sub: Option<String>,
     aud: Option<Audience>,
     jti: Option<String>,
+    #[serde(default)]
+    groups: Vec<String>,
     #[serde(rename = "https://jwt.servworks.dev/v1")]
     servworks: Option<ServworksClaims>,
     #[serde(rename = "https://jwt.cast.dev/v1")]
@@ -397,6 +400,7 @@ impl TokenKey {
             aud,
             jti: uuid::Uuid::new_v4().to_string(),
             admin,
+            groups: Vec::new(),
             access,
         };
         let encoded = self.sign_claims(&claims, alg)?;
@@ -477,7 +481,17 @@ impl TokenKey {
             );
         }
 
+        let mut groups = raw.groups;
         let (admin, access) = if let Some(sw) = raw.servworks {
+            if groups.is_empty()
+                && let Some(arr) = sw.extra.get("groups").and_then(serde_json::Value::as_array)
+            {
+                groups = arr
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect();
+            }
             (sw.admin, sw.cast.unwrap_or_default())
         } else if let Some(legacy) = raw.legacy_cast {
             (false, legacy)
@@ -494,6 +508,7 @@ impl TokenKey {
             aud,
             jti: verified.jti,
             admin,
+            groups,
             access,
         })
     }

@@ -1,234 +1,149 @@
 use std::{path::PathBuf, time::Duration};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use clap_complete::Shell;
+use oath::cli::{AuthLoginArgs, AuthLogoutArgs, AuthProfileCommand, GlobalArgs};
+
+use crate::{
+    client::step::StepArgs,
+    server::{admin::AdminCommand, serve::Mode},
+};
 
 #[derive(Parser)]
-#[command(version, about = "Build Nix flakes with cast")]
-pub struct Args {
-    #[arg(long, env = "CAST_CONFIG", global = true)]
-    pub config: Option<PathBuf>,
-    #[arg(long, global = true)]
-    pub server: Option<String>,
-    #[arg(long, global = true, help = "Emit machine-readable JSON output")]
-    pub json: bool,
+#[command(
+    name = "cast",
+    version,
+    about = "Remote Nix build server, CI/CD engine, and Bank publisher CLI",
+    propagate_version = true
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+
     #[command(subcommand)]
     pub command: Command,
 }
 
+#[derive(Args)]
+pub struct ServeArgs {
+    #[arg(long, value_enum, default_value = "monolithic")]
+    pub mode: Mode,
+
+    #[command(subcommand)]
+    pub command: Option<ServeCommand>,
+}
+
 #[derive(Subcommand)]
+pub enum ServeCommand {
+    /// Run the cast build controller daemon (default)
+    Controller {
+        #[arg(long, value_enum, default_value = "monolithic")]
+        mode: Mode,
+    },
+    /// Connect Gitea and GitHub to cast through triggers and the event feed
+    Forge,
+    /// Run the CI step worker protocol over stdio or probe worker capabilities
+    #[command(hide = true)]
+    Step(StepArgs),
+}
+
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
-    Login {
-        name: String,
-        url: url::Url,
-        #[arg(
-            conflicts_with_all = ["web", "ssh"],
-            help = "Token, or - to read it from stdin; CAST_TOKEN is used when omitted. A literal token is visible in shell history and process listings"
-        )]
-        token: Option<String>,
-        #[arg(
-            long,
-            conflicts_with = "ssh",
-            help = "Sign in via browser redirect flow"
-        )]
-        web: bool,
-        #[arg(
-            long,
-            conflicts_with = "web",
-            help = "Sign in using a registered SSH key"
-        )]
-        ssh: bool,
-        #[arg(
-            long,
-            requires = "ssh",
-            help = "Path to SSH private key identity for --ssh"
-        )]
-        identity: Option<PathBuf>,
-        #[arg(long, help = "Allow plain HTTP to a host other than loopback")]
-        insecure_http: bool,
-        #[arg(long, help = "Set this server as the default server")]
-        set_default: bool,
-        #[arg(long, help = "Issuer URL for the shared oath CLI session cache")]
-        issuer: Option<String>,
-    },
-    Use {
-        name: String,
-    },
-    #[command(about = "Show the authenticated identity on the selected server")]
-    Whoami,
-    #[command(about = "Manage registered SSH keys for --ssh login")]
-    SshKey {
+    /// Run cast controller, forge, or step daemons
+    Serve(ServeArgs),
+    /// Server-side administration utilities (local DB, keys, GC, secrets)
+    Admin {
         #[command(subcommand)]
-        command: SshKeyCommand,
+        command: AdminCommand,
     },
+    /// Authentication, profiles, SSH keys, API tokens, and secret migration
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
+    /// Manage repositories, refs, flake inputs, outputs, triggers, and schedules
     Repo {
         #[command(subcommand)]
         command: RepoCommand,
     },
+    /// Inspect and control runs, jobs, logs, artifacts, provenance, and ad-hoc exec
     Run {
         #[command(subcommand)]
         command: RunCommand,
     },
-    Job {
-        #[command(subcommand)]
-        command: JobCommand,
-    },
-    #[command(about = "List or download a CI job's artifacts")]
-    Artifact {
-        #[command(subcommand)]
-        command: ArtifactCommand,
-    },
-    Log {
-        id: String,
-        #[arg(long)]
-        follow: bool,
-        #[arg(long, help = "Read an evaluation log by run ID instead of a job log")]
-        eval: bool,
-        #[arg(long, help = "Return only the last N lines")]
-        tail: Option<usize>,
-        #[arg(long, help = "Return only the first N lines")]
-        head: Option<usize>,
-        #[arg(long, help = "Search lines matching this substring")]
-        grep: Option<String>,
-        #[arg(long, help = "Prefix each line with its UTC timestamp when available")]
-        timestamps: bool,
-        #[arg(long, help = "Download the log directly to this file path")]
-        download: Option<PathBuf>,
-    },
+    /// Manage remote builders, probes, policies, and system mappings
     Builder {
         #[command(subcommand)]
         command: BuilderCommand,
     },
-    #[command(about = "Run jobs or recipes from .cast.lua locally or remotely on a Cast server")]
-    Exec {
-        #[arg(help = "Job or recipe names to execute (omit with --list)")]
-        targets: Vec<String>,
-        #[arg(long, help = "List all jobs and recipes declared in .cast.lua")]
-        list: bool,
-        #[arg(
-            long,
-            help = "Execute remotely on the configured Cast server (or set CAST_REMOTE=1)"
-        )]
-        remote: bool,
-        #[arg(
-            long,
-            conflicts_with = "remote",
-            help = "Force local execution even if CAST_REMOTE=1"
-        )]
-        local: bool,
-        #[arg(
-            long,
-            help = "Registered OWNER/NAME repo hint for read-only fallback cache seeding"
-        )]
-        repo: Option<String>,
-        #[arg(
-            long,
-            help = "Target system override for remote execution (e.g. aarch64-linux)"
-        )]
-        system: Option<String>,
-        #[arg(
-            long,
-            help = "Atomically extract produced artifacts into this directory (e.g. '.')"
-        )]
-        extract: Option<PathBuf>,
-        #[arg(long, help = "Extract artifacts into DIR/<job>/<artifact>/")]
-        out: Option<PathBuf>,
-        #[arg(
-            long,
-            help = "Write Nix recipe output symlink/path for remote recipe builds"
-        )]
-        out_link: Option<PathBuf>,
-        #[arg(long, help = "Bypass remote content-addressed Action Cache")]
-        no_cache: bool,
-        #[arg(long, help = "Watch workspace inputs and re-run on changes")]
-        watch: bool,
-        #[arg(long, default_value = "push")]
-        event: String,
-        #[arg(long)]
-        tag: Option<String>,
-        #[arg(long = "input", value_parser = input_pair, help = "NAME=VALUE for cast.input; repeatable")]
-        inputs: Vec<(String, String)>,
-        #[arg(long = "secret", value_parser = input_pair, help = "NAME=VALUE or NAME=@FILE; repeatable")]
-        secrets: Vec<(String, String)>,
-        #[arg(long, help = "Run only the requested target(s), skipping needs")]
-        only: bool,
-        #[arg(long, help = "Run without the bubblewrap sandbox (local mode only)")]
-        no_sandbox: bool,
-    },
-    #[command(about = "Manage job secrets; values are read from stdin and never shown again")]
-    Secret {
+    /// Manage publication queue entries and claimed deployment pins
+    #[command(alias = "pub", alias = "publication")]
+    Publish {
         #[command(subcommand)]
-        command: SecretCommand,
+        command: PublishCommand,
     },
+    /// Manage secrets, daemon credentials, and outbound webhooks
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Inspect queues, event feed, analytics, GC, health, schema, and shell completions
     System {
         #[command(subcommand)]
         command: SystemCommand,
     },
-    #[command(
-        about = "Inspect and retry publication queue entries",
-        alias = "publication"
-    )]
-    Pub {
+    #[command(hide = true)]
+    Login(AuthLoginArgs),
+    #[command(hide = true)]
+    Logout(AuthLogoutArgs),
+    #[command(hide = true)]
+    Whoami,
+    #[command(name = "gen-completions", hide = true)]
+    GenCompletions { shell: Shell },
+    #[command(hide = true)]
+    Forge,
+    #[command(hide = true)]
+    Step(StepArgs),
+}
+
+#[derive(Subcommand)]
+pub enum AuthCommand {
+    /// Sign in to a Cast server and save a profile
+    Login(AuthLoginArgs),
+    /// Remove stored credentials for a profile
+    Logout(AuthLogoutArgs),
+    /// Show the authenticated identity on the selected server
+    Whoami,
+    /// Show active profile, credential store, and reachability status
+    Status,
+    /// Manage configured server profiles
+    Profile {
         #[command(subcommand)]
-        command: PubCommand,
+        command: AuthProfileCommand,
     },
-    #[command(about = "Inspect, release, or transfer claimed deployment pins")]
-    Pin {
+    /// Manage registered SSH keys for --ssh login
+    SshKey {
         #[command(subcommand)]
-        command: PinCommand,
+        command: SshKeyCommand,
     },
-    #[command(about = "Inspect live eval, build, and publish queues plus builder capacity")]
-    Queue,
-    #[command(about = "Poll the CI event feed")]
-    Feed {
-        #[arg(long, help = "Return events strictly after this sequence number")]
-        after: Option<i64>,
-        #[arg(long, help = "Maximum number of events to return")]
-        limit: Option<u64>,
-        #[arg(long, help = "Long-poll duration such as 10s")]
-        wait: Option<String>,
-    },
-    #[command(about = "Manage API tokens remotely via HTTP (admin)")]
+    /// Manage API tokens remotely via HTTP (admin)
     Token {
         #[command(subcommand)]
         command: TokenCommand,
     },
-    #[command(about = "Manage outbound webhooks and delivery logs")]
-    Webhook {
-        #[command(subcommand)]
-        command: WebhookCommand,
-    },
-    #[command(about = "Show build analytics, cache hit rates, and flaky job reports")]
-    Analytics {
-        #[arg(help = "Optional OWNER/NAME repository scope; omits for global overview")]
-        repo: Option<String>,
-        #[arg(
-            long,
-            default_value_t = 30,
-            help = "Analytics lookback window in days (1-365)"
-        )]
-        days: u64,
-    },
-    #[command(about = "Trigger or preview retention garbage collection via HTTP (admin)")]
-    Gc {
-        #[arg(long, help = "Preview counts without deleting anything")]
-        dry_run: bool,
-    },
-    #[command(about = "Inspect Cast HTTP API metadata")]
-    Api {
-        #[command(subcommand)]
-        command: ApiCommand,
-    },
-    Health,
-}
-
-#[derive(Subcommand)]
-pub enum ApiCommand {
-    #[command(about = "Fetch the OpenAPI 3.1 JSON schema from the server")]
-    Schema,
+    /// Migrate legacy plaintext tokens out of ~/.config into XDG state storage
+    MigrateSecrets,
 }
 
 #[derive(Subcommand)]
 pub enum SshKeyCommand {
+    #[command(alias = "list")]
+    Ls {
+        #[arg(long, help = "Filter registered SSH keys by subject (admin)")]
+        subject: Option<String>,
+    },
+    #[command(alias = "create", alias = "new")]
     Add {
         name: String,
         #[arg(help = "Path to OpenSSH public key file, or - to read from stdin")]
@@ -238,32 +153,115 @@ pub enum SshKeyCommand {
             help = "Grant server administrator privileges to tokens minted by this key"
         )]
         admin: bool,
-        #[arg(long, help = "JSON CastAccess permissions object for this key")]
-        permissions: Option<String>,
+        #[arg(
+            long = "claims-json",
+            alias = "permissions",
+            help = "JSON CastAccess permissions object for this key"
+        )]
+        claims_json: Option<String>,
+        #[arg(
+            long = "repo",
+            help = "Scope key to OWNER/NAME[:read,trigger,control,register,exec,admin]; repeatable"
+        )]
+        repos: Vec<String>,
+        #[arg(long, help = "Grant ad-hoc remote exec permission")]
+        allow_exec: bool,
+        #[arg(long, value_parser = humantime::parse_duration, help = "Optional key lifetime (e.g. 24h, 30d)")]
+        ttl: Option<Duration>,
     },
-    List {
-        #[arg(long, help = "Filter registered SSH keys by subject (admin)")]
-        subject: Option<String>,
-    },
-    Revoke {
-        id: String,
-    },
+    #[command(alias = "revoke", alias = "delete", alias = "remove")]
+    Rm { id: String },
 }
 
 #[derive(Subcommand)]
-pub enum RepoScheduleAction {
-    #[command(about = "Pause a repository cron schedule")]
-    Pause { name: String },
-    #[command(about = "Resume a paused repository cron schedule")]
-    Resume { name: String },
-    #[command(about = "Manually fire a repository cron schedule")]
-    Fire { name: String },
+#[allow(clippy::large_enum_variant)]
+pub enum TokenCommand {
+    /// List registered API tokens
+    #[command(alias = "list")]
+    Ls,
+    /// Show metadata for a registered API token
+    #[command(alias = "get", alias = "info")]
+    Show { jti: String },
+    /// Mint and register a new API token
+    #[command(alias = "add", alias = "new")]
+    Create {
+        #[arg(long)]
+        sub: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, alias = "ttl", default_value = "30d", value_parser = humantime::parse_duration)]
+        validity: Duration,
+        #[arg(long)]
+        read: Vec<String>,
+        #[arg(long)]
+        trigger: Vec<String>,
+        #[arg(long)]
+        control: Vec<String>,
+        #[arg(long)]
+        register: Vec<String>,
+        #[arg(long)]
+        exec: Vec<String>,
+        #[arg(long)]
+        allow_exec: bool,
+        #[arg(long)]
+        admin: Vec<String>,
+        #[arg(long)]
+        server_admin: bool,
+        #[arg(long)]
+        alg: Option<String>,
+    },
+    /// Rotate a token by minting a replacement and revoking the old JTI
+    Rotate {
+        jti: String,
+        #[arg(long, alias = "ttl", value_parser = humantime::parse_duration)]
+        validity: Option<Duration>,
+        #[arg(long)]
+        alg: Option<String>,
+        #[arg(long)]
+        admin: Option<bool>,
+    },
+    /// Revoke a token by its JTI
+    #[command(alias = "rm", alias = "delete", alias = "remove")]
+    Revoke { jti: String },
+}
+
+#[derive(Subcommand)]
+pub enum RepoScheduleCommand {
+    /// List repository or global cron schedules
+    #[command(alias = "list")]
+    Ls {
+        repo: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "repo",
+            help = "List schedules across all visible repositories"
+        )]
+        all: bool,
+    },
+    /// Pause a repository cron schedule
+    Pause { repo: String, name: String },
+    /// Resume a paused repository cron schedule
+    Resume { repo: String, name: String },
+    /// Manually fire a repository cron schedule
+    Fire { repo: String, name: String },
 }
 
 #[derive(Subcommand)]
 pub enum RepoCommand {
+    #[command(alias = "list")]
+    Ls,
+    #[command(
+        about = "Show metadata for a registered repository",
+        alias = "get",
+        alias = "info"
+    )]
+    Show {
+        repo: String,
+    },
+    #[command(alias = "create", alias = "new")]
     Add {
-        url: url::Url,
+        #[arg(value_name = "URL")]
+        repo_url: url::Url,
         #[arg(long)]
         owner: Option<String>,
         #[arg(long)]
@@ -275,16 +273,14 @@ pub enum RepoCommand {
         #[arg(long)]
         credentials_ref: Option<String>,
     },
-    List,
-    #[command(about = "Show metadata for a registered repository")]
-    Show {
-        repo: String,
-    },
-    #[command(about = "Partially update repository settings and per-repo overrides")]
+    #[command(
+        about = "Partially update repository settings and per-repo overrides",
+        alias = "update"
+    )]
     Edit {
         repo: String,
-        #[arg(long)]
-        url: Option<String>,
+        #[arg(long = "repo-url")]
+        repo_url: Option<String>,
         #[arg(long)]
         branch: Option<String>,
         #[arg(long, value_parser = humantime::parse_duration)]
@@ -314,13 +310,23 @@ pub enum RepoCommand {
         #[arg(long)]
         retention_runs: Option<i32>,
     },
+    #[command(alias = "remove", alias = "delete")]
+    Rm {
+        repo: String,
+    },
+    Enable {
+        repo: String,
+    },
+    Disable {
+        repo: String,
+    },
     #[command(about = "List discovered branches and tags with latest build status")]
     Refs {
         repo: String,
         #[arg(long, help = "Filter by ref kind: branch or tag")]
         kind: Option<String>,
-        #[arg(long, help = "Filter refs by name or commit substring")]
-        q: Option<String>,
+        #[arg(long = "query", help = "Filter refs by name or commit substring")]
+        query: Option<String>,
         #[arg(long)]
         limit: Option<usize>,
         #[arg(long)]
@@ -342,11 +348,20 @@ pub enum RepoCommand {
         #[arg(long)]
         system: Option<String>,
     },
-    #[command(about = "List or control repository cron schedules")]
-    Schedules {
+    #[command(about = "Show, replace, or clear the caches a repository may publish to")]
+    Caches {
         repo: String,
-        #[command(subcommand)]
-        action: Option<RepoScheduleAction>,
+        #[arg(long, help = "Clear the repository cache allowlist")]
+        clear: bool,
+        caches: Vec<String>,
+    },
+    #[command(
+        about = "Show repository build/publish rules as JSON, or replace them with --set (admin)"
+    )]
+    Settings {
+        repo: String,
+        #[arg(long, help = "JSON settings object, or - to read JSON from stdin")]
+        set: Option<String>,
     },
     #[command(
         about = "Trigger a build with optional ref, commit, attributes, inputs, and priority"
@@ -370,41 +385,105 @@ pub enum RepoCommand {
         #[arg(long, help = "Force a new run even if commit was already built")]
         force: bool,
     },
-    Remove {
-        repo: String,
-    },
-    Enable {
-        repo: String,
-    },
-    Disable {
-        repo: String,
-    },
-    #[command(about = "Start a run of the default branch, giving values for cast.input")]
-    Run {
+    #[command(
+        about = "Start a run of the default branch, giving values for cast.input",
+        alias = "run"
+    )]
+    Dispatch {
         repo: String,
         #[arg(long = "input", value_parser = input_pair, help = "NAME=VALUE; repeatable")]
         inputs: Vec<(String, String)>,
     },
-    #[command(about = "Show, replace, or clear the caches a repository may publish to")]
-    Caches {
-        repo: String,
-        #[arg(long, help = "Clear the repository cache allowlist")]
-        clear: bool,
-        caches: Vec<String>,
-    },
     #[command(
-        about = "Show repository build/publish rules as JSON, or replace them with --set (admin)"
+        about = "List or control repository cron schedules",
+        alias = "schedules"
     )]
-    Settings {
-        repo: String,
-        #[arg(long, help = "JSON settings object, or - to read JSON from stdin")]
-        set: Option<String>,
+    Schedule {
+        #[command(subcommand)]
+        command: RepoScheduleCommand,
+    },
+}
+
+#[derive(Args)]
+pub struct ExecArgs {
+    #[arg(help = "Job or recipe names to execute (omit with --list)")]
+    pub targets: Vec<String>,
+    #[arg(long, help = "List all jobs and recipes declared in .cast.lua")]
+    pub list: bool,
+    #[arg(
+        long,
+        help = "Execute remotely on the configured Cast server (or set CAST_REMOTE=1)"
+    )]
+    pub remote: bool,
+    #[arg(
+        long,
+        conflicts_with = "remote",
+        help = "Force local execution even if CAST_REMOTE=1"
+    )]
+    pub local: bool,
+    #[arg(
+        long,
+        help = "Registered OWNER/NAME repo hint for read-only fallback cache seeding"
+    )]
+    pub repo: Option<String>,
+    #[arg(
+        long,
+        help = "Target system override for remote execution (e.g. aarch64-linux)"
+    )]
+    pub system: Option<String>,
+    #[arg(
+        long,
+        help = "Atomically extract produced artifacts into this directory (e.g. '.')"
+    )]
+    pub extract: Option<PathBuf>,
+    #[arg(long, help = "Extract artifacts into DIR/<job>/<artifact>/")]
+    pub out: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Write Nix recipe output symlink/path for remote recipe builds"
+    )]
+    pub out_link: Option<PathBuf>,
+    #[arg(long, help = "Bypass remote content-addressed Action Cache")]
+    pub no_cache: bool,
+    #[arg(long, help = "Watch workspace inputs and re-run on changes")]
+    pub watch: bool,
+    #[arg(long, default_value = "push")]
+    pub event: String,
+    #[arg(long)]
+    pub tag: Option<String>,
+    #[arg(long = "input", value_parser = input_pair, help = "NAME=VALUE for cast.input; repeatable")]
+    pub inputs: Vec<(String, String)>,
+    #[arg(long = "secret", value_parser = input_pair, help = "NAME=VALUE or NAME=@FILE; repeatable")]
+    pub secrets: Vec<(String, String)>,
+    #[arg(long, help = "Run only the requested target(s), skipping needs")]
+    pub only: bool,
+    #[arg(long, help = "Run without the bubblewrap sandbox (local mode only)")]
+    pub no_sandbox: bool,
+}
+
+#[derive(Subcommand)]
+pub enum RunProvenanceCommand {
+    /// Show signed SLSA provenance attestations for a run
+    #[command(alias = "ls", alias = "list", alias = "get")]
+    Show { id: String },
+    /// Cryptographically verify an ML-DSA-65 DSSE provenance attestation
+    Verify {
+        #[arg(long = "job", help = "Job ID whose latest provenance to verify")]
+        job_id: Option<String>,
+        #[arg(long = "provenance", help = "Provenance record ID to verify")]
+        provenance_id: Option<String>,
+        #[arg(long, help = "DSSE envelope JSON, @path/to/file.json, or - for stdin")]
+        envelope: Option<String>,
+        #[arg(long, help = "Optional ML-DSA-65 public key (base64 or @file)")]
+        pubkey: Option<String>,
     },
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum RunCommand {
-    List {
+    #[command(alias = "list")]
+    Ls {
         repo: Option<String>,
         #[arg(long)]
         branch: Option<String>,
@@ -415,10 +494,8 @@ pub enum RunCommand {
         )]
         all: bool,
     },
+    #[command(alias = "get", alias = "info")]
     Show {
-        id: String,
-    },
-    Manifests {
         id: String,
     },
     Watch {
@@ -439,6 +516,24 @@ pub enum RunCommand {
     Cancel {
         id: String,
     },
+    #[command(about = "Cancel all active runs globally or for a repository")]
+    CancelAll {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    #[command(
+        about = "Delete a finished or cancelled run and clean up its logs/artifacts",
+        alias = "delete",
+        alias = "remove"
+    )]
+    Rm {
+        id: String,
+    },
+    #[command(about = "Update the queue priority of an active run")]
+    Priority {
+        id: String,
+        priority: i32,
+    },
     #[command(
         about = "Compare attributes, status transitions, durations, and flake inputs of two runs"
     )]
@@ -446,32 +541,39 @@ pub enum RunCommand {
         from: String,
         to: String,
     },
-    #[command(about = "Update the queue priority of an active run")]
-    Priority {
-        id: String,
-        priority: i32,
-    },
-    #[command(about = "Cancel all active runs globally or for a repository")]
-    CancelAll {
-        #[arg(long)]
-        repo: Option<String>,
-    },
-    #[command(about = "Delete a finished or cancelled run and clean up its logs/artifacts")]
-    Delete {
+    Manifests {
         id: String,
     },
-    #[command(about = "List signed SLSA provenance attestations for a run")]
+    #[command(about = "Inspect parsed flake.lock inputs and diff for a run")]
+    FlakeInputs {
+        id: String,
+    },
+    #[command(about = "Inspect or verify signed SLSA provenance attestations")]
     Provenance {
-        id: String,
+        #[command(subcommand)]
+        command: RunProvenanceCommand,
+    },
+    #[command(about = "Run jobs or recipes from .cast.lua locally or remotely on a Cast server")]
+    Exec(ExecArgs),
+    #[command(about = "Inspect and control individual jobs, logs, and artifacts")]
+    Job {
+        #[command(subcommand)]
+        command: JobCommand,
     },
 }
 
 #[derive(Subcommand)]
 pub enum JobCommand {
     #[command(
-        about = "Show full metadata, attempts, artifacts, publications, and provenance for a job"
+        about = "Show full metadata, attempts, artifacts, publications, and provenance for a job",
+        alias = "get",
+        alias = "info"
     )]
     Show {
+        id: String,
+    },
+    #[command(about = "Requeue one job of a finished run, or an interrupted CI job")]
+    Restart {
         id: String,
     },
     #[command(about = "Cancel a queued or running job")]
@@ -481,8 +583,12 @@ pub enum JobCommand {
     #[command(about = "Download a Nix job output as a tar or NAR stream")]
     Nar {
         id: String,
-        #[arg(long, default_value = "tar", help = "Stream format: tar or nar")]
-        format: String,
+        #[arg(
+            long = "archive-format",
+            default_value = "tar",
+            help = "Stream format: tar or nar"
+        )]
+        archive_format: String,
         #[arg(long, short, help = "Write to this file instead of stdout")]
         output: Option<PathBuf>,
         #[arg(long, help = "Output name to stream (default: out)")]
@@ -490,10 +596,6 @@ pub enum JobCommand {
     },
     #[command(about = "List signed SLSA provenance attestations for a job")]
     Provenance {
-        id: String,
-    },
-    #[command(about = "Requeue one job of a finished run, or an interrupted CI job")]
-    Restart {
         id: String,
     },
     Attempts {
@@ -506,12 +608,35 @@ pub enum JobCommand {
         #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=1000))]
         limit: u64,
     },
+    #[command(about = "Fetch or stream job or evaluation logs")]
+    Log {
+        id: String,
+        #[arg(long)]
+        follow: bool,
+        #[arg(long, help = "Read an evaluation log by run ID instead of a job log")]
+        eval: bool,
+        #[arg(long, help = "Return only the last N lines")]
+        tail: Option<usize>,
+        #[arg(long, help = "Return only the first N lines")]
+        head: Option<usize>,
+        #[arg(long, help = "Search lines matching this substring")]
+        grep: Option<String>,
+        #[arg(long, help = "Prefix each line with its UTC timestamp when available")]
+        timestamps: bool,
+        #[arg(long, help = "Download the log directly to this file path")]
+        download: Option<PathBuf>,
+    },
+    #[command(about = "List or download a CI job's artifacts")]
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactCommand,
+    },
 }
 
 #[derive(Subcommand)]
 pub enum ArtifactCommand {
-    #[command(about = "List a job's artifacts")]
-    List { job: String },
+    #[command(about = "List a job's artifacts", alias = "list")]
+    Ls { job: String },
     #[command(about = "Download one artifact as a tar archive")]
     Get {
         job: String,
@@ -522,90 +647,64 @@ pub enum ArtifactCommand {
 }
 
 #[derive(Subcommand)]
-pub enum SecretCommand {
+pub enum BuilderProbeCommand {
+    /// Run an explicitly authorized target-platform build on a registered worker
+    Run {
+        name: String,
+        #[arg(long)]
+        system: String,
+        #[arg(long, help = "Declare QEMU execution on this native Linux system")]
+        emulated_on: Option<String>,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Run a trivial job on a worker to verify the job sandbox
+    Jobs { name: String },
+    /// Cancel a pending capability probe
+    Cancel {
+        name: String,
+        #[arg(long)]
+        system: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum BuilderSystemCommand {
+    #[command(alias = "list")]
+    Ls,
     Set {
-        name: String,
-        #[arg(
-            long,
-            help = "Scope the secret to OWNER/NAME instead of the whole server"
-        )]
-        repo: Option<String>,
-        #[arg(
-            long = "ref",
-            help = "Branch or tag pattern allowed to use it; repeatable"
-        )]
-        refs: Vec<String>,
+        system: String,
+        builder: String,
     },
-    List {
-        #[arg(long)]
-        repo: Option<String>,
-    },
+    #[command(
+        about = "Unassign a system mapping",
+        alias = "remove",
+        alias = "delete"
+    )]
     Rm {
-        name: String,
-        #[arg(long)]
-        repo: Option<String>,
+        system: String,
     },
 }
 
 #[derive(Subcommand)]
 pub enum BuilderCommand {
-    #[command(about = "Inspect or update a worker's trust policy, labels, and CI job slots")]
-    Policy {
-        name: String,
-        #[arg(
-            long,
-            num_args = 0..=1,
-            default_missing_value = "true",
-            help = "Mark the worker trusted (optional true/false); omit all flags to inspect current policy"
-        )]
-        trusted: Option<bool>,
-        #[arg(long = "label")]
-        labels: Vec<String>,
-        #[arg(long, help = "CI jobs this worker runs at once")]
-        slots: Option<i32>,
-    },
-    #[command(about = "Run a trivial job on a worker to verify the job sandbox")]
-    ProbeJobs {
-        name: String,
-    },
-    List,
-    #[command(about = "Show details for a single builder")]
+    #[command(alias = "list")]
+    Ls,
+    #[command(
+        about = "Show details for a single builder",
+        alias = "get",
+        alias = "info"
+    )]
     Show {
         name: String,
         #[arg(long, help = "Comma-separated extra fields: capabilities,policy")]
         include: Option<String>,
     },
-    #[command(about = "Partially update a builder while preserving health check state")]
-    Edit {
-        name: String,
-        #[arg(long)]
-        address: Option<String>,
-        #[arg(long)]
-        user: Option<String>,
-        #[arg(long)]
-        jobs: Option<u32>,
-        #[arg(long)]
-        speed: Option<u32>,
-        #[arg(long, value_delimiter = ',')]
-        systems: Option<Vec<String>>,
-        #[arg(long, value_delimiter = ',')]
-        features: Option<Vec<String>>,
-        #[arg(long)]
-        host_key: Option<String>,
-        #[arg(long)]
-        enabled: Option<bool>,
-        #[arg(long)]
-        draining: Option<bool>,
-    },
-    #[command(about = "Drain a builder so no new jobs are scheduled on it")]
-    Drain {
-        name: String,
-    },
-    #[command(about = "Return a draining builder to active scheduling")]
-    Undrain {
-        name: String,
-    },
-    #[command(about = "Create or replace a builder; disabled unless --enabled is supplied")]
+    #[command(
+        about = "Create or replace a builder; disabled unless --enabled is supplied",
+        alias = "create",
+        alias = "new"
+    )]
     Add {
         name: String,
         #[arg(long)]
@@ -629,6 +728,43 @@ pub enum BuilderCommand {
         #[arg(long)]
         enabled: bool,
     },
+    #[command(
+        about = "Partially update a builder while preserving health check state",
+        alias = "update"
+    )]
+    Edit {
+        name: String,
+        #[arg(long)]
+        address: Option<String>,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        jobs: Option<u32>,
+        #[arg(long)]
+        speed: Option<u32>,
+        #[arg(long, value_delimiter = ',')]
+        systems: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        features: Option<Vec<String>>,
+        #[arg(long)]
+        host_key: Option<String>,
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        draining: Option<bool>,
+    },
+    #[command(alias = "remove", alias = "delete")]
+    Rm {
+        name: String,
+    },
+    #[command(about = "Drain a builder so no new jobs are scheduled on it")]
+    Drain {
+        name: String,
+    },
+    #[command(about = "Return a draining builder to active scheduling")]
+    Undrain {
+        name: String,
+    },
     Check {
         name: String,
     },
@@ -636,50 +772,58 @@ pub enum BuilderCommand {
     Inspect {
         name: String,
     },
-    #[command(about = "Run an explicitly authorized target-platform build on a registered worker")]
+    #[command(about = "Run or cancel worker capability and job sandbox probes")]
     Probe {
-        name: String,
-        #[arg(long)]
-        system: String,
-        #[arg(long, help = "Declare QEMU execution on this native Linux system")]
-        emulated_on: Option<String>,
-        #[arg(long)]
-        no_wait: bool,
+        #[command(subcommand)]
+        command: BuilderProbeCommand,
     },
     Capabilities {
         name: String,
-    },
-    CancelProbe {
-        name: String,
-        #[arg(long)]
-        system: String,
     },
     #[command(about = "Fetch a candidate key without trusting or saving it")]
     Hostkey {
         name: String,
     },
-    Remove {
+    #[command(about = "Inspect or update a worker's trust policy, labels, and CI job slots")]
+    Policy {
         name: String,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            help = "Mark the worker trusted (optional true/false); omit all flags to inspect current policy"
+        )]
+        trusted: Option<bool>,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        #[arg(long, help = "CI jobs this worker runs at once")]
+        slots: Option<i32>,
+    },
+    #[command(about = "Manage Nix system-to-builder routing mappings")]
+    System {
+        #[command(subcommand)]
+        command: BuilderSystemCommand,
     },
 }
 
 #[derive(Subcommand)]
-pub enum SystemCommand {
-    List,
-    Set {
-        system: String,
-        builder: String,
+pub enum PublishCommand {
+    /// Inspect and control publication queue entries
+    Queue {
+        #[command(subcommand)]
+        command: PublishQueueCommand,
     },
-    #[command(about = "Unassign a system mapping", alias = "remove")]
-    Rm {
-        system: String,
+    /// Inspect, release, or transfer claimed deployment pins
+    Pin {
+        #[command(subcommand)]
+        command: PinCommand,
     },
 }
 
 #[derive(Subcommand)]
-pub enum PubCommand {
-    #[command(about = "List publication queue entries")]
-    List {
+pub enum PublishQueueCommand {
+    #[command(about = "List publication queue entries", alias = "list")]
+    Ls {
         #[arg(long)]
         status: Option<String>,
         #[arg(long)]
@@ -702,12 +846,29 @@ pub enum PubCommand {
         #[arg(long)]
         run_id: Option<String>,
     },
+    #[command(about = "Cancel a pending or failed publication")]
+    Cancel { id: String },
+    #[command(about = "Cancel all failed publications")]
+    CancelFailed {
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        run_id: Option<String>,
+    },
+    #[command(about = "Override pin ownership conflict and retry a publication (admin)")]
+    Override { id: String },
+    #[command(
+        about = "Delete/cancel a publication queue entry",
+        alias = "delete",
+        alias = "remove"
+    )]
+    Rm { id: String },
 }
 
 #[derive(Subcommand)]
 pub enum PinCommand {
-    #[command(about = "List claimed deployment pins")]
-    List,
+    #[command(about = "List claimed deployment pins", alias = "list")]
+    Ls,
     #[command(about = "Release pin ownership by pin key or pin name")]
     Release { target: String },
     #[command(about = "Transfer pin ownership by key or name to another repository")]
@@ -715,59 +876,127 @@ pub enum PinCommand {
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::large_enum_variant)]
-pub enum TokenCommand {
-    #[command(about = "List registered tokens")]
-    List,
-    #[command(about = "Mint and register a new API token")]
-    Create {
-        #[arg(long)]
-        sub: String,
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long, alias = "ttl", default_value = "30d", value_parser = humantime::parse_duration)]
-        validity: Duration,
-        #[arg(long)]
-        read: Vec<String>,
-        #[arg(long)]
-        trigger: Vec<String>,
-        #[arg(long)]
-        control: Vec<String>,
-        #[arg(long)]
-        register: Vec<String>,
-        #[arg(long)]
-        exec: Vec<String>,
-        #[arg(long)]
-        allow_exec: bool,
-        #[arg(long)]
-        admin: Vec<String>,
-        #[arg(long)]
-        server_admin: bool,
-        #[arg(long)]
-        alg: Option<String>,
+pub enum ConfigCommand {
+    /// Manage encrypted job secrets
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
     },
-    #[command(about = "Revoke a token by its JTI")]
-    Revoke { jti: String },
+    /// Manage encrypted daemon credentials (admin)
+    #[command(alias = "credential", alias = "credentials")]
+    Cred {
+        #[command(subcommand)]
+        command: CredCommand,
+    },
+    /// Manage outbound webhooks and delivery logs
+    Webhook {
+        #[command(subcommand)]
+        command: WebhookCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SecretCommand {
+    #[command(alias = "list")]
+    Ls {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    Set {
+        name: String,
+        #[arg(
+            long,
+            help = "Scope the secret to OWNER/NAME instead of the whole server"
+        )]
+        repo: Option<String>,
+        #[arg(
+            long = "ref",
+            help = "Branch or tag pattern allowed to use it; repeatable"
+        )]
+        refs: Vec<String>,
+        #[arg(long, alias = "env", help = "Optional deployment environment scope")]
+        environment: Option<String>,
+        #[arg(long, help = "Optional secret description")]
+        description: Option<String>,
+    },
+    #[command(
+        about = "Update secret metadata without re-sending its value",
+        alias = "update"
+    )]
+    Edit {
+        name: String,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long = "ref", help = "Replace allowed ref patterns; repeatable")]
+        refs: Option<Vec<String>>,
+        #[arg(long, alias = "env")]
+        environment: Option<String>,
+        #[arg(long, conflicts_with = "environment")]
+        clear_environment: bool,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long, conflicts_with = "description")]
+        clear_description: bool,
+    },
+    #[command(alias = "remove", alias = "delete")]
+    Rm {
+        name: String,
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    #[command(about = "Re-encrypt all stored secrets with the current primary key (admin)")]
+    RotateKey,
+}
+
+#[derive(Subcommand)]
+pub enum CredCommand {
+    #[command(about = "List configured daemon credentials", alias = "list")]
+    Ls,
+    #[command(
+        about = "Show metadata for a daemon credential",
+        alias = "get",
+        alias = "info"
+    )]
+    Show { name: String },
+    #[command(about = "Store an encrypted daemon credential (reads stdin if --value omitted)")]
+    Set {
+        name: String,
+        #[arg(long, help = "Credential value (omit or pass - to read from stdin)")]
+        value: Option<String>,
+    },
+    #[command(
+        about = "Delete a stored daemon credential",
+        alias = "remove",
+        alias = "delete"
+    )]
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
 pub enum WebhookCommand {
-    #[command(about = "List global or repository outbound webhooks")]
-    List {
+    #[command(about = "List global or repository outbound webhooks", alias = "list")]
+    Ls {
         #[arg(long)]
         repo: Option<String>,
     },
-    #[command(about = "Create an outbound webhook")]
+    #[command(
+        about = "Show details of an outbound webhook",
+        alias = "get",
+        alias = "info"
+    )]
+    Show { id: String },
+    #[command(about = "Create an outbound webhook", alias = "create", alias = "new")]
     Add {
-        url: String,
+        #[arg(value_name = "URL")]
+        webhook_url: String,
         #[arg(long)]
         repo: Option<String>,
         #[arg(
-            long,
+            long = "payload-format",
             default_value = "generic",
             help = "Payload format: generic, slack, matrix, discord"
         )]
-        format: String,
+        payload_format: String,
         #[arg(long = "event", required = true, num_args = 1.., help = "Subscribed event name; repeatable")]
         events: Vec<String>,
         #[arg(long, help = "HMAC-SHA256 signing secret")]
@@ -775,13 +1004,13 @@ pub enum WebhookCommand {
         #[arg(long, help = "Create the webhook disabled")]
         disabled: bool,
     },
-    #[command(about = "Partially update an outbound webhook")]
+    #[command(about = "Partially update an outbound webhook", alias = "update")]
     Edit {
         id: String,
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        format: Option<String>,
+        #[arg(long = "webhook-url")]
+        webhook_url: Option<String>,
+        #[arg(long = "payload-format")]
+        payload_format: Option<String>,
         #[arg(long = "event")]
         events: Vec<String>,
         #[arg(long)]
@@ -791,7 +1020,11 @@ pub enum WebhookCommand {
         #[arg(long)]
         enabled: Option<bool>,
     },
-    #[command(about = "Delete an outbound webhook", alias = "remove")]
+    #[command(
+        about = "Delete an outbound webhook",
+        alias = "remove",
+        alias = "delete"
+    )]
     Rm { id: String },
     #[command(about = "List deliveries recorded for a webhook")]
     Deliveries {
@@ -807,6 +1040,43 @@ pub enum WebhookCommand {
     Test { id: String },
 }
 
+#[derive(Subcommand)]
+pub enum SystemCommand {
+    #[command(about = "Inspect live eval, build, and publish queues plus builder capacity")]
+    Queue,
+    #[command(about = "Poll the CI event feed")]
+    Feed {
+        #[arg(long, help = "Return events strictly after this sequence number")]
+        after: Option<i64>,
+        #[arg(long, help = "Maximum number of events to return")]
+        limit: Option<u64>,
+        #[arg(long, help = "Long-poll duration such as 10s")]
+        wait: Option<String>,
+    },
+    #[command(about = "Show build analytics, cache hit rates, and flaky job reports")]
+    Analytics {
+        #[arg(help = "Optional OWNER/NAME repository scope; omits for global overview")]
+        repo: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 30,
+            help = "Analytics lookback window in days (1-365)"
+        )]
+        days: u64,
+    },
+    #[command(about = "Trigger or preview retention garbage collection via HTTP (admin)")]
+    Gc {
+        #[arg(long, help = "Preview counts without deleting anything")]
+        dry_run: bool,
+    },
+    #[command(about = "Check Cast server health")]
+    Health,
+    #[command(about = "Fetch the OpenAPI 3.1 JSON schema from the server")]
+    Schema,
+    #[command(about = "Generate shell completion scripts")]
+    Completions { shell: Shell },
+}
+
 fn poll_interval(value: &str) -> Result<Duration, String> {
     let duration = humantime::parse_duration(value).map_err(|error| error.to_string())?;
     if !(Duration::from_millis(100)..=Duration::from_secs(60)).contains(&duration) {
@@ -820,4 +1090,86 @@ pub fn input_pair(value: &str) -> Result<(String, String), String> {
         .split_once('=')
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .ok_or_else(|| "expected NAME=VALUE".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_contract_debug_assert_and_nine_visible_slots() {
+        let cmd = Cli::command();
+        cmd.clone().debug_assert();
+        let visible: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|sc| !sc.is_hide_set() && sc.get_name() != "help")
+            .map(|sc| sc.get_name())
+            .collect();
+        assert_eq!(
+            visible,
+            vec![
+                "serve", "admin", "auth", "repo", "run", "builder", "publish", "config", "system"
+            ]
+        );
+        assert!(visible.len() <= 9);
+    }
+
+    #[test]
+    fn serve_and_compat_entrypoints_parse() {
+        // Default `cast serve` (controller mode)
+        let cli = Cli::try_parse_from([
+            "cast",
+            "serve",
+            "-f",
+            "/etc/cast.toml",
+            "--mode",
+            "monolithic",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Serve(ServeArgs { command: None, .. })
+        ));
+
+        // `cast serve controller`, `cast serve forge`, `cast serve step`
+        let cli =
+            Cli::try_parse_from(["cast", "serve", "controller", "--mode", "check-config"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Serve(ServeArgs {
+                command: Some(ServeCommand::Controller { .. }),
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(["cast", "serve", "forge"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Serve(ServeArgs {
+                command: Some(ServeCommand::Forge),
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(["cast", "serve", "step", "--probe"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Serve(ServeArgs {
+                command: Some(ServeCommand::Step(_)),
+                ..
+            })
+        ));
+
+        // Hidden root compat commands
+        assert!(
+            Cli::try_parse_from(["cast", "forge", "--config", "/etc/cast-forge/config.toml"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["cast", "step", "--stdio", "--workspace", "/tmp/ws"]).is_ok());
+        assert!(Cli::try_parse_from(["cast", "step", "--probe"]).is_ok());
+        assert!(Cli::try_parse_from(["cast", "admin", "make-token", "--sub", "ci"]).is_ok());
+        assert!(Cli::try_parse_from(["cast", "login", "local", "http://127.0.0.1:8090"]).is_ok());
+        assert!(Cli::try_parse_from(["cast", "logout"]).is_ok());
+        assert!(Cli::try_parse_from(["cast", "whoami"]).is_ok());
+        assert!(Cli::try_parse_from(["cast", "gen-completions", "bash"]).is_ok());
+    }
 }

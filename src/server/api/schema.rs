@@ -379,6 +379,13 @@ pub fn openapi_document() -> Value {
         ),
         ("/api/v1/secrets", &[("get", "List global secrets")]),
         (
+            "/api/v1/secrets/rotate-key",
+            &[(
+                "post",
+                "Re-encrypt stored secrets with the current primary key (admin)",
+            )],
+        ),
+        (
             "/api/v1/secrets/{secret}",
             &[
                 ("put", "Create or replace a global secret"),
@@ -414,6 +421,13 @@ pub fn openapi_document() -> Value {
         (
             "/api/v1/publications/{id}/retry",
             &[("post", "Retry a failed publication")],
+        ),
+        (
+            "/api/v1/publications/{id}/override",
+            &[(
+                "post",
+                "Override pin conflict and retry publication (admin)",
+            )],
         ),
         (
             "/api/v1/publications/{id}/cancel",
@@ -498,7 +512,17 @@ pub fn openapi_document() -> Value {
         ),
         (
             "/api/v1/tokens/{jti}",
-            &[("delete", "Revoke an API token by JTI (admin)")],
+            &[
+                ("get", "Show a registered API token by JTI (admin)"),
+                ("delete", "Revoke an API token by JTI (admin)"),
+            ],
+        ),
+        (
+            "/api/v1/tokens/{jti}/rotate",
+            &[(
+                "post",
+                "Rotate an API token and revoke the previous JTI (admin)",
+            )],
         ),
         (
             "/api/v1/gc",

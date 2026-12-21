@@ -20,6 +20,7 @@ pub struct Identity {
     pub sub: String,
     pub name: String,
     pub admin: bool,
+    pub groups: Vec<String>,
     pub auth_method: &'static str,
     pub csrf: String,
     pub(crate) session_id: Option<String>,
@@ -124,6 +125,7 @@ pub(crate) async fn authenticate(
             sub: claims.sub.clone(),
             name: claims.sub.clone(),
             admin: claims.is_server_admin(),
+            groups: claims.groups.clone(),
             auth_method: "jwt",
             claims: Some(claims),
             ..Default::default()
@@ -148,6 +150,7 @@ pub(crate) async fn authenticate(
             sub: proxy_id.sub.clone(),
             name: proxy_id.sub,
             admin: proxy_id.admin,
+            groups: proxy_id.groups,
             auth_method: "proxy",
             csrf: session
                 .as_ref()
@@ -165,6 +168,7 @@ pub(crate) async fn authenticate(
             sub: session.subject,
             name: session.name,
             admin: session.admin,
+            groups: Vec::new(),
             auth_method: "oidc",
             csrf: session.csrf,
             session_id: Some(session.id),

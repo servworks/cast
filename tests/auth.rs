@@ -708,6 +708,9 @@ async fn unified_auth_endpoints_jti_policy_and_ssh_login_work() -> Result<()> {
     assert_eq!(whoami_json["admin"], true);
     assert_eq!(whoami_json["auth_method"], "proxy");
     assert_eq!(whoami_json["service"], "cast");
+    assert_eq!(whoami_json["groups"], json!(["servworks_admins"]));
+    assert!(whoami_json["jti"].is_null());
+    assert!(whoami_json["exp"].is_null());
 
     // External unregistered HS512 JWS accepted by default (require-registered-jti = false)
     let (ext_tok, ext_claims, alg) = state.token_key.as_ref().unwrap().issue_with_options(
@@ -743,6 +746,10 @@ async fn unified_auth_endpoints_jti_policy_and_ssh_login_work() -> Result<()> {
     let body = json_body(res).await?;
     assert_eq!(body["sub"], "bob");
     assert_eq!(body["auth_method"], "jwt");
+    assert_eq!(body["service"], "cast");
+    assert_eq!(body["jti"], ext_claims.jti);
+    assert_eq!(body["exp"], ext_claims.exp);
+    assert!(body["groups"].is_array());
 
     // Unregistered JTI rejected when require-registered-jti = true
     let mut strict_state = state.clone();
@@ -1287,8 +1294,8 @@ async fn cli_login_csrf_callback_expiry_cap_proxy_dups_and_ssh_rate_limit() -> R
         StatusCode::OK
     );
 
-    // Non-admin JWT cannot register SSH keys; low-priv JWT for alice cannot delete alice's admin key;
-    // per-subject SSH key registration caps at 32 keys.
+    // Non-admin JWT may register capped SSH keys; escalation is forbidden; parent_jti revocation cascades;
+    // low-priv JWT for alice cannot delete alice's admin key; per-subject SSH key registration caps at 32 keys.
     let (alice_admin_tok, _, _) = state.token_key.as_ref().unwrap().issue_with_options(
         "alice".into(),
         Duration::from_secs(3600),
@@ -1297,39 +1304,53 @@ async fn cli_login_csrf_callback_expiry_cap_proxy_dups_and_ssh_rate_limit() -> R
         None,
         None,
     )?;
-    let (alice_read_tok, _, _) = state.token_key.as_ref().unwrap().issue_with_options(
-        "alice".into(),
-        Duration::from_secs(600),
-        false,
-        Access {
-            repos: BTreeMap::from([(
-                "team/app".into(),
-                Permissions {
-                    read: true,
-                    ..Default::default()
-                },
-            )]),
-            exec: false,
-        },
-        None,
-        None,
-    )?;
+    let (alice_read_tok, alice_read_claims, _) =
+        state.token_key.as_ref().unwrap().issue_with_options(
+            "alice".into(),
+            Duration::from_secs(600),
+            false,
+            Access {
+                repos: BTreeMap::from([(
+                    "team/*".into(),
+                    Permissions {
+                        read: true,
+                        ..Default::default()
+                    },
+                )]),
+                exec: false,
+            },
+            None,
+            None,
+        )?;
+    token::ActiveModel {
+        id: Set(alice_read_claims.jti.clone()),
+        name: Set("alice-read".into()),
+        subject: Set("alice".into()),
+        scopes: Set(serde_json::to_value(&alice_read_claims.access)?),
+        expiry: Set(alice_read_claims.exp as i64),
+        issued_by: Set("test".into()),
+        revoked: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
     let alice_admin_hdr = format!("Bearer {alice_admin_tok}");
     let alice_read_hdr = format!("Bearer {alice_read_tok}");
 
-    let gen_pubkey = |idx: usize| -> Result<String> {
+    let gen_keypair = |idx: usize| -> Result<(std::path::PathBuf, String)> {
         let kp = root.path().join(format!("cap_key_{idx}"));
         let st = std::process::Command::new("ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
             .arg(&kp)
             .status()?;
         assert!(st.success());
-        Ok(std::fs::read_to_string(kp.with_extension("pub"))?
+        let pk = std::fs::read_to_string(kp.with_extension("pub"))?
             .trim()
-            .to_owned())
+            .to_owned();
+        Ok((kp, pk))
     };
 
-    let first_pub = gen_pubkey(0)?;
+    let (capped_priv, capped_pub) = gen_keypair(99)?;
+    // Non-admin JWT cannot escalate outside its own scope.
     assert_eq!(
         app.clone()
             .oneshot(request(
@@ -1339,13 +1360,125 @@ async fn cli_login_csrf_callback_expiry_cap_proxy_dups_and_ssh_rate_limit() -> R
                     ("authorization", alice_read_hdr.as_str()),
                     ("content-type", "application/json"),
                 ],
-                &json!({"name": "short-lived", "public_key": first_pub}).to_string(),
+                &json!({
+                    "name": "esc-control",
+                    "public_key": capped_pub,
+                    "permissions": { "repos": { "team/app": { "control": true } } }
+                })
+                .to_string(),
             ))
             .await?
             .status(),
         StatusCode::FORBIDDEN
     );
+    // Non-admin JWT CAN register a subset-scoped SSH key with parent_jti + expires_at.
+    let capped_created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/auth/ssh-keys",
+            &[
+                ("authorization", alice_read_hdr.as_str()),
+                ("content-type", "application/json"),
+            ],
+            &json!({
+                "name": "capped-read",
+                "public_key": capped_pub,
+                "permissions": { "repos": { "team/app": { "read": true } } }
+            })
+            .to_string(),
+        ))
+        .await?;
+    assert_eq!(capped_created.status(), StatusCode::CREATED);
+    let capped_json = json_body(capped_created).await?;
+    let capped_key_id = capped_json["id"].as_str().unwrap().to_owned();
+    assert_eq!(capped_json["parent_jti"], alice_read_claims.jti);
+    assert_eq!(capped_json["expires_at"], alice_read_claims.exp);
 
+    // Helper to attempt SSH login with `capped_priv`.
+    let try_ssh_login = |app: Router| {
+        let priv_path = capped_priv.clone();
+        let pub_str = capped_pub.clone();
+        async move {
+            let chal = app
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/api/v1/auth/ssh/challenge",
+                    &[("content-type", "application/json")],
+                    r#"{"username":"alice"}"#,
+                ))
+                .await?;
+            assert_eq!(chal.status(), StatusCode::OK);
+            let cj = json_body(chal).await?;
+            let cid = cj["challenge_id"].as_str().unwrap().to_owned();
+            let ch = cj["challenge"].as_str().unwrap().to_owned();
+            let mut signer = tokio::process::Command::new("ssh-keygen")
+                .args(["-Y", "sign", "-f"])
+                .arg(&priv_path)
+                .args(["-n", "servworks-login:cast"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            {
+                use tokio::io::AsyncWriteExt;
+                signer
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(ch.as_bytes())
+                    .await?;
+            }
+            let signed = signer.wait_with_output().await?;
+            assert!(signed.status.success());
+            let sig = String::from_utf8(signed.stdout)?;
+            let res = app
+                .oneshot(request(
+                    "POST",
+                    "/api/v1/auth/ssh/verify",
+                    &[("content-type", "application/json")],
+                    &json!({
+                        "challenge_id": cid,
+                        "public_key": pub_str,
+                        "signature": sig,
+                    })
+                    .to_string(),
+                ))
+                .await?;
+            Ok::<Response, anyhow::Error>(res)
+        }
+    };
+
+    // Before revoking parent_jti, SSH login succeeds and minted exp is capped to parent_jti exp.
+    let ok_verify = try_ssh_login(app.clone()).await?;
+    assert_eq!(ok_verify.status(), StatusCode::OK);
+    let ok_verify_json = json_body(ok_verify).await?;
+    assert!(ok_verify_json["expires_at"].as_u64().unwrap() <= alice_read_claims.exp);
+
+    // Revoke parent_jti -> ssh_verify MUST cascade and reject with 401!
+    token::Entity::update_many()
+        .col_expr(token::Column::Revoked, Expr::value(true))
+        .filter(token::Column::Id.eq(&alice_read_claims.jti))
+        .exec(&state.db)
+        .await?;
+    let revoked_verify = try_ssh_login(app.clone()).await?;
+    assert_eq!(revoked_verify.status(), StatusCode::UNAUTHORIZED);
+
+    // Clean up capped key before testing 32-key per-subject cap.
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "DELETE",
+                &format!("/api/v1/auth/ssh-keys/{capped_key_id}"),
+                &[("authorization", alice_admin_hdr.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let (_, first_pub) = gen_keypair(0)?;
     let created = app
         .clone()
         .oneshot(request(
@@ -1361,7 +1494,12 @@ async fn cli_login_csrf_callback_expiry_cap_proxy_dups_and_ssh_rate_limit() -> R
     assert_eq!(created.status(), StatusCode::CREATED);
     let admin_key_id = json_body(created).await?["id"].as_str().unwrap().to_owned();
 
-    // Scoped read-only JWT for alice must NOT delete alice's admin SSH key.
+    // Un-revoke alice_read_claims so we can verify scoped JWT still cannot delete alice's admin SSH key.
+    token::Entity::update_many()
+        .col_expr(token::Column::Revoked, Expr::value(false))
+        .filter(token::Column::Id.eq(&alice_read_claims.jti))
+        .exec(&state.db)
+        .await?;
     assert_eq!(
         app.clone()
             .oneshot(request(
@@ -1377,7 +1515,7 @@ async fn cli_login_csrf_callback_expiry_cap_proxy_dups_and_ssh_rate_limit() -> R
 
     // Fill remaining 31 slots for alice (total 32) and verify 33rd is rejected.
     for i in 1..32 {
-        let pk = gen_pubkey(i)?;
+        let (_, pk) = gen_keypair(i)?;
         let res = app
             .clone()
             .oneshot(request(
@@ -1392,7 +1530,7 @@ async fn cli_login_csrf_callback_expiry_cap_proxy_dups_and_ssh_rate_limit() -> R
             .await?;
         assert_eq!(res.status(), StatusCode::CREATED);
     }
-    let extra_pub = gen_pubkey(32)?;
+    let (_, extra_pub) = gen_keypair(32)?;
     let over_cap = app
         .clone()
         .oneshot(request(

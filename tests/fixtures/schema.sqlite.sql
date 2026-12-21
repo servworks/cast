@@ -209,7 +209,7 @@ CREATE TABLE "secret" ( "id" varchar NOT NULL PRIMARY KEY, "repo_id" varchar, "n
 CREATE TABLE "setting" ( "id" varchar NOT NULL PRIMARY KEY, "value" varchar NOT NULL );
 
 -- table ssh_key
-CREATE TABLE "ssh_key" ( "id" varchar NOT NULL PRIMARY KEY, "subject" varchar NOT NULL, "name" varchar NOT NULL, "public_key" varchar NOT NULL, "fingerprint" varchar NOT NULL, "permissions_json" varchar NOT NULL, "admin" boolean NOT NULL, "created_at" bigint NOT NULL );
+CREATE TABLE "ssh_key" ( "id" varchar NOT NULL PRIMARY KEY, "subject" varchar NOT NULL, "name" varchar NOT NULL, "public_key" varchar NOT NULL, "fingerprint" varchar NOT NULL, "permissions_json" varchar NOT NULL, "admin" boolean NOT NULL, "created_at" bigint NOT NULL , "parent_jti" text, "expires_at" bigint);
 
 -- table system_map
 CREATE TABLE "system_map" ( "id" varchar NOT NULL PRIMARY KEY, "system" varchar NOT NULL, "builder_name" varchar NOT NULL, FOREIGN KEY ("builder_name") REFERENCES "builder" ("name") ON DELETE CASCADE ON UPDATE CASCADE );

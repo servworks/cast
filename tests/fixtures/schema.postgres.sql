@@ -212,9 +212,11 @@ column setting.id character varying NO
 column setting.value character varying NO 
 column ssh_key.admin boolean NO 
 column ssh_key.created_at bigint NO 
+column ssh_key.expires_at bigint YES 
 column ssh_key.fingerprint character varying NO 
 column ssh_key.id character varying NO 
 column ssh_key.name character varying NO 
+column ssh_key.parent_jti text YES 
 column ssh_key.permissions_json character varying NO 
 column ssh_key.public_key character varying NO 
 column ssh_key.subject character varying NO 
