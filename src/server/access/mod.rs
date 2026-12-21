@@ -1,11 +1,11 @@
-use std::net::SocketAddr;
+use std::{collections::HashSet, net::SocketAddr};
 
 use crate::server::token::{Claims, Permission};
 use axum::{
     extract::{ConnectInfo, FromRequestParts},
     http::{HeaderMap, request::Parts},
 };
-use sea_orm::EntityTrait;
+use sea_orm::{ConnectionTrait, EntityTrait};
 
 use crate::server::{AppState, api::ApiError, database::entities::token};
 
@@ -92,6 +92,31 @@ pub(crate) fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
     oath::proxy::get_single_header(headers, name).ok().flatten()
 }
 
+pub(crate) async fn is_jti_revoked_chain<C: ConnectionTrait>(
+    db: &C,
+    jti: &str,
+) -> Result<bool, sea_orm::DbErr> {
+    const MAX_DEPTH: usize = 16;
+    let mut visited = HashSet::new();
+    let mut current = jti.to_owned();
+    for _ in 0..MAX_DEPTH {
+        if !visited.insert(current.clone()) {
+            return Ok(true);
+        }
+        let Some(row) = token::Entity::find_by_id(&current).one(db).await? else {
+            return Ok(false);
+        };
+        if row.revoked {
+            return Ok(true);
+        }
+        match row.parent_jti {
+            Some(parent) if !parent.is_empty() => current = parent,
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
@@ -115,8 +140,16 @@ pub(crate) async fn authenticate(
                 .one(&state.db)
                 .await?
             {
-                Some(issued) if issued.revoked => return Err(ApiError::Unauthorized),
-                Some(_) => {}
+                Some(issued) => {
+                    if issued.revoked {
+                        return Err(ApiError::Unauthorized);
+                    }
+                    if issued.parent_jti.as_deref().is_some_and(|p| !p.is_empty())
+                        && is_jti_revoked_chain(&state.db, &claims.jti).await?
+                    {
+                        return Err(ApiError::Unauthorized);
+                    }
+                }
                 None if require_jti => return Err(ApiError::Unauthorized),
                 None => {}
             }

@@ -71,6 +71,8 @@ async fn mint_token(state: &AppState, sub: &str, perms: Permissions) -> Result<S
         expiry: Set(claims.exp as i64),
         issued_by: Set("test".into()),
         revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(claims.admin),
     }
     .insert(&state.db)
     .await?;

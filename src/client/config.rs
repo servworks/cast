@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 pub use oath::client::{ClientApp, ClientConfig as Config, ServerProfile as Server};
 
 pub const APP: ClientApp = ClientApp::new("cast", "CAST");
@@ -60,12 +60,32 @@ pub fn resolve_server(config: &Config, name: Option<&str>) -> Result<Server> {
     Ok(profile)
 }
 
+const MAX_SECRET_STDIN_BYTES: usize = 64 * 1024;
+
 pub fn read_token(mut input: impl std::io::BufRead) -> Result<String> {
     let mut token = String::new();
     input.read_line(&mut token)?;
     let token = token.trim_end_matches(['\r', '\n']).to_owned();
     ensure!(!token.is_empty(), "no token on stdin");
     Ok(token)
+}
+
+pub fn read_secret_stdin(input: impl std::io::Read) -> Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    input
+        .take((MAX_SECRET_STDIN_BYTES + 2) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.ends_with(b"\n") {
+        buf.pop();
+    }
+    ensure!(
+        buf.len() <= MAX_SECRET_STDIN_BYTES,
+        "secret value exceeds {MAX_SECRET_STDIN_BYTES} bytes"
+    );
+    let value = String::from_utf8(buf).context("secret value on stdin must be valid UTF-8")?;
+    ensure!(!value.is_empty(), "no value on stdin");
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -122,6 +142,19 @@ mod transport_tests {
         }
         assert_eq!(read_token(&b"secret-token\n"[..])?, "secret-token");
         assert!(read_token(&b"\n"[..]).is_err());
+        let pem = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----";
+        assert_eq!(read_secret_stdin(format!("{pem}\n").as_bytes())?, pem);
+        assert_eq!(
+            read_secret_stdin(format!("{pem}\n\n").as_bytes())?,
+            format!("{pem}\n")
+        );
+        let max_valid = format!("{}\n", "x".repeat(MAX_SECRET_STDIN_BYTES));
+        assert_eq!(
+            read_secret_stdin(max_valid.as_bytes())?.len(),
+            MAX_SECRET_STDIN_BYTES
+        );
+        let too_large = "x".repeat(MAX_SECRET_STDIN_BYTES + 1);
+        assert!(read_secret_stdin(too_large.as_bytes()).is_err());
 
         let mut cfg = Config {
             default_server: Some("plain".into()),

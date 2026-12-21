@@ -63,6 +63,8 @@ async fn issue_token(state: &AppState, pattern: &str, permissions: Permissions) 
         expiry: Set(claims.exp as i64),
         issued_by: Set("test".into()),
         revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(claims.admin),
     }
     .insert(&state.db)
     .await?;
@@ -1773,5 +1775,85 @@ async fn phase3_non_destructive_restart_compare_job_control_publications_and_ric
             .is_none()
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn rotate_key_reencrypts_webhook_secrets() -> Result<()> {
+    let old_key = "11".repeat(32);
+    let new_key = "22".repeat(32);
+    let (root, mut state) = setup_app(Some(&old_key)).await?;
+    let admin = issue_token(
+        &state,
+        "*/*",
+        Permissions {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let app = api::router(state.clone());
+    let created = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/api/v1/webhooks",
+            Some(&admin),
+            json!({
+                "url": "https://hooks.example.org/cast",
+                "format": "generic",
+                "events": ["run.failed"],
+                "secret": "whsec-before-rotation"
+            }),
+        ))
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let wh_id = json_of(created).await?["id"].as_str().unwrap().to_owned();
+
+    let before = cast::server::database::entities::webhook::Entity::find_by_id(&wh_id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    let old_ct = before.secret_ciphertext.clone().unwrap();
+    assert!(old_ct.starts_with("v1:"));
+
+    let old_key_file = root.path().join("old.key");
+    let new_key_file = root.path().join("new.key");
+    std::fs::write(&old_key_file, &old_key)?;
+    std::fs::write(&new_key_file, &new_key)?;
+    let cfg_mut = std::sync::Arc::make_mut(&mut state.config);
+    cfg_mut.secrets.key_file = Some(new_key_file);
+    cfg_mut.secrets.previous_key_files = vec![old_key_file];
+
+    let app = api::router(state.clone());
+    let resp = app
+        .oneshot(req(
+            "POST",
+            "/api/v1/secrets/rotate-key",
+            Some(&admin),
+            Value::Null,
+        ))
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_of(resp).await?;
+    assert_eq!(body["rotated"], 1);
+
+    std::sync::Arc::make_mut(&mut state.config)
+        .secrets
+        .previous_key_files
+        .clear();
+
+    let after = cast::server::database::entities::webhook::Entity::find_by_id(&wh_id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    let new_ct = after.secret_ciphertext.clone().unwrap();
+    assert!(new_ct.starts_with("v1:"));
+    assert_ne!(new_ct, old_ct);
+    assert_eq!(
+        cast::server::webhooks::decrypt_secret(&state, &wh_id, &new_ct).await?,
+        "whsec-before-rotation"
+    );
     Ok(())
 }

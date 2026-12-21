@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::server::{
     AppState, database,
-    database::entities::{repo, run, secret, setting, worker_policy},
+    database::entities::{repo, run, secret, setting, webhook, worker_policy},
 };
 
 const VALUE_BYTES: usize = 64 * 1024;
@@ -344,7 +344,7 @@ pub async fn patch(
     Ok(Some(to_listed(updated)?))
 }
 
-/// Re-encrypts all stored secrets and daemon credentials with the current primary key.
+/// Re-encrypts all stored secrets, daemon credentials, and webhook secrets with the current primary key.
 pub async fn rotate_all_secrets(state: &AppState) -> Result<usize> {
     let keys = load_keys(state).await?;
     let primary = &keys[0];
@@ -383,6 +383,29 @@ pub async fn rotate_all_secrets(state: &AppState) -> Result<usize> {
         record.key_id = Some(primary.id.clone());
         let mut active = row.into_active_model();
         active.value = Set(serde_json::to_string(&record)?);
+        active.update(&tx).await?;
+        rotated += 1;
+    }
+    let webhook_rows = webhook::Entity::find()
+        .filter(webhook::Column::SecretCiphertext.is_not_null())
+        .all(&tx)
+        .await?;
+    for row in webhook_rows {
+        let Some(ref stored) = row.secret_ciphertext else {
+            continue;
+        };
+        let Some(rest) = stored.strip_prefix("v1:") else {
+            continue;
+        };
+        let (nonce, ciphertext) = rest
+            .split_once(':')
+            .with_context(|| format!("malformed webhook secret ciphertext for {}", row.id))?;
+        let aad = format!("webhook:{}", row.id);
+        let plain = decrypt_with_keys(&keys, &aad, nonce, ciphertext)
+            .with_context(|| format!("decrypting webhook {} secret during rotation", row.id))?;
+        let (new_nonce, new_ciphertext) = encrypt_with_key(primary, &aad, &plain)?;
+        let mut active = row.into_active_model();
+        active.secret_ciphertext = Set(Some(format!("v1:{new_nonce}:{new_ciphertext}")));
         active.update(&tx).await?;
         rotated += 1;
     }

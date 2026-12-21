@@ -9,7 +9,10 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
+    TransactionTrait, sea_query::Expr,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -54,6 +57,8 @@ async fn list_tokens(
                 "jti": row.id,
                 "subject": row.subject,
                 "name": row.name,
+                "admin": row.admin,
+                "parent_jti": row.parent_jti,
                 "scopes": row.scopes,
                 "expires_at": row.expiry,
                 "revoked": row.revoked,
@@ -190,6 +195,8 @@ async fn create_token(
         expiry: Set(expires_at),
         issued_by: Set(issued_by.clone()),
         revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(claims.admin),
     }
     .insert(&state.db)
     .await?;
@@ -216,6 +223,8 @@ fn token_row_json(row: token::Model) -> Value {
         "jti": row.id,
         "subject": row.subject,
         "name": row.name,
+        "admin": row.admin,
+        "parent_jti": row.parent_jti,
         "scopes": row.scopes,
         "expires_at": row.expiry,
         "revoked": row.revoked,
@@ -269,14 +278,6 @@ async fn rotate_token(
     if jti.is_empty() || jti.len() > 256 || jti.chars().any(char::is_control) {
         return Err(ApiError::BadRequest("invalid token jti".into()));
     }
-    let existing = token::Entity::find_by_id(&jti)
-        .one(&state.db)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if existing.revoked {
-        return Err(ApiError::Conflict);
-    }
-
     let trimmed: Vec<u8> = body
         .iter()
         .copied()
@@ -288,6 +289,15 @@ async fn rotate_token(
         serde_json::from_slice(&trimmed)
             .map_err(|e| ApiError::BadRequest(format!("invalid rotate body: {e}")))?
     };
+
+    let tx = state.db.begin().await?;
+    let existing = token::Entity::find_by_id(&jti)
+        .one(&tx)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if existing.revoked || access::is_jti_revoked_chain(&tx, &jti).await? {
+        return Err(ApiError::Conflict);
+    }
 
     let now_secs = oath::token::unix_now();
     let validity = if let Some(secs) = req.validity_secs {
@@ -307,7 +317,7 @@ async fn rotate_token(
     let access: Access = serde_json::from_value(existing.scopes.clone()).unwrap_or_default();
     let is_admin = req
         .admin
-        .unwrap_or_else(|| access.repos.get("*/*").is_some_and(|p| p.admin));
+        .unwrap_or_else(|| existing.admin || access.repos.get("*/*").is_some_and(|p| p.admin));
     let alg = req
         .alg
         .as_deref()
@@ -317,6 +327,7 @@ async fn rotate_token(
 
     let subject = existing.subject.clone();
     let token_name = existing.name.clone();
+    let parent_jti = existing.parent_jti.clone();
     let (encoded, claims, used_alg) = key
         .issue_with_options(subject.clone(), validity, is_admin, access, alg, None)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
@@ -327,9 +338,15 @@ async fn rotate_token(
     let issued_by = format!("api:{}", identity.sub);
     let created_at = database::now();
 
-    let mut old_active = existing.into_active_model();
-    old_active.revoked = Set(true);
-    old_active.update(&state.db).await?;
+    let updated = token::Entity::update_many()
+        .col_expr(token::Column::Revoked, Expr::value(true))
+        .filter(token::Column::Id.eq(&jti))
+        .filter(token::Column::Revoked.eq(false))
+        .exec(&tx)
+        .await?;
+    if updated.rows_affected != 1 {
+        return Err(ApiError::Conflict);
+    }
 
     token::ActiveModel {
         id: Set(claims.jti.clone()),
@@ -339,9 +356,12 @@ async fn rotate_token(
         expiry: Set(expires_at),
         issued_by: Set(issued_by.clone()),
         revoked: Set(false),
+        parent_jti: Set(parent_jti.clone()),
+        admin: Set(claims.admin),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
+    tx.commit().await?;
 
     Ok((
         StatusCode::CREATED,
@@ -349,6 +369,7 @@ async fn rotate_token(
             "token": encoded,
             "jti": claims.jti,
             "replaced_jti": jti,
+            "parent_jti": parent_jti,
             "subject": claims.sub,
             "name": token_name,
             "alg": used_alg.as_str(),
@@ -384,6 +405,8 @@ async fn revoke_token(
             expiry: Set(0),
             issued_by: Set(format!("api:{}", identity.sub)),
             revoked: Set(true),
+            parent_jti: Set(None),
+            admin: Set(false),
         }
         .insert(&state.db)
         .await?;

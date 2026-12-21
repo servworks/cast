@@ -99,6 +99,8 @@ impl Fixture {
             expiry: Set(claims.exp as i64),
             issued_by: Set("fixture".into()),
             revoked: Set(false),
+            parent_jti: Set(None),
+            admin: Set(claims.admin),
         }
         .insert(&self.state.db)
         .await?;

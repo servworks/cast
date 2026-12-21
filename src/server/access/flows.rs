@@ -16,6 +16,7 @@ pub(crate) struct CliLoginScope {
     pub admin: bool,
     pub access: Access,
     pub max_exp: Option<u64>,
+    pub parent_jti: Option<String>,
 }
 
 #[derive(Default)]
@@ -32,6 +33,7 @@ impl AuthFlows {
         access: Access,
         state: String,
         max_exp: Option<u64>,
+        parent_jti: Option<String>,
     ) -> Result<String, ApiError> {
         self.inner
             .mint_web_code(
@@ -41,6 +43,7 @@ impl AuthFlows {
                     admin,
                     access,
                     max_exp,
+                    parent_jti,
                 },
             )
             .map_err(|_| ApiError::TooManyRequests)

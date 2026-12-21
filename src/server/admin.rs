@@ -193,34 +193,12 @@ pub enum DbCommand {
     Migrate,
 }
 
-fn write_key_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    use std::{
-        io::Write,
-        os::unix::fs::{DirBuilderExt, PermissionsExt},
-    };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode))?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
-}
-
 fn run_keygen(global: &GlobalArgs, alg: &str, out: Option<&Path>) -> Result<u8> {
     match alg.to_ascii_lowercase().as_str() {
         "hs512" => {
             let encoded = oath::token::generate_hs512_key_b64();
             if let Some(path) = out {
-                write_key_file(path, format!("{encoded}\n").as_bytes(), 0o600)?;
+                oath::token::write_secret_file(path, &encoded)?;
                 let val = json!({
                     "alg": "HS512",
                     "secret_file": path.display().to_string(),
@@ -237,11 +215,10 @@ fn run_keygen(global: &GlobalArgs, alg: &str, out: Option<&Path>) -> Result<u8> 
         "mldsa65" | "ml-dsa-65" => {
             let (seed_b64, pk_b64) = oath::token::generate_mldsa65_keypair_b64();
             if let Some(path) = out {
-                write_key_file(path, format!("{seed_b64}\n").as_bytes(), 0o600)?;
-                let mut pub_os = path.as_os_str().to_owned();
-                pub_os.push(".pub");
-                let pub_path = PathBuf::from(pub_os);
-                write_key_file(&pub_path, format!("{pk_b64}\n").as_bytes(), 0o644)?;
+                oath::token::write_secret_file(path, &seed_b64)?;
+                let pub_path = oath::token::pubkey_path_for(path);
+                std::fs::write(&pub_path, format!("{pk_b64}\n"))
+                    .with_context(|| format!("writing {}", pub_path.display()))?;
                 let val = json!({
                     "alg": "ML-DSA-65",
                     "secret_file": path.display().to_string(),
@@ -303,7 +280,11 @@ pub async fn execute(
         let report =
             crate::server::recipes::check(worktree.clone(), branch.clone(), default_branch.clone())
                 .await?;
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        emit_output(global, &report, |_| {
+            if let Ok(pretty) = serde_json::to_string_pretty(&report) {
+                println!("{pretty}");
+            }
+        })?;
         let mut failed = report.error.is_some();
         if let (Some(repo), Ok(config)) = (repo, report.config()) {
             let state = AppState::connect(Config::load(&config_path)?).await?;
@@ -326,14 +307,22 @@ pub async fn execute(
     if let AdminCommand::ImportState { state_dir, dry_run } = &command {
         let snapshot = crate::server::import_state::Snapshot::load(state_dir)?;
         if *dry_run {
-            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            emit_output(global, &snapshot, |_| {
+                if let Ok(pretty) = serde_json::to_string_pretty(&snapshot) {
+                    println!("{pretty}");
+                }
+            })?;
             return Ok(0);
         }
         let config = Config::load(&config_path)?;
         tokio::fs::create_dir_all(&config.state.path).await?;
         let db = database::connect(&config.database.url).await?;
         let report = snapshot.apply(&db).await?;
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        emit_output(global, &report, |_| {
+            if let Ok(pretty) = serde_json::to_string_pretty(&report) {
+                println!("{pretty}");
+            }
+        })?;
         eprintln!(
             "Repositories are staged disabled. Start/restart cast serve to reconcile builders; review credentials and host keys before enabling repositories."
         );
@@ -521,6 +510,8 @@ pub async fn execute(
                         expiry: Set(0),
                         issued_by: Set("tombstone".into()),
                         revoked: Set(true),
+                        parent_jti: Set(None),
+                        admin: Set(false),
                     }
                     .insert(&db)
                     .await?;
@@ -694,6 +685,8 @@ async fn issue(
         expiry: Set(i64::try_from(claims.exp)?),
         issued_by: Set("cast admin".into()),
         revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(claims.admin),
     }
     .insert(db)
     .await?;

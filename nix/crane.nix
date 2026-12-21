@@ -22,7 +22,7 @@ let
       };
     };
     pname = "cast";
-    version = "0.1.10";
+    version = (builtins.fromTOML (builtins.readFile (root + "/Cargo.toml"))).package.version;
     strictDeps = true;
     nativeBuildInputs = [
       pkgs.buildPackages.pkg-config

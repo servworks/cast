@@ -8,7 +8,7 @@ use axum::{
     Form, Json, Router,
     body::Bytes,
     extract::{ConnectInfo, Path, Query, State},
-    http::{Extensions, HeaderMap, StatusCode, header},
+    http::{Extensions, HeaderMap, HeaderValue, StatusCode, header},
     middleware,
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
@@ -63,13 +63,15 @@ pub fn routes() -> Router<AppState> {
 async fn private_response(mut response: Response) -> Response {
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    response
-        .headers_mut()
-        .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-    response
-        .headers_mut()
-        .insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     response
 }
 
@@ -220,12 +222,18 @@ async fn cli_login(
 
     let (admin, access) = caller_scope(&identity);
     let max_exp = identity.claims.as_ref().map(|claims| claims.exp);
+    let parent_jti = identity
+        .claims
+        .as_ref()
+        .filter(|claims| !claims.jti.is_empty())
+        .map(|claims| claims.jti.clone());
     let code = state.auth_flows.mint_cli_code(
         identity.sub,
         admin,
         access,
         query.state.clone(),
         max_exp,
+        parent_jti,
     )?;
     callback
         .query_pairs_mut()
@@ -249,6 +257,7 @@ struct CliExchangeRequest {
     state: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mint_login_token(
     state: &AppState,
     sub: String,
@@ -257,6 +266,7 @@ async fn mint_login_token(
     issued_by: &str,
     default_ttl: Duration,
     max_exp: Option<u64>,
+    parent_jti: Option<String>,
 ) -> Result<Json<TokenExchangeResponse>, ApiError> {
     let key = state
         .token_key
@@ -294,6 +304,8 @@ async fn mint_login_token(
         expiry: Set(expiry),
         issued_by: Set(issued_by.to_owned()),
         revoked: Set(false),
+        parent_jti: Set(parent_jti),
+        admin: Set(claims.admin),
     }
     .insert(&state.db)
     .await?;
@@ -313,6 +325,11 @@ async fn cli_exchange(
     let entry = state
         .auth_flows
         .consume_cli_code(&input.code, &input.state)?;
+    if let Some(ref parent_jti) = entry.scope.parent_jti
+        && super::is_jti_revoked_chain(&state.db, parent_jti).await?
+    {
+        return Err(ApiError::Unauthorized);
+    }
     mint_login_token(
         &state,
         entry.sub,
@@ -321,6 +338,7 @@ async fn cli_exchange(
         "cli-login",
         LOGIN_TOKEN_VALIDITY,
         entry.scope.max_exp,
+        entry.scope.parent_jti,
     )
     .await
 }
@@ -361,7 +379,15 @@ fn access_within_caller(requested: &Access, caller_admin: bool, caller: &Access)
         let mut merged = Permissions::default();
         for (pat, granted) in &caller.repos {
             let covers = pat == req_pat
-                || (pat == "*/*" && req_pat.matches('/').count() == 1)
+                || (pat == "*/*"
+                    && !req_pat.contains("**")
+                    && req_pat.split_once('/').is_some_and(|(a, b)| {
+                        !a.is_empty()
+                            && !b.is_empty()
+                            && !b.contains('/')
+                            && !a.contains("**")
+                            && !b.contains("**")
+                    }))
                 || oath::claims::pattern_covered_by(pat, req_pat, true);
             if covers {
                 merged.merge_or(granted);
@@ -657,11 +683,16 @@ async fn ssh_verify(
     {
         return Err(ApiError::Unauthorized);
     }
-    if let Some(ref parent_jti) = row.parent_jti
-        && let Some(parent) = token::Entity::find_by_id(parent_jti).one(&state.db).await?
-        && (parent.revoked || (parent.expiry > 0 && unix_now() >= parent.expiry as u64))
-    {
-        return Err(ApiError::Unauthorized);
+    if let Some(ref parent_jti) = row.parent_jti {
+        if super::is_jti_revoked_chain(&state.db, parent_jti).await? {
+            return Err(ApiError::Unauthorized);
+        }
+        if let Some(parent) = token::Entity::find_by_id(parent_jti).one(&state.db).await?
+            && parent.expiry > 0
+            && unix_now() >= parent.expiry as u64
+        {
+            return Err(ApiError::Unauthorized);
+        }
     }
     let access: Access = serde_json::from_str(&row.permissions_json)
         .map_err(|error| ApiError::Internal(error.into()))?;
@@ -674,6 +705,7 @@ async fn ssh_verify(
         "ssh-login",
         SSH_LOGIN_TOKEN_VALIDITY,
         max_exp,
+        row.parent_jti,
     )
     .await
 }
@@ -702,6 +734,8 @@ pub async fn upsert_revocation_tombstone(
         expiry: Set(expires_at.unwrap_or(0)),
         issued_by: Set("revocation".into()),
         revoked: Set(true),
+        parent_jti: Set(None),
+        admin: Set(false),
     })
     .on_conflict(
         OnConflict::column(token::Column::Id)
@@ -759,4 +793,66 @@ async fn receive_revocation(
         .map_err(ApiError::Internal)?;
     }
     Ok(Json(json!({ "revoked": payload.revoked, "jti": jti })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_access(pat: &str) -> Access {
+        Access {
+            repos: BTreeMap::from([(
+                pat.to_owned(),
+                Permissions {
+                    read: true,
+                    ..Default::default()
+                },
+            )]),
+            exec: false,
+        }
+    }
+
+    #[test]
+    fn access_within_caller_blocks_double_star_bypass() {
+        assert!(!access_within_caller(
+            &read_access("team/**"),
+            false,
+            &read_access("team/*"),
+        ));
+        assert!(!access_within_caller(
+            &read_access("**"),
+            false,
+            &read_access("*"),
+        ));
+        assert!(!access_within_caller(
+            &read_access("*/**"),
+            false,
+            &read_access("*/*"),
+        ));
+        assert!(!access_within_caller(
+            &read_access("**/secret"),
+            false,
+            &read_access("*/*"),
+        ));
+        assert!(!access_within_caller(
+            &read_access("team/a/b"),
+            false,
+            &read_access("*/*"),
+        ));
+        assert!(access_within_caller(
+            &read_access("team/app"),
+            false,
+            &read_access("*/*"),
+        ));
+        assert!(access_within_caller(
+            &read_access("team/*"),
+            false,
+            &read_access("*/*"),
+        ));
+        assert!(access_within_caller(
+            &read_access("team/app"),
+            false,
+            &read_access("team/*"),
+        ));
+    }
 }

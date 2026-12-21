@@ -51,6 +51,7 @@ impl MigratorTrait for Migrator {
             Box::new(PlatformMaturity),
             Box::new(ProvenanceAndWebhooks),
             Box::new(SshKeyParentJti),
+            Box::new(TokenParentJtiAndAdmin),
         ]
     }
 }
@@ -437,22 +438,63 @@ impl MigrationName for SshKeyParentJti {
 impl MigrationTrait for SshKeyParentJti {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let db = manager.get_connection();
-        for sql in [
-            "ALTER TABLE \"ssh_key\" ADD COLUMN \"parent_jti\" text",
-            "ALTER TABLE \"ssh_key\" ADD COLUMN \"expires_at\" bigint",
-        ] {
-            db.execute_unprepared(sql).await?;
+        if !manager.has_column("ssh_key", "parent_jti").await? {
+            db.execute_unprepared("ALTER TABLE \"ssh_key\" ADD COLUMN \"parent_jti\" text")
+                .await?;
+        }
+        if !manager.has_column("ssh_key", "expires_at").await? {
+            db.execute_unprepared("ALTER TABLE \"ssh_key\" ADD COLUMN \"expires_at\" bigint")
+                .await?;
         }
         Ok(())
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let db = manager.get_connection();
-        for sql in [
-            "ALTER TABLE \"ssh_key\" DROP COLUMN \"expires_at\"",
-            "ALTER TABLE \"ssh_key\" DROP COLUMN \"parent_jti\"",
-        ] {
-            db.execute_unprepared(sql).await?;
+        if manager.has_column("ssh_key", "expires_at").await? {
+            db.execute_unprepared("ALTER TABLE \"ssh_key\" DROP COLUMN \"expires_at\"")
+                .await?;
+        }
+        if manager.has_column("ssh_key", "parent_jti").await? {
+            db.execute_unprepared("ALTER TABLE \"ssh_key\" DROP COLUMN \"parent_jti\"")
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+struct TokenParentJtiAndAdmin;
+impl MigrationName for TokenParentJtiAndAdmin {
+    fn name(&self) -> &str {
+        "m0030_token_parent_jti_and_admin"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for TokenParentJtiAndAdmin {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        if !manager.has_column("token", "parent_jti").await? {
+            db.execute_unprepared("ALTER TABLE \"token\" ADD COLUMN \"parent_jti\" text")
+                .await?;
+        }
+        if !manager.has_column("token", "admin").await? {
+            db.execute_unprepared(
+                "ALTER TABLE \"token\" ADD COLUMN \"admin\" boolean NOT NULL DEFAULT false",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        if manager.has_column("token", "admin").await? {
+            db.execute_unprepared("ALTER TABLE \"token\" DROP COLUMN \"admin\"")
+                .await?;
+        }
+        if manager.has_column("token", "parent_jti").await? {
+            db.execute_unprepared("ALTER TABLE \"token\" DROP COLUMN \"parent_jti\"")
+                .await?;
         }
         Ok(())
     }

@@ -535,6 +535,8 @@ async fn bearer_auth_never_falls_back_and_never_mints_browser_sessions() -> Resu
         expiry: Set(claims.exp as i64),
         issued_by: Set("test".into()),
         revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(claims.admin),
     }
     .insert(&state.db)
     .await?;
@@ -781,6 +783,8 @@ async fn unified_auth_endpoints_jti_policy_and_ssh_login_work() -> Result<()> {
         expiry: Set(0),
         issued_by: Set("tombstone".into()),
         revoked: Set(true),
+        parent_jti: Set(None),
+        admin: Set(false),
     }
     .insert(&state.db)
     .await?;
@@ -1330,6 +1334,8 @@ async fn cli_login_csrf_callback_expiry_cap_proxy_dups_and_ssh_rate_limit() -> R
         expiry: Set(alice_read_claims.exp as i64),
         issued_by: Set("test".into()),
         revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(alice_read_claims.admin),
     }
     .insert(&state.db)
     .await?;
@@ -1544,5 +1550,537 @@ async fn cli_login_csrf_callback_expiry_cap_proxy_dups_and_ssh_rate_limit() -> R
         ))
         .await?;
     assert_eq!(over_cap.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn glob_double_star_rejected_on_ssh_key_registration() -> Result<()> {
+    let (root, state) = app(false).await?;
+    let router = router(state.clone());
+    let kp = root.path().join("glob_key");
+    let st = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&kp)
+        .status()?;
+    assert!(st.success());
+    let pubkey = std::fs::read_to_string(kp.with_extension("pub"))?
+        .trim()
+        .to_owned();
+
+    let mint = |pat: &str| {
+        let (tok, _, _) = state
+            .token_key
+            .as_ref()
+            .unwrap()
+            .issue_with_options(
+                "alice".into(),
+                Duration::from_secs(600),
+                false,
+                Access {
+                    repos: BTreeMap::from([(
+                        pat.to_owned(),
+                        Permissions {
+                            read: true,
+                            ..Default::default()
+                        },
+                    )]),
+                    exec: false,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        format!("Bearer {tok}")
+    };
+
+    for (caller_pat, requested_pat) in [
+        ("team/*", "team/**"),
+        ("*", "**"),
+        ("*/*", "*/**"),
+        ("*/*", "**/secret"),
+    ] {
+        let hdr = mint(caller_pat);
+        let resp = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/ssh-keys",
+                &[
+                    ("authorization", hdr.as_str()),
+                    ("content-type", "application/json"),
+                ],
+                &json!({
+                    "name": "esc-glob",
+                    "public_key": pubkey,
+                    "permissions": { "repos": { requested_pat: { "read": true } } }
+                })
+                .to_string(),
+            ))
+            .await?;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "caller {caller_pat} must not mint {requested_pat}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_admin_token_rotation_preserves_admin_and_double_rotate_conflicts() -> Result<()> {
+    let (_root, state) = app(false).await?;
+    let router = router(state.clone());
+
+    let (bootstrap_tok, bootstrap_claims, _) =
+        state.token_key.as_ref().unwrap().issue_with_options(
+            "root-admin".into(),
+            Duration::from_secs(3600),
+            true,
+            Access::default(),
+            None,
+            None,
+        )?;
+    token::ActiveModel {
+        id: Set(bootstrap_claims.jti),
+        name: Set("root-admin".into()),
+        subject: Set("root-admin".into()),
+        scopes: Set(serde_json::to_value(&bootstrap_claims.access)?),
+        expiry: Set(bootstrap_claims.exp as i64),
+        issued_by: Set("test".into()),
+        revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(true),
+    }
+    .insert(&state.db)
+    .await?;
+    let admin_hdr = format!("Bearer {bootstrap_tok}");
+
+    let created = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/tokens",
+            &[
+                ("authorization", admin_hdr.as_str()),
+                ("content-type", "application/json"),
+            ],
+            &json!({
+                "subject": "halo-ui",
+                "name": "halo-ui",
+                "validity_secs": 3600,
+                "admin": true
+            })
+            .to_string(),
+        ))
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json = json_body(created).await?;
+    let halo_jti = created_json["jti"].as_str().unwrap().to_owned();
+    assert_eq!(created_json["admin"], true);
+
+    let rotated = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/api/v1/tokens/{halo_jti}/rotate"),
+            &[("authorization", admin_hdr.as_str())],
+            "",
+        ))
+        .await?;
+    assert_eq!(rotated.status(), StatusCode::CREATED);
+    let rotated_json = json_body(rotated).await?;
+    assert_eq!(rotated_json["admin"], true);
+    let rotated_tok = rotated_json["token"].as_str().unwrap().to_owned();
+    let rotated_jti = rotated_json["jti"].as_str().unwrap().to_owned();
+    let rotated_hdr = format!("Bearer {rotated_tok}");
+
+    let whoami = router
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/auth/whoami",
+            &[("authorization", rotated_hdr.as_str())],
+            "",
+        ))
+        .await?;
+    assert_eq!(whoami.status(), StatusCode::OK);
+    assert_eq!(json_body(whoami).await?["admin"], true);
+
+    let list_resp = router
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/tokens",
+            &[("authorization", rotated_hdr.as_str())],
+            "",
+        ))
+        .await?;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+
+    let second = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/api/v1/tokens/{halo_jti}/rotate"),
+            &[("authorization", admin_hdr.as_str())],
+            "",
+        ))
+        .await?;
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+
+    let r1 = router.clone().oneshot(request(
+        "POST",
+        &format!("/api/v1/tokens/{rotated_jti}/rotate"),
+        &[("authorization", admin_hdr.as_str())],
+        "",
+    ));
+    let r2 = router.clone().oneshot(request(
+        "POST",
+        &format!("/api/v1/tokens/{rotated_jti}/rotate"),
+        &[("authorization", admin_hdr.as_str())],
+        "",
+    ));
+    let (res1, res2) = tokio::join!(r1, r2);
+    let mut statuses = [res1?.status(), res2?.status()];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn transitive_parent_jti_cascade_and_fail_closed_chains() -> Result<()> {
+    let (root, state) = app(false).await?;
+    let router = router(state.clone());
+
+    let (t1_tok, t1_claims, _) = state.token_key.as_ref().unwrap().issue_with_options(
+        "alice".into(),
+        Duration::from_secs(3600),
+        true,
+        Access::default(),
+        None,
+        None,
+    )?;
+    token::ActiveModel {
+        id: Set(t1_claims.jti.clone()),
+        name: Set("t1".into()),
+        subject: Set("alice".into()),
+        scopes: Set(serde_json::to_value(&t1_claims.access)?),
+        expiry: Set(t1_claims.exp as i64),
+        issued_by: Set("test".into()),
+        revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(true),
+    }
+    .insert(&state.db)
+    .await?;
+    let t1_hdr = format!("Bearer {t1_tok}");
+
+    let login = router
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/auth/cli-login?callback=http://127.0.0.1:4321/cb&state=0123456789abcdef",
+            &[("authorization", t1_hdr.as_str())],
+            "",
+        ))
+        .await?;
+    assert_eq!(login.status(), StatusCode::FOUND);
+    let loc = login.headers()["location"].to_str()?.to_owned();
+    let loc_url = url::Url::parse(&loc)?;
+    let code = loc_url
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+
+    let exch = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/auth/cli-exchange",
+            &[("content-type", "application/json")],
+            &json!({"code": code, "state": "0123456789abcdef"}).to_string(),
+        ))
+        .await?;
+    assert_eq!(exch.status(), StatusCode::OK);
+    let exch_json = json_body(exch).await?;
+    let t2_tok = exch_json["token"].as_str().unwrap().to_owned();
+    let t2_jti = exch_json["jti"].as_str().unwrap().to_owned();
+    let t2_hdr = format!("Bearer {t2_tok}");
+
+    let t2_row = token::Entity::find_by_id(&t2_jti)
+        .one(&state.db)
+        .await?
+        .unwrap();
+    assert_eq!(t2_row.parent_jti.as_deref(), Some(t1_claims.jti.as_str()));
+    assert!(t2_row.admin);
+
+    let kp = root.path().join("chain_key");
+    let st = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&kp)
+        .status()?;
+    assert!(st.success());
+    let pubkey = std::fs::read_to_string(kp.with_extension("pub"))?
+        .trim()
+        .to_owned();
+
+    let k2_resp = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/auth/ssh-keys",
+            &[
+                ("authorization", t2_hdr.as_str()),
+                ("content-type", "application/json"),
+            ],
+            &json!({"name": "k2", "public_key": pubkey}).to_string(),
+        ))
+        .await?;
+    assert_eq!(k2_resp.status(), StatusCode::CREATED);
+    assert_eq!(json_body(k2_resp).await?["parent_jti"], t2_jti);
+
+    let try_ssh = |router: Router| {
+        let priv_path = kp.clone();
+        let pub_str = pubkey.clone();
+        async move {
+            let chal = router
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/api/v1/auth/ssh/challenge",
+                    &[("content-type", "application/json")],
+                    r#"{"username":"alice"}"#,
+                ))
+                .await?;
+            assert_eq!(chal.status(), StatusCode::OK);
+            let cj = json_body(chal).await?;
+            let cid = cj["challenge_id"].as_str().unwrap().to_owned();
+            let ch = cj["challenge"].as_str().unwrap().to_owned();
+            let mut signer = tokio::process::Command::new("ssh-keygen")
+                .args(["-Y", "sign", "-f"])
+                .arg(&priv_path)
+                .args(["-n", "servworks-login:cast"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            {
+                use tokio::io::AsyncWriteExt;
+                signer
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(ch.as_bytes())
+                    .await?;
+            }
+            let signed = signer.wait_with_output().await?;
+            assert!(signed.status.success());
+            let sig = String::from_utf8(signed.stdout)?;
+            let res = router
+                .oneshot(request(
+                    "POST",
+                    "/api/v1/auth/ssh/verify",
+                    &[("content-type", "application/json")],
+                    &json!({"challenge_id": cid, "public_key": pub_str, "signature": sig})
+                        .to_string(),
+                ))
+                .await?;
+            Ok::<Response, anyhow::Error>(res)
+        }
+    };
+
+    let t3_resp = try_ssh(router.clone()).await?;
+    assert_eq!(t3_resp.status(), StatusCode::OK);
+    let t3_json = json_body(t3_resp).await?;
+    let t3_tok = t3_json["token"].as_str().unwrap().to_owned();
+    let t3_hdr = format!("Bearer {t3_tok}");
+
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/whoami",
+                &[("authorization", t2_hdr.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/whoami",
+                &[("authorization", t3_hdr.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    token::Entity::update_many()
+        .col_expr(token::Column::Revoked, Expr::value(true))
+        .filter(token::Column::Id.eq(&t1_claims.jti))
+        .exec(&state.db)
+        .await?;
+
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/whoami",
+                &[("authorization", t2_hdr.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/whoami",
+                &[("authorization", t3_hdr.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        try_ssh(router.clone()).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Separate admin token verifies rotating T2 fails when ancestor T1 is revoked.
+    let (other_admin_tok, _, _) = state.token_key.as_ref().unwrap().issue_with_options(
+        "admin2".into(),
+        Duration::from_secs(3600),
+        true,
+        Access::default(),
+        None,
+        None,
+    )?;
+    let other_admin_hdr = format!("Bearer {other_admin_tok}");
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/api/v1/tokens/{t2_jti}/rotate"),
+                &[("authorization", other_admin_hdr.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // Cycle A -> B -> A fails closed with 401.
+    let (cyc_a_tok, cyc_a_claims, _) = state.token_key.as_ref().unwrap().issue_with_options(
+        "cyc".into(),
+        Duration::from_secs(600),
+        false,
+        Access::default(),
+        None,
+        None,
+    )?;
+    let (_, cyc_b_claims, _) = state.token_key.as_ref().unwrap().issue_with_options(
+        "cyc".into(),
+        Duration::from_secs(600),
+        false,
+        Access::default(),
+        None,
+        None,
+    )?;
+    token::ActiveModel {
+        id: Set(cyc_a_claims.jti.clone()),
+        name: Set("cyc-a".into()),
+        subject: Set("cyc".into()),
+        scopes: Set(json!({})),
+        expiry: Set(cyc_a_claims.exp as i64),
+        issued_by: Set("test".into()),
+        revoked: Set(false),
+        parent_jti: Set(Some(cyc_b_claims.jti.clone())),
+        admin: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+    token::ActiveModel {
+        id: Set(cyc_b_claims.jti.clone()),
+        name: Set("cyc-b".into()),
+        subject: Set("cyc".into()),
+        scopes: Set(json!({})),
+        expiry: Set(cyc_b_claims.exp as i64),
+        issued_by: Set("test".into()),
+        revoked: Set(false),
+        parent_jti: Set(Some(cyc_a_claims.jti.clone())),
+        admin: Set(false),
+    }
+    .insert(&state.db)
+    .await?;
+    let cyc_hdr = format!("Bearer {cyc_a_tok}");
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/whoami",
+                &[("authorization", cyc_hdr.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Depth > 16 chain fails closed with 401.
+    let mut prev_jti: Option<String> = None;
+    let mut leaf_tok = String::new();
+    for i in 0..17 {
+        let (tok, claims, _) = state.token_key.as_ref().unwrap().issue_with_options(
+            "deep".into(),
+            Duration::from_secs(600),
+            false,
+            Access::default(),
+            None,
+            None,
+        )?;
+        token::ActiveModel {
+            id: Set(claims.jti.clone()),
+            name: Set(format!("deep-{i}")),
+            subject: Set("deep".into()),
+            scopes: Set(json!({})),
+            expiry: Set(claims.exp as i64),
+            issued_by: Set("test".into()),
+            revoked: Set(false),
+            parent_jti: Set(prev_jti.take()),
+            admin: Set(false),
+        }
+        .insert(&state.db)
+        .await?;
+        prev_jti = Some(claims.jti);
+        leaf_tok = tok;
+    }
+    let deep_hdr = format!("Bearer {leaf_tok}");
+    assert_eq!(
+        router
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/whoami",
+                &[("authorization", deep_hdr.as_str())],
+                "",
+            ))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
     Ok(())
 }

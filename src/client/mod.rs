@@ -1974,7 +1974,7 @@ async fn config_cmd(api: &Api, global: &GlobalArgs, command: ConfigCommand) -> R
                     environment,
                     description,
                 } => {
-                    let value = config::read_token(std::io::stdin().lock())?;
+                    let value = config::read_secret_stdin(std::io::stdin().lock())?;
                     let path = format!("{}/{}", scope(&repo)?, component(&name)?);
                     let mut body = Map::new();
                     body.insert("value".into(), json!(value));
@@ -2098,7 +2098,7 @@ async fn config_cmd(api: &Api, global: &GlobalArgs, command: ConfigCommand) -> R
             }
             CredCommand::Set { name, value } => {
                 let secret_val = match value.as_deref() {
-                    Some("-") | None => config::read_token(std::io::stdin().lock())?,
+                    Some("-") | None => config::read_secret_stdin(std::io::stdin().lock())?,
                     Some(v) => v.to_owned(),
                 };
                 let val = api
