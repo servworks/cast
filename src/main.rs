@@ -25,8 +25,7 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
     match &cli.command {
-        Command::GenCompletions { shell }
-        | Command::System {
+        Command::System {
             command: SystemCommand::Completions { shell },
         } => {
             print_completions::<Cli>("cast", *shell);
@@ -91,7 +90,7 @@ async fn dispatch(cli: Cli) -> ExitCode {
                 }
             }
         }
-        Command::Step(_) | Command::GenCompletions { .. } => unreachable!(),
+        Command::Step(_) => unreachable!(),
         _ => client::run(cli).await,
     }
 }

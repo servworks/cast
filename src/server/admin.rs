@@ -33,14 +33,6 @@ pub enum AdminCommand {
         )]
         repo: Option<String>,
     },
-    ImportState {
-        state_dir: PathBuf,
-        #[arg(
-            long,
-            help = "Validate and print the source snapshot without opening the target database"
-        )]
-        dry_run: bool,
-    },
     #[command(about = "Issue a revocable token for an integration such as cast-forge")]
     Integration {
         #[command(subcommand)]
@@ -303,30 +295,6 @@ pub async fn execute(
         }
         return Ok(if failed { 2 } else { 0 });
     }
-    if let AdminCommand::ImportState { state_dir, dry_run } = &command {
-        let snapshot = crate::server::import_state::Snapshot::load(state_dir)?;
-        if *dry_run {
-            emit_output(global, &snapshot, |_| {
-                if let Ok(pretty) = serde_json::to_string_pretty(&snapshot) {
-                    println!("{pretty}");
-                }
-            })?;
-            return Ok(0);
-        }
-        let config = Config::load(&config_path)?;
-        tokio::fs::create_dir_all(&config.state.path).await?;
-        let db = database::connect(&config.database.url).await?;
-        let report = snapshot.apply(&db).await?;
-        emit_output(global, &report, |_| {
-            if let Ok(pretty) = serde_json::to_string_pretty(&report) {
-                println!("{pretty}");
-            }
-        })?;
-        eprintln!(
-            "Repositories are staged disabled. Start/restart cast serve to reconcile builders; review credentials and host keys before enabling repositories."
-        );
-        return Ok(0);
-    }
     let mut config = Config::load(&config_path)?;
     if let AdminCommand::Secret { command } = command {
         let state = AppState::connect(config).await?;
@@ -521,7 +489,6 @@ pub async fn execute(
         },
         AdminCommand::CheckBuilders
         | AdminCommand::CheckRecipes { .. }
-        | AdminCommand::ImportState { .. }
         | AdminCommand::Secret { .. }
         | AdminCommand::Gc { .. } => {
             unreachable!()

@@ -11,8 +11,6 @@ Run one recipe at a time:
 ```sh
 nix develop -c oslo make verify
 nix develop -c oslo make smoke
-nix develop -c oslo make test-import
-nix develop -c oslo make test-import-postgres
 nix develop -c oslo make docs
 ```
 
@@ -37,8 +35,6 @@ DOM assertions as complete visual acceptance.
 | `test-forge`, `test-forge-postgres` | Hook/status protocol, faults and concurrency |
 | `test-forge-browser` | Badge captures in Chromium |
 | `test-forge-vm` | Actual Gitea pushes, remote builds, statuses and crash recovery |
-| `test-import`, `test-import-postgres` | Snapshot validation, conflicts, executable imports |
-| `test-import-vm` | Imported SQLite/PostgreSQL state, exact SCP fetch and remote build |
 | `verify-static` | x86_64 static ELF metadata and executable smoke |
 | `verify-static-aarch64` | Release ARM64 ELF and executable smoke, native or binfmt |
 

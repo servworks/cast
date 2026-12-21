@@ -55,12 +55,11 @@ cast admin -f CONFIG gc [--dry-run]
 cast admin -f CONFIG db migrate
 cast admin -f CONFIG check-builders
 cast admin -f CONFIG check-recipes [WORKTREE] [--branch B] [--default-branch B] [--repo OWNER/NAME]
-cast admin -f CONFIG import-state STATE_DIR [--dry-run]
 ```
 
 These are compact synopsis alternatives, not literal pipe-separated commands.
 `repo add` currently expects an absolute URL; use `ssh://` for new CLI
-registrations. Imports retain legacy SCP-style URLs. Inside a checkout, `run
+registrations. Inside a checkout, `run
 list` without a repository matches `origin` to exactly one registered source.
 Outside a checkout it lists recent runs. Use `--all` to ignore the checkout.
 

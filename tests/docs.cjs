@@ -5,7 +5,7 @@ const path = require('node:path');
 const root = path.resolve(process.argv[2]);
 const pages = fs.readdirSync(root, { recursive: true })
   .filter(file => file.endsWith('.html'));
-assert(pages.includes('migration.html') && pages.includes('configuration.html'));
+assert(pages.includes('configuration.html'));
 const ids = new Map();
 for (const page of pages) {
   const html = fs.readFileSync(path.join(root, page), 'utf8');

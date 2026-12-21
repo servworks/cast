@@ -89,11 +89,9 @@ async fn execute(cli: Cli) -> Result<u8> {
             let api = Api::from_global(g).await?;
             system_cmd(&api, g, command).await
         }
-        Command::Serve(_)
-        | Command::Admin { .. }
-        | Command::GenCompletions { .. }
-        | Command::Forge
-        | Command::Step(_) => unreachable!("handled in main"),
+        Command::Serve(_) | Command::Admin { .. } | Command::Forge | Command::Step(_) => {
+            unreachable!("handled in main")
+        }
     }
 }
 

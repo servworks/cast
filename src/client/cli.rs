@@ -99,8 +99,6 @@ pub enum Command {
     Logout(AuthLogoutArgs),
     #[command(hide = true)]
     Whoami,
-    #[command(name = "gen-completions", hide = true)]
-    GenCompletions { shell: Shell },
     #[command(hide = true)]
     Forge,
     #[command(hide = true)]
@@ -1170,6 +1168,6 @@ mod tests {
         assert!(Cli::try_parse_from(["cast", "login", "local", "http://127.0.0.1:8090"]).is_ok());
         assert!(Cli::try_parse_from(["cast", "logout"]).is_ok());
         assert!(Cli::try_parse_from(["cast", "whoami"]).is_ok());
-        assert!(Cli::try_parse_from(["cast", "gen-completions", "bash"]).is_ok());
+        assert!(Cli::try_parse_from(["cast", "system", "completions", "bash"]).is_ok());
     }
 }

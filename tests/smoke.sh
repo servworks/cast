@@ -70,23 +70,5 @@ start
 "$bin/cast" repo list | grep '"project"'
 "$bin/cast" repo remove team/project
 test "$("$bin/cast" repo list)" = '[]'
-kill "$pid"
-wait "$pid"
-pid=""
-mkdir "$state/import"
-cat > "$state/import/repos.json" <<'EOF'
-{"legacy/imported":{"name":"legacy/imported","url":"https://example.org/legacy/imported.git","default_branch":"main","poll_interval":60}}
-EOF
-cat > "$state/import/builders.json" <<'EOF'
-{"machines":{"unpinned":{"address":"unused.example","user":"nix-ssh","jobs":1,"speed":1,"features":"","enabled":true}},"systems":{}}
-EOF
-"$bin/cast" admin -f /nonexistent import-state "$state/import" --dry-run | grep 'staged disabled'
-"$bin/cast" admin -f "$state/server.toml" import-state "$state/import" | grep '"repositories": 1'
-"$bin/cast" admin -f "$state/server.toml" import-state "$state/import" | grep '"repositories": 0'
-start
-"$bin/cast" login smoke "http://$address" "$token"
-"$bin/cast" repo list | grep '"name": "imported"'
-"$bin/cast" repo list | grep '"enabled": false'
-"$bin/cast" builder list | grep '"enabled": false'
 test "$("$bin/cast" run list --all)" = '[]'
 echo 'CAST_SMOKE_OK'

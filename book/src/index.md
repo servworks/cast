@@ -9,14 +9,13 @@ The three commands are:
 | --- | --- |
 | `cast serve` | HTTP API, web interface, polling, evaluation, scheduling and publishing |
 | `cast` | User CLI for repositories, builds, logs and builders |
-| `cast admin` | Local administration, token issuance, database migrations and imports |
+| `cast admin` | Local administration, token issuance, and database migrations |
 
 The daemon is monolithic. SQLite is the default; PostgreSQL uses the same schema.
 Anonymous reads are public, including build logs and sanitized delivery errors.
 Use a private network or an authentication gateway if those reads must be private.
 
-Start with the [remote-build tutorial](tutorial.md). Existing installations
-should read [migration](migration.md) before changing their running service.
+Start with the [remote-build tutorial](tutorial.md).
 
 ## Scope
 

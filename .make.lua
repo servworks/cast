@@ -49,15 +49,6 @@ make.recipe { name = "test-cli", desc = "CLI parsing, raw log streams, exit code
 make.recipe { name = "test-exec", desc = "cast exec: sandboxed Lua, discovered recipes, needed jobs and printed emits",
   run = function() sh.cargo("test", "--locked", "--test", "exec", "--", "--ignored", "--nocapture") end }
 
-make.recipe { name = "test-import", desc = "state snapshot validation, atomic import and executable admin workflows",
-  run = function() sh.cargo("test", "--locked", "--test", "import_state", "--", "--nocapture") end }
-
-make.recipe { name = "test-import-postgres", desc = "atomic state imports, conflicts and the frozen schema on disposable PostgreSQL",
-  run = function() script("tests/import-postgres.sh") end }
-
-make.recipe { name = "test-import-vm", desc = "SQLite/PostgreSQL imports, SSH source preservation and actual remote builds",
-  run = function() script("tests/nix-build.sh", "checks.x86_64-linux.import-state", "--no-link") end }
-
 make.recipe { name = "test-forge", desc = "cast forge: signed webhooks to triggers, feed to statuses, release emits, SVG badges",
   run = function() sh.cargo("test", "--locked", "--test", "forge", "--test", "badge", "--", "--nocapture") end }
 
