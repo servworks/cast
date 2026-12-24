@@ -126,6 +126,11 @@ impl Pipeline {
             state.token_key.as_ref(),
         ) {
             let interval = Duration::from_secs(effective_token.jwks_refresh_secs);
+            tasks.spawn(load_signing_keys(
+                token_key.verifier().clone(),
+                jwks_url.clone(),
+                stopped.clone(),
+            ));
             let handle = token_key
                 .verifier()
                 .spawn_jwks_refresher(jwks_url, interval);
@@ -199,6 +204,26 @@ fn worktree_path(state: &AppState, run: &run::Model) -> PathBuf {
         .join("worktrees")
         .join(&run.repo_id)
         .join(key)
+}
+
+/// Fetches the token signing keys at startup, retrying until the first success.
+async fn load_signing_keys(
+    verifier: oath::token::TokenVerifier,
+    url: String,
+    mut stopped: watch::Receiver<bool>,
+) {
+    let Ok(client) = oath::client::build_http_client(Duration::from_secs(10)) else {
+        return;
+    };
+    let mut delay = Duration::from_secs(1);
+    while let Err(error) = verifier.refresh_jwks(&client, &url).await {
+        tracing::warn!(%error, "token signing keys are not available yet");
+        tokio::select! {
+            _ = stopped.changed() => return,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
+    }
 }
 
 async fn recover(state: &AppState) -> Result<()> {
