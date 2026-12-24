@@ -27,6 +27,7 @@ use crate::server::{
     },
     logs::LiveLog,
     pipeline::jobs::{ENV, JOB},
+    routing,
 };
 
 const SOURCE_CHUNK: usize = 512 * 1024;
@@ -1354,10 +1355,23 @@ async fn select_worker(
     {
         eligible.retain(|candidate| Some(candidate.machine.name.as_str()) != avoid);
     }
-    // Native workers first; a verified emulated system runs the job under QEMU.
-    eligible.sort_by_key(|candidate| candidate.profile.package_system != spec.system);
+    let choices = routing::load(&state.db)
+        .await?
+        .remove(&spec.system)
+        .unwrap_or_default();
+    let down = routing::unreachable(&state.db).await?;
+    let place = |name: &str| choices.iter().position(|choice| choice.name == name);
+    eligible.sort_by_key(|candidate| {
+        let name = &candidate.machine.name;
+        (down.contains(name), place(name))
+    });
+    // Set once a preferred worker is only occupied; later ones then need `overflow`.
+    let mut waiting = false;
     for candidate in eligible {
         let name = candidate.machine.name.clone();
+        if waiting && !place(&name).is_some_and(|index| choices[index].overflow) {
+            continue;
+        }
         let Some((_, jobs)) = worker_jobs(state, &name).await? else {
             continue;
         };
@@ -1379,8 +1393,10 @@ async fn select_worker(
                     });
                 }
                 busy = true;
+                waiting = true;
             } else if probing.lock().expect("probe set").contains(&name) {
                 busy = true;
+                waiting = true;
             } else {
                 failures.push(format!(
                     "{name}: {}",
@@ -1392,6 +1408,7 @@ async fn select_worker(
         let running = active.values().filter(|entry| entry.worker == name).count();
         if running >= usize::try_from(jobs.slots.max(1)).unwrap_or(1) {
             busy = true;
+            waiting = true;
             continue;
         }
         return Ok(Selection::Found(Box::new(candidate)));

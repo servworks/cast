@@ -43,8 +43,9 @@ cast builder cancel-probe NAME --system SYSTEM
 cast builder add NAME --address HOST[:PORT] [--user nix-ssh] [--jobs 4]
   [--speed 1] [--systems SYSTEM,...] [--features FEATURE,...]
   [--host-key 'ALGORITHM BASE64'] [--enabled]
-cast system list
-cast system set SYSTEM BUILDER
+cast builder system list
+cast builder system set SYSTEM BUILDER [FALLBACK...] [--overflow FALLBACK,...]
+cast builder system remove SYSTEM [BUILDER]
 cast admin -f CONFIG make-token --sub SUBJECT [--validity 1y] [--name NAME]
   [--read PATTERN] [--control PATTERN] [--exec PATTERN] [--admin PATTERN]
 cast admin -f CONFIG integration add NAME --repos PATTERN... [--scope trigger,feed,register]
@@ -127,7 +128,9 @@ checks. `allowed-hosts` is checked on requests, including health probes.
 | `/builders/{name}/capabilities` | GET declared/verified capabilities (admin) |
 | `/builders/{name}/probe` | POST queue explicit execution probe (admin) |
 | `/builders/{name}/probe/{system}/cancel` | POST cancel the system's pending/running probe (admin) |
-| `/systems`, `/systems/{system}` | GET list, PUT assignment |
+| `/systems` | GET each system with `builder_name` (first choice) and `builders` (the whole order) |
+| `/systems/{system}` | PUT `{builder}` replaces the first choice, PUT `{builders: [{name, overflow}]}` replaces the list; DELETE unassigns (admin) |
+| `/systems/{system}/builders/{name}` | DELETE removes one builder and keeps the others (admin) |
 
 With `ui.public-infrastructure = false`, anonymous requests to `/builders` and
 `/repos` (API and pages) omit builder addresses, SSH users, host keys and check

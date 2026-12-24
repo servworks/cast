@@ -670,17 +670,28 @@ pub enum BuilderProbeCommand {
 pub enum BuilderSystemCommand {
     #[command(alias = "list")]
     Ls,
+    #[command(about = "Set the builders of a system in order: first choice, then fallbacks")]
     Set {
         system: String,
-        builder: String,
+        #[arg(required = true, help = "First choice, then fallbacks in order")]
+        builders: Vec<String>,
+        #[arg(
+            long,
+            value_name = "BUILDER",
+            value_delimiter = ',',
+            help = "Fallbacks that also take work while the builders before them are full"
+        )]
+        overflow: Vec<String>,
     },
     #[command(
-        about = "Unassign a system mapping",
+        about = "Unassign a system, or remove one of its builders",
         alias = "remove",
         alias = "delete"
     )]
     Rm {
         system: String,
+        #[arg(help = "Remove only this builder and keep the others")]
+        builder: Option<String>,
     },
 }
 

@@ -6,9 +6,19 @@ use cast::server::core::{
     worker::{ExecutionMode, ProbeRequest},
 };
 use cast::server::{
-    AppState, builders, config::Config, database::entities::worker_capability, workers,
+    AppState, builders,
+    config::Config,
+    database::{
+        self,
+        entities::{builder, job, run, worker_capability},
+        migrations::Migrator,
+    },
+    routing, workers,
 };
-use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter, Set,
+};
+use sea_orm_migration::MigratorTrait;
 use serde_json::json;
 
 const HOST_KEY: &str =
@@ -232,5 +242,217 @@ async fn queue_capacity_is_shared_across_registered_systems() -> Result<()> {
             assert!(result.unwrap_err().to_string().contains("queue is full"));
         }
     }
+    Ok(())
+}
+
+async fn register(state: &AppState, name: &str, systems: &[&str]) -> Result<()> {
+    builders::save(
+        state,
+        serde_json::from_value(json!({
+            "name":name, "address":format!("{name}.invalid"), "systems":systems,
+            "host_key":HOST_KEY, "enabled":true, "jobs":1,
+        }))?,
+    )
+    .await
+}
+
+async fn verify(state: &AppState, name: &str) -> Result<()> {
+    let row = workers::enqueue(state, name, request()).await?;
+    let mut profile: cast::server::core::worker::WorkerProfile = serde_json::from_value(json!({
+        "protocol":"cast-worker-v2", "policy":"local-only", "package_system":"x86_64-linux",
+        "nix_version":"2.31.4", "cores":1, "max_jobs":2, "profile_id":""}))?;
+    profile.profile_id = profile.identity()?;
+    let proof = json!({"probe_schema":4, "execution_verified":true,
+        "report":{"schema_version":1, "nonce":row.generation, "system":"x86_64-linux", "bash_hosttype":"x86_64", "build_cores":1},
+        "profile":profile});
+    let mut row = row.into_active_model();
+    row.status = Set("verified".into());
+    row.verified_at = Set(Some(1));
+    row.proof = Set(proof);
+    row.update(&state.db).await?;
+    Ok(())
+}
+
+async fn names(state: &AppState, system: &str) -> Result<Vec<String>> {
+    Ok(routing::load(&state.db)
+        .await?
+        .remove(system)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|choice| choice.name)
+        .collect())
+}
+
+async fn set_health(state: &AppState, name: &str, error: Option<&str>) -> Result<()> {
+    let mut row = builder::Entity::find()
+        .filter(builder::Column::Name.eq(name))
+        .one(&state.db)
+        .await?
+        .unwrap()
+        .into_active_model();
+    row.last_error = Set(error.map(str::to_owned));
+    row.update(&state.db).await?;
+    Ok(())
+}
+
+const X86: &str = "x86_64-linux";
+
+#[tokio::test]
+async fn systems_keep_an_ordered_builder_list() -> Result<()> {
+    let (_root, state, _) = app().await?;
+    register(&state, "second", &[X86]).await?;
+    register(&state, "third", &[X86, "aarch64-linux"]).await?;
+    assert_eq!(names(&state, X86).await?, ["fixture", "second", "third"]);
+    assert_eq!(names(&state, "aarch64-linux").await?, ["third"]);
+
+    assert!(builders::set_system(&state, X86, "third").await?);
+    assert_eq!(names(&state, X86).await?, ["third", "second", "fixture"]);
+    assert!(!builders::set_system(&state, X86, "missing").await?);
+
+    let spare = routing::Choice {
+        overflow: true,
+        ..routing::Choice::new("fixture")
+    };
+    let route = [routing::Choice::new("second"), spare];
+    assert!(builders::set_route(&state, X86, &route).await?);
+    assert_eq!(routing::load(&state.db).await?[X86], route);
+    assert!(
+        !builders::set_route(&state, X86, &[routing::Choice::new("missing")]).await?,
+        "unknown builders leave the list alone"
+    );
+    assert_eq!(names(&state, X86).await?, ["second", "fixture"]);
+
+    register(&state, "second", &[X86]).await?;
+    assert_eq!(routing::load(&state.db).await?[X86], route);
+    assert!(builders::remove(&state, "second").await?);
+    assert_eq!(names(&state, X86).await?, ["fixture"]);
+    assert!(!builders::remove_system(&state, X86, Some("third")).await?);
+    assert!(builders::remove_system(&state, X86, None).await?);
+    assert!(names(&state, X86).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_moves_to_the_fallback_only_while_the_first_choice_is_away() -> Result<()> {
+    let (_root, state, _) = app().await?;
+    builders::remove(&state, "fixture").await?;
+    for name in ["benq", "tron"] {
+        register(&state, name, &[X86]).await?;
+        verify(&state, name).await?;
+    }
+    let ranked = async || -> Result<Vec<String>> {
+        let bindings = workers::bindings(&state).await?;
+        Ok(routing::rank(&state, X86, "", bindings)
+            .await?
+            .into_iter()
+            .map(|binding| binding.machine.name)
+            .collect())
+    };
+    let machines = async || -> Result<String> {
+        builders::reconcile(&state).await?;
+        Ok(std::fs::read_to_string(
+            state.config.state.path.join("machines"),
+        )?)
+    };
+    assert_eq!(ranked().await?, ["benq", "tron"]);
+    let text = machines().await?;
+    assert!(text.contains("benq.invalid") && !text.contains("tron.invalid"));
+
+    set_health(&state, "benq", Some("offline")).await?;
+    assert_eq!(ranked().await?, ["tron", "benq"]);
+    let text = machines().await?;
+    assert!(text.contains("tron.invalid") && !text.contains("benq.invalid"));
+
+    set_health(&state, "benq", None).await?;
+    builders::set_draining(&state, "benq", true).await?;
+    assert_eq!(ranked().await?, ["tron"]);
+    builders::set_draining(&state, "benq", false).await?;
+    assert_eq!(ranked().await?, ["benq", "tron"]);
+    Ok(())
+}
+
+async fn running_job(state: &AppState, builder: &str) -> Result<()> {
+    let repository = database::add_repo(
+        &state.db,
+        serde_json::from_value(
+            json!({"url":"https://example.org/team/project.git","owner":"team","name":"project"}),
+        )?,
+        "fixture",
+    )
+    .await?;
+    run::ActiveModel {
+        id: Set("run".into()),
+        repo_id: Set(repository.id),
+        branch: Set("main".into()),
+        commit: Set("0".repeat(40)),
+        status: Set("building".into()),
+        priority: Set(0),
+        created_at: Set(1),
+        config: Set(json!({})),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await?;
+    job::ActiveModel {
+        id: Set("job".into()),
+        run_id: Set("run".into()),
+        attr: Set("checks.x86_64-linux.test".into()),
+        system: Set(X86.into()),
+        drv_path: Set("/nix/store/00000000000000000000000000000000-test.drv".into()),
+        outputs: Set(json!({})),
+        cache_status: Set("notBuilt".into()),
+        status: Set("building".into()),
+        builder: Set(Some(builder.into())),
+        attempts: Set(1),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn overflow_fallbacks_help_while_the_first_choice_is_full() -> Result<()> {
+    let (_root, state, _) = app().await?;
+    builders::remove(&state, "fixture").await?;
+    for name in ["benq", "tron"] {
+        register(&state, name, &[X86]).await?;
+        verify(&state, name).await?;
+    }
+    running_job(&state, "benq").await?;
+    let first = async |job: &str| -> Result<String> {
+        let bindings = workers::bindings(&state).await?;
+        let ranked = routing::rank(&state, X86, job, bindings).await?;
+        Ok(ranked[0].machine.name.clone())
+    };
+    assert_eq!(first("other").await?, "benq", "a plain fallback waits");
+    let spare = routing::Choice {
+        overflow: true,
+        ..routing::Choice::new("tron")
+    };
+    builders::set_route(&state, X86, &[routing::Choice::new("benq"), spare]).await?;
+    assert_eq!(first("other").await?, "tron");
+    assert_eq!(first("job").await?, "benq", "a job does not count itself");
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrading_keeps_existing_system_assignments() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = format!("sqlite://{}?mode=rwc", root.path().join("old.db").display());
+    let db = database::connect(&url).await?;
+    Migrator::down(&db, Some(1)).await?;
+    db.execute_unprepared(&format!(
+        "INSERT INTO builder (id, name, address, user, jobs, speed, features, host_key, enabled, draining) VALUES
+         ('1', 'benq', 'benq.invalid', 'cast-worker', 4, 1, '[]', '{HOST_KEY}', 1, 0),
+         ('2', 'lama', 'lama.invalid', 'cast-worker', 4, 1, '[]', '{HOST_KEY}', 1, 0);
+         INSERT INTO system_map (id, system, builder_name) VALUES
+         ('1', 'x86_64-linux', 'benq'), ('2', 'aarch64-linux', 'lama');"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    let routes = routing::load(&db).await?;
+    assert_eq!(routes[X86], [routing::Choice::new("benq")]);
+    assert_eq!(routes["aarch64-linux"], [routing::Choice::new("lama")]);
     Ok(())
 }

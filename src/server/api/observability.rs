@@ -17,7 +17,7 @@ use crate::server::{
     access::Identity,
     database::{
         self,
-        entities::{action_cache, builder, job, job_reuse, publish_queue, repo, run, system_map},
+        entities::{action_cache, builder, job, job_reuse, publish_queue, repo, run},
     },
 };
 
@@ -191,17 +191,7 @@ async fn queues(
     }
 
     let hidden = identity.hides_infrastructure(&state);
-    let systems_all = system_map::Entity::find()
-        .order_by_asc(system_map::Column::System)
-        .all(&state.reader)
-        .await?;
-    let mut sys_by_builder: HashMap<String, Vec<String>> = HashMap::new();
-    for sm in systems_all {
-        sys_by_builder
-            .entry(sm.builder_name)
-            .or_default()
-            .push(sm.system);
-    }
+    let routes = crate::server::routing::load(&state.reader).await?;
     let builder_rows = builder::Entity::find()
         .order_by_asc(builder::Column::Name)
         .all(&state.reader)
@@ -217,7 +207,7 @@ async fn queues(
                 0
             };
             let reachable = b.last_check.is_some() && b.last_error.is_none();
-            let systems = sys_by_builder.remove(&b.name).unwrap_or_default();
+            let systems = crate::server::builders::served(&routes, &b.name);
             json!({
                 "name": b.name,
                 "systems": systems,

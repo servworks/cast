@@ -23,7 +23,7 @@ use crate::server::{
         entities::{job, job_eval, job_reuse, job_runtime, log, repo, run},
     },
     logs::LiveLog,
-    reuse, roots,
+    reuse, roots, routing,
 };
 
 #[derive(Default)]
@@ -494,13 +494,18 @@ async fn execute(
         let mut cached = job.cache_status != "notBuilt" || reuse;
         let out_link = roots::temporary(state, &job.run_id, &job.id)?;
         tokio::fs::create_dir_all(out_link.parent().unwrap()).await?;
+        let mut avoid = None;
         for attempt in 1..=2 {
             ensure!(!*cancelled.borrow(), "build cancelled");
             job::Entity::update_many().col_expr(job::Column::Attempts, Expr::value(attempt)).filter(job::Column::Id.eq(&job.id)).exec(&state.db).await?;
             let attempt_id = crate::server::attempts::begin(state, &job.id, &id, attempt, cached).await?;
             let started = tokio::time::Instant::now();
             let result = async {
-                let (_directory, mut settings, allowed) = prepare_build(state, job, cached, out_link.clone(), cancelled.clone(), &attempt_id).await?;
+                let Prepared { directory: _directory, mut settings, allowed, builder, note } = prepare_build(state, job, cached, out_link.clone(), cancelled.clone(), &attempt_id, avoid.as_deref()).await?;
+                avoid = builder;
+                if let Some(note) = note {
+                    capture.append(format!("[cast: {note}]\n").into_bytes()).await?;
+                }
                 settings.timeout = settings.timeout.checked_sub(started.elapsed()).context("build timed out during preparation")?;
                 attempt_build(job, &settings, cached, &capture, cancelled.clone(), crate::server::attempts::Recorder::new(state, &attempt_id, &allowed)).await
             }.await;
@@ -606,6 +611,70 @@ async fn execute(
     Ok(())
 }
 
+struct Prepared {
+    directory: tempfile::TempDir,
+    settings: BuildSettings,
+    allowed: std::collections::BTreeSet<String>,
+    builder: Option<String>,
+    note: Option<String>,
+}
+
+/// Picks the builder of a job: the best ranked one whose worker profile checks out.
+async fn choose_builder(
+    state: &AppState,
+    job: &job::Model,
+    cancelled: &watch::Receiver<bool>,
+    avoid: Option<&str>,
+) -> Result<crate::server::workers::VerifiedBuilder> {
+    let requirements = job_eval::Entity::find_by_id(&job.id)
+        .one(&state.db)
+        .await?
+        .map(|row| serde_json::from_value::<crate::server::core::eval::EvalJob>(row.raw))
+        .transpose()?
+        .map(|job| job.extra_value.required_system_features)
+        .unwrap_or_default();
+    let mut candidates = crate::server::workers::bindings(state).await?;
+    candidates.retain(|binding| {
+        binding.machine.systems.contains(&job.system)
+            && requirements.is_subset(&binding.machine.features)
+    });
+    if candidates
+        .iter()
+        .any(|binding| Some(binding.machine.name.as_str()) != avoid)
+    {
+        candidates.retain(|binding| Some(binding.machine.name.as_str()) != avoid);
+    }
+    let mut failure = None;
+    loop {
+        // Recording the choice under the lock lets jobs starting together see each other's load.
+        let guard = state.builders_lock.lock().await;
+        let ranked = routing::rank(state, &job.system, &job.id, candidates.clone()).await?;
+        let Some(binding) = ranked.into_iter().next() else {
+            break;
+        };
+        let name = binding.machine.name.clone();
+        job::Entity::update_many()
+            .col_expr(job::Column::Builder, Expr::value(name.clone()))
+            .filter(job::Column::Id.eq(&job.id))
+            .exec(&state.db)
+            .await?;
+        drop(guard);
+        let checked = crate::server::workers::verify_profile(state, &binding, cancelled.clone())
+            .await
+            .with_context(|| format!("checking enrolled worker {name}"));
+        match checked {
+            Ok(()) => return Ok(binding),
+            Err(error) if *cancelled.borrow() => return Err(error),
+            Err(error) => {
+                tracing::warn!(job = %job.id, builder = %name, error = format!("{error:#}"), "skipping a builder");
+                failure.get_or_insert(error);
+                candidates.retain(|candidate| candidate.machine.name != name);
+            }
+        }
+    }
+    Err(failure.unwrap_or_else(|| anyhow::anyhow!("no enabled, execution-verified builder for {} with required features {:?}; register and probe a worker", job.system, requirements)))
+}
+
 async fn prepare_build(
     state: &AppState,
     job: &job::Model,
@@ -613,28 +682,12 @@ async fn prepare_build(
     out_link: std::path::PathBuf,
     cancelled: watch::Receiver<bool>,
     attempt: &str,
-) -> Result<(
-    tempfile::TempDir,
-    BuildSettings,
-    std::collections::BTreeSet<String>,
-)> {
+    avoid: Option<&str>,
+) -> Result<Prepared> {
     let expected = if cached {
         None
     } else {
-        let requirements = job_eval::Entity::find_by_id(&job.id)
-            .one(&state.db)
-            .await?
-            .map(|row| serde_json::from_value::<crate::server::core::eval::EvalJob>(row.raw))
-            .transpose()?
-            .map(|job| job.extra_value.required_system_features)
-            .unwrap_or_default();
-        let binding = crate::server::workers::bindings(state).await?.into_iter().find(|binding|
-            binding.machine.systems.contains(&job.system) && requirements.is_subset(&binding.machine.features))
-            .context(format!("no enabled, execution-verified builder for {} with required features {:?}; register and probe a worker", job.system, requirements))?;
-        crate::server::workers::verify_profile(state, &binding, cancelled.clone())
-            .await
-            .with_context(|| format!("checking enrolled worker {}", binding.machine.name))?;
-        Some(binding)
+        Some(choose_builder(state, job, &cancelled, avoid).await?)
     };
     let _guard = state.builders_lock.lock().await;
     ensure!(!*cancelled.borrow(), "build cancelled before dispatch");
@@ -643,9 +696,11 @@ async fn prepare_build(
     let mut text = String::new();
     let mut allowed = std::collections::BTreeSet::new();
     let mut dispatch = crate::server::attempts::evidence(&[], None)?;
+    let mut builder = None;
+    let mut note = None;
     if let Some(expected) = expected {
         let bindings = crate::server::workers::bindings(state).await?;
-        let selected = bindings
+        let name = bindings
             .iter()
             .find(|binding| {
                 binding.machine.name == expected.machine.name
@@ -654,7 +709,25 @@ async fn prepare_build(
                     && crate::server::workers::fingerprint(&binding.machine, &job.system).ok()
                         == crate::server::workers::fingerprint(&expected.machine, &job.system).ok()
             })
-            .context("worker enrollment changed during profile check; dispatch refused")?;
+            .context("worker enrollment changed during profile check; dispatch refused")?
+            .machine
+            .name
+            .clone();
+        let routes = routing::load(&state.db).await?;
+        if let Some(first) = routes.get(&job.system).and_then(|choices| choices.first())
+            && first.name != name
+        {
+            note = Some(format!(
+                "building on fallback builder {name}; first choice {} was passed over",
+                first.name
+            ));
+        }
+        let bindings = routing::narrow(
+            &routes,
+            &routing::unreachable(&state.db).await?,
+            bindings,
+            Some((&job.system, &name)),
+        );
         let key = builders::prepare_key(state)
             .await?
             .context("builder SSH key is not configured")?;
@@ -667,15 +740,13 @@ async fn prepare_build(
                 text.push_str(&line);
             }
         }
-        dispatch = crate::server::attempts::evidence(&bindings, Some(&selected.machine.name))?;
+        dispatch = crate::server::attempts::evidence(&bindings, Some(&name))?;
         job::Entity::update_many()
-            .col_expr(
-                job::Column::Builder,
-                Expr::value(selected.machine.name.clone()),
-            )
+            .col_expr(job::Column::Builder, Expr::value(name.clone()))
             .filter(job::Column::Id.eq(&job.id))
             .exec(&state.db)
             .await?;
+        builder = Some(name);
     }
     builders::atomic_write(&machines, text.as_bytes()).await?;
     crate::server::attempts::prepared(state, attempt, dispatch).await?;
@@ -689,9 +760,9 @@ async fn prepare_build(
             .unwrap_or(state.config.build.timeout),
         None => state.config.build.timeout,
     };
-    Ok((
+    Ok(Prepared {
         directory,
-        BuildSettings {
+        settings: BuildSettings {
             machines,
             out_link: Some(out_link),
             timeout: build_timeout,
@@ -699,7 +770,9 @@ async fn prepare_build(
             extra_substituters: state.config.build.extra_substituters.clone(),
         },
         allowed,
-    ))
+        builder,
+        note,
+    })
 }
 
 async fn attempt_build(

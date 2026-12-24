@@ -68,6 +68,7 @@ frozen! {
         last_error: Option<String>,
     }
     system_map { system: String, builder_name: String }
+    system_fallback { system: String, builder_name: String, position: i32, overflow: bool }
     publish_queue {
         job_id: String, target_cache: String, pin_name: Option<String>, attempts: i32,
         last_error: Option<String>, next_attempt_at: i64, status: String,

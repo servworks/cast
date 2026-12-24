@@ -23,6 +23,7 @@ pub mod recipes;
 pub mod retention;
 pub mod reuse;
 pub mod roots;
+pub mod routing;
 pub mod rules;
 pub mod s3;
 pub mod scheduler;

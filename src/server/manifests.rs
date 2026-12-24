@@ -211,6 +211,7 @@ pub async fn record(
     error: Option<String>,
 ) -> Result<()> {
     let machines = crate::server::workers::eligible(state).await?;
+    let routes = crate::server::routing::load(&state.db).await?;
     let jobs = job::Entity::find()
         .filter(job::Column::RunId.eq(&parent.id))
         .order_by_asc(job::Column::Attr)
@@ -237,10 +238,21 @@ pub async fn record(
                 .context("job evaluation metadata missing")?;
             let evaluated: crate::server::core::eval::EvalJob = serde_json::from_value(raw)?;
             let requirements = &evaluated.extra_value.required_system_features;
-            let candidates = machines.iter().filter(|machine|
-            machine.enabled && machine.systems.contains(&job.system)
-                && requirements.is_subset(&machine.features))
-            .map(|machine| Ok(json!({"name": machine.name, "endpoint": machine.url()?.as_str(), "capability": "execution_verified", "features_source": "declared"})))
+            let place = |name: &str| {
+                routes
+                    .get(&job.system)
+                    .and_then(|choices| choices.iter().position(|choice| choice.name == name))
+            };
+            let mut able = machines
+                .iter()
+                .filter(|machine| {
+                    machine.enabled
+                        && machine.systems.contains(&job.system)
+                        && requirements.is_subset(&machine.features)
+                })
+                .collect::<Vec<_>>();
+            able.sort_by_key(|machine| place(&machine.name));
+            let candidates = able.into_iter().map(|machine| Ok(json!({"name": machine.name, "endpoint": machine.url()?.as_str(), "capability": "execution_verified", "features_source": "declared"})))
             .collect::<Result<Vec<_>>>()?;
             let blocked = job.error.clone().or_else(|| {
                 (job.cache_status == "notBuilt" && candidates.is_empty()).then(|| {

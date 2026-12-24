@@ -4,31 +4,25 @@ use crate::server::core::builder::Builder;
 use anyhow::{Context, Result, ensure};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
-    TransactionTrait, sea_query::OnConflict,
+    TransactionTrait,
 };
 use tokio::{io::AsyncWriteExt, process::Command};
 
 use crate::server::{
     AppState,
-    database::{
-        self,
-        entities::{builder, system_map},
-    },
+    database::{self, entities::builder},
+    routing::{self, Choice},
 };
 
 pub async fn list(state: &AppState) -> Result<Vec<Builder>> {
-    let maps = system_map::Entity::find().all(&state.db).await?;
+    let routes = routing::load(&state.db).await?;
     builder::Entity::find()
         .order_by_asc(builder::Column::Name)
         .all(&state.db)
         .await?
         .into_iter()
         .map(|row| {
-            let systems = maps
-                .iter()
-                .filter(|map| map.builder_name == row.name)
-                .map(|map| map.system.clone())
-                .collect();
+            let systems = served(&routes, &row.name);
             Ok(Builder {
                 name: row.name,
                 address: row.address,
@@ -41,6 +35,15 @@ pub async fn list(state: &AppState) -> Result<Vec<Builder>> {
                 systems,
             })
         })
+        .collect()
+}
+
+/// Systems that list `name` as their first choice or as a fallback.
+pub fn served(routes: &routing::Routes, name: &str) -> BTreeSet<String> {
+    routes
+        .iter()
+        .filter(|(_, choices)| choices.iter().any(|choice| choice.name == name))
+        .map(|(system, _)| system.clone())
         .collect()
 }
 
@@ -59,7 +62,13 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
 pub(crate) async fn write_machines(state: &AppState) -> Result<()> {
     let key = prepare_key(state).await?;
     let mut text = String::new();
-    for binding in crate::server::workers::bindings(state).await? {
+    let bindings = routing::narrow(
+        &routing::load(&state.db).await?,
+        &routing::unreachable(&state.db).await?,
+        crate::server::workers::bindings(state).await?,
+        None,
+    );
+    for binding in bindings {
         let builder = binding.machine;
         if builder.enabled && !builder.systems.is_empty() {
             let key = key
@@ -184,24 +193,7 @@ pub async fn save_with_status(state: &AppState, input: Builder) -> Result<(build
     } else {
         row.insert(&tx).await?
     };
-    system_map::Entity::delete_many()
-        .filter(system_map::Column::BuilderName.eq(&input.name))
-        .exec(&tx)
-        .await?;
-    for system in input.systems {
-        system_map::Entity::insert(system_map::ActiveModel {
-            id: Set(uuid::Uuid::new_v4().to_string()),
-            system: Set(system),
-            builder_name: Set(input.name.clone()),
-        })
-        .on_conflict(
-            OnConflict::column(system_map::Column::System)
-                .update_column(system_map::Column::BuilderName)
-                .to_owned(),
-        )
-        .exec(&tx)
-        .await?;
-    }
+    routing::assign(&tx, &input.name, &input.systems).await?;
     tx.commit().await?;
     write_machines(state).await?;
     Ok((saved, created))
@@ -237,13 +229,7 @@ pub async fn patch(
     else {
         return Ok(None);
     };
-    let existing_systems: BTreeSet<String> = system_map::Entity::find()
-        .filter(system_map::Column::BuilderName.eq(name))
-        .all(&tx)
-        .await?
-        .into_iter()
-        .map(|row| row.system)
-        .collect();
+    let existing_systems = served(&routing::load(&tx).await?, name);
     let existing_features: BTreeSet<String> = serde_json::from_value(existing.features.clone())?;
     let merged = Builder {
         name: existing.name.clone(),
@@ -270,24 +256,7 @@ pub async fn patch(
     }
     let saved = row.update(&tx).await?;
     if let Some(systems) = update.systems {
-        system_map::Entity::delete_many()
-            .filter(system_map::Column::BuilderName.eq(name))
-            .exec(&tx)
-            .await?;
-        for system in systems {
-            system_map::Entity::insert(system_map::ActiveModel {
-                id: Set(uuid::Uuid::new_v4().to_string()),
-                system: Set(system),
-                builder_name: Set(name.to_owned()),
-            })
-            .on_conflict(
-                OnConflict::column(system_map::Column::System)
-                    .update_column(system_map::Column::BuilderName)
-                    .to_owned(),
-            )
-            .exec(&tx)
-            .await?;
-        }
+        routing::assign(&tx, name, &systems).await?;
     }
     tx.commit().await?;
     write_machines(state).await?;
@@ -315,57 +284,74 @@ pub async fn set_draining(
     Ok(Some(saved))
 }
 
-/// Removes a system mapping and reconciles the machines file.
-pub async fn remove_system(state: &AppState, system: &str) -> Result<bool> {
+/// Removes `name`, or every builder, from a system and reconciles the machines file.
+pub async fn remove_system(state: &AppState, system: &str, name: Option<&str>) -> Result<bool> {
     crate::server::core::builder::validate_word(system)?;
     let _guard = state.builders_lock.lock().await;
-    let removed = system_map::Entity::delete_many()
-        .filter(system_map::Column::System.eq(system))
-        .exec(&state.db)
-        .await?
-        .rows_affected
-        > 0;
-    if removed {
-        write_machines(state).await?;
+    let tx = state.db.begin().await?;
+    let Some(mut choices) = routing::load(&tx).await?.remove(system) else {
+        return Ok(false);
+    };
+    let before = choices.len();
+    choices.retain(|choice| name.is_some_and(|name| choice.name != name));
+    if choices.len() == before {
+        return Ok(false);
     }
-    Ok(removed)
+    routing::store(&tx, system, &choices).await?;
+    tx.commit().await?;
+    write_machines(state).await?;
+    Ok(true)
 }
 
 pub async fn remove(state: &AppState, name: &str) -> Result<bool> {
     let _guard = state.builders_lock.lock().await;
+    let tx = state.db.begin().await?;
+    routing::assign(&tx, name, &BTreeSet::new()).await?;
     let removed = builder::Entity::delete_many()
         .filter(builder::Column::Name.eq(name))
-        .exec(&state.db)
+        .exec(&tx)
         .await?
         .rows_affected
         > 0;
+    tx.commit().await?;
     write_machines(state).await?;
     Ok(removed)
 }
 
+/// Makes `name` the first choice of a system and keeps its fallbacks.
 pub async fn set_system(state: &AppState, system: &str, name: &str) -> Result<bool> {
     crate::server::core::builder::validate_word(system)?;
     let _guard = state.builders_lock.lock().await;
-    if builder::Entity::find()
-        .filter(builder::Column::Name.eq(name))
-        .one(&state.db)
-        .await?
-        .is_none()
-    {
+    let tx = state.db.begin().await?;
+    let mut choices = routing::load(&tx).await?.remove(system).unwrap_or_default();
+    routing::promote(&mut choices, name);
+    store_known(state, tx, system, &choices).await
+}
+
+/// Replaces the ordered builders of a system.
+pub async fn set_route(state: &AppState, system: &str, choices: &[Choice]) -> Result<bool> {
+    crate::server::core::builder::validate_word(system)?;
+    routing::validate(choices)?;
+    let _guard = state.builders_lock.lock().await;
+    let tx = state.db.begin().await?;
+    store_known(state, tx, system, choices).await
+}
+
+async fn store_known(
+    state: &AppState,
+    tx: sea_orm::DatabaseTransaction,
+    system: &str,
+    choices: &[Choice],
+) -> Result<bool> {
+    let known = builder::Entity::find()
+        .filter(builder::Column::Name.is_in(choices.iter().map(|choice| choice.name.as_str())))
+        .all(&tx)
+        .await?;
+    if known.len() != choices.len() {
         return Ok(false);
     }
-    system_map::Entity::insert(system_map::ActiveModel {
-        id: Set(uuid::Uuid::new_v4().to_string()),
-        system: Set(system.into()),
-        builder_name: Set(name.into()),
-    })
-    .on_conflict(
-        OnConflict::column(system_map::Column::System)
-            .update_column(system_map::Column::BuilderName)
-            .to_owned(),
-    )
-    .exec(&state.db)
-    .await?;
+    routing::store(&tx, system, choices).await?;
+    tx.commit().await?;
     write_machines(state).await?;
     Ok(true)
 }
@@ -542,6 +528,7 @@ pub async fn health_check_pass(state: &AppState) -> Result<Vec<serde_json::Value
         .await?;
     let machines = list(state).await?;
     let mut results = Vec::new();
+    let mut changed = false;
     for row in rows {
         let Some(machine) = machines.iter().find(|m| m.name == row.name) else {
             continue;
@@ -550,6 +537,7 @@ pub async fn health_check_pass(state: &AppState) -> Result<Vec<serde_json::Value
         let outcome = check(state, machine).await;
         let reachable = outcome.is_ok();
         let error = outcome.err().map(|e| format!("{e:#}"));
+        changed |= was_healthy != reachable;
         if was_healthy && !reachable {
             let payload = serde_json::json!({
                 "builder": row.name,
@@ -567,6 +555,12 @@ pub async fn health_check_pass(state: &AppState) -> Result<Vec<serde_json::Value
             "reachable": reachable,
             "error": error,
         }));
+    }
+    if changed && let Err(error) = reconcile(state).await {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "updating the machines file failed"
+        );
     }
     Ok(results)
 }

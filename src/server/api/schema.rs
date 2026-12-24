@@ -368,14 +368,24 @@ pub fn openapi_document() -> Value {
         ),
         (
             "/api/v1/systems",
-            &[("get", "List system-to-builder mappings")],
+            &[(
+                "get",
+                "List systems with their builders in order of preference",
+            )],
         ),
         (
             "/api/v1/systems/{system}",
             &[
-                ("put", "Assign a Nix system to a builder"),
-                ("delete", "Unassign a Nix system mapping"),
+                (
+                    "put",
+                    "Set the first builder of a Nix system, or its whole ordered list",
+                ),
+                ("delete", "Unassign a Nix system"),
             ],
+        ),
+        (
+            "/api/v1/systems/{system}/builders/{name}",
+            &[("delete", "Remove one builder from a Nix system")],
         ),
         ("/api/v1/secrets", &[("get", "List global secrets")]),
         (

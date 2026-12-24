@@ -946,6 +946,51 @@ async fn builders_are_admin_only_and_machine_state_is_reconciled() -> Result<()>
             .status(),
         StatusCode::NO_CONTENT
     );
+    for (method, path, body, status) in [
+        ("PUT", "", json!({}), StatusCode::BAD_REQUEST),
+        ("PUT", "", json!({"builders":[]}), StatusCode::BAD_REQUEST),
+        (
+            "PUT",
+            "",
+            json!({"builders":[{"name":"tron"},{"name":"missing"}]}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "PUT",
+            "",
+            json!({"builders":[{"name":"tron"},{"name":"second","overflow":true}]}),
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "DELETE",
+            "/builders/missing",
+            Value::Null,
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let uri = format!("/api/v1/systems/aarch64-linux{path}");
+        for (token, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(admin.as_str()), status),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(request(method, &uri, token, body.clone()))
+                .await?;
+            assert_eq!(response.status(), expected, "{method} {uri} {body}");
+        }
+    }
+    let response = router
+        .clone()
+        .oneshot(request("GET", "/api/v1/systems", None, Value::Null))
+        .await?;
+    let systems: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+    assert_eq!(systems[0]["system"], "aarch64-linux");
+    assert_eq!(systems[0]["builder_name"], "tron");
+    assert_eq!(
+        systems[0]["builders"],
+        json!([{"name":"tron","overflow":false},{"name":"second","overflow":true}])
+    );
     std::fs::write(&path, "stale machines data")?;
     cast::server::builders::reconcile(&state).await?;
     let repaired = std::fs::read_to_string(&path)?;

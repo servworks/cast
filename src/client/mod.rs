@@ -1629,7 +1629,7 @@ async fn builder(api: &Api, global: &GlobalArgs, command: BuilderCommand) -> Res
             BuilderSystemCommand::Ls => {
                 let val = api.request(Method::GET, "systems", None).await?;
                 emit_output(global, &val, |fmt| {
-                    let mut t = Table::new(&["SYSTEM", "BUILDER"]);
+                    let mut t = Table::new(&["SYSTEM", "BUILDER", "FALLBACKS"]);
                     if let Some(arr) = val.as_array() {
                         for s in arr {
                             t.row([
@@ -1638,6 +1638,7 @@ async fn builder(api: &Api, global: &GlobalArgs, command: BuilderCommand) -> Res
                                     .as_str()
                                     .or_else(|| s["builder"].as_str())
                                     .unwrap_or("-"),
+                                &fallbacks(s),
                             ]);
                         }
                     }
@@ -1645,43 +1646,82 @@ async fn builder(api: &Api, global: &GlobalArgs, command: BuilderCommand) -> Res
                 })?;
                 Ok(0)
             }
-            BuilderSystemCommand::Set { system, builder } => {
-                component(&builder)?;
-                let val = api
-                    .request(
-                        Method::PUT,
-                        &format!("systems/{}", component(&system)?),
-                        Some(json!({"builder": builder})),
-                    )
-                    .await?;
-                let out = if val.is_null() {
-                    json!({ "system": system, "builder": builder })
-                } else {
-                    val
-                };
+            BuilderSystemCommand::Set {
+                system,
+                builders,
+                overflow,
+            } => {
+                for name in &overflow {
+                    ensure!(
+                        builders.iter().skip(1).any(|builder| builder == name),
+                        "--overflow {name} is not one of the fallbacks"
+                    );
+                }
+                let choices: Vec<Value> = builders
+                    .iter()
+                    .map(|name| json!({"name": name, "overflow": overflow.contains(name)}))
+                    .collect();
+                api.request(
+                    Method::PUT,
+                    &format!("systems/{}", component(&system)?),
+                    Some(json!({ "builders": choices })),
+                )
+                .await?;
+                let out = json!({ "system": system, "builder": builders[0], "builders": choices });
                 emit_output(global, &out, |fmt| {
                     print_kv(
-                        &[("System", system.clone()), ("Builder", builder.clone())],
+                        &[
+                            ("System", system.clone()),
+                            ("Builder", builders[0].clone()),
+                            ("Fallbacks", fallbacks(&out)),
+                        ],
                         fmt,
                     );
                 })?;
                 Ok(0)
             }
-            BuilderSystemCommand::Rm { system } => {
-                let _ = api
-                    .request(
-                        Method::DELETE,
-                        &format!("systems/{}", component(&system)?),
-                        None,
-                    )
-                    .await?;
-                let val = json!({ "system": system, "deleted": true });
+            BuilderSystemCommand::Rm { system, builder } => {
+                let mut path = format!("systems/{}", component(&system)?);
+                if let Some(name) = &builder {
+                    path.push_str(&format!("/builders/{}", component(name)?));
+                }
+                api.request(Method::DELETE, &path, None).await?;
+                let val = json!({ "system": system, "builder": builder, "deleted": true });
                 emit_output(global, &val, |fmt| {
-                    print_kv(&[("Removed system", system.clone())], fmt);
+                    let mut rows = vec![("Removed system", system.clone())];
+                    if let Some(name) = &builder {
+                        rows = vec![
+                            ("System", system.clone()),
+                            ("Removed builder", name.clone()),
+                        ];
+                    }
+                    print_kv(&rows, fmt);
                 })?;
                 Ok(0)
             }
         },
+    }
+}
+
+/// The builders after the first choice of a system, marking those that take overflow.
+fn fallbacks(system: &Value) -> String {
+    let names: Vec<String> = system["builders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .skip(1)
+        .map(|choice| {
+            let name = choice["name"].as_str().unwrap_or("-");
+            match choice["overflow"].as_bool() {
+                Some(true) => format!("{name} (overflow)"),
+                _ => name.to_owned(),
+            }
+        })
+        .collect();
+    if names.is_empty() {
+        "-".into()
+    } else {
+        names.join(", ")
     }
 }
 

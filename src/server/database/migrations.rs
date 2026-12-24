@@ -52,7 +52,50 @@ impl MigratorTrait for Migrator {
             Box::new(ProvenanceAndWebhooks),
             Box::new(SshKeyParentJti),
             Box::new(TokenParentJtiAndAdmin),
+            Box::new(SystemFallbacks),
         ]
+    }
+}
+
+struct SystemFallbacks;
+impl MigrationName for SystemFallbacks {
+    fn name(&self) -> &str {
+        "m0031_system_fallbacks"
+    }
+}
+#[async_trait::async_trait]
+impl MigrationTrait for SystemFallbacks {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let mut table = frozen::system_fallback();
+        table.foreign_key(
+            ForeignKey::create()
+                .name("fallback_builder_fk")
+                .from(Alias::new("system_fallback"), Alias::new("builder_name"))
+                .to(Alias::new("builder"), Alias::new("name"))
+                .on_delete(ForeignKeyAction::Cascade)
+                .on_update(ForeignKeyAction::Cascade),
+        );
+        manager.create_table(table).await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("fallback_system_builder_unique")
+                    .table(Alias::new("system_fallback"))
+                    .col(Alias::new("system"))
+                    .col(Alias::new("builder_name"))
+                    .unique()
+                    .to_owned(),
+            )
+            .await
+    }
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(
+                Table::drop()
+                    .table(Alias::new("system_fallback"))
+                    .to_owned(),
+            )
+            .await
     }
 }
 

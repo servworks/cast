@@ -412,6 +412,30 @@ async fn configuration_repository_and_builder_commands_use_real_api_permissions(
     assert_eq!(builder["jobs"], 7);
     assert_eq!(builder["enabled"], false);
     assert_eq!(builder["systems"].as_array().unwrap().len(), 2);
+    f.ok(&["builder", "add", "spare", "--address", "spare.invalid"])
+        .await?;
+    f.ok(&[
+        "builder",
+        "system",
+        "set",
+        "x86_64-linux",
+        "spare",
+        "remote",
+        "--overflow",
+        "remote",
+    ])
+    .await?;
+    let systems = f.json(&["builder", "system", "ls"]).await?;
+    assert_eq!(systems[1]["builder_name"], "spare");
+    assert_eq!(
+        systems[1]["builders"][1],
+        json!({"name":"remote","overflow":true})
+    );
+    f.ok(&["builder", "system", "rm", "x86_64-linux", "spare"])
+        .await?;
+    let systems = f.json(&["builder", "system", "ls"]).await?;
+    assert_eq!(systems[1]["builder_name"], "remote");
+    f.ok(&["builder", "rm", "spare"]).await?;
     assert_eq!(
         f.json(&["builder", "capabilities", "remote"]).await?,
         json!([])

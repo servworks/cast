@@ -19,6 +19,9 @@ CREATE UNIQUE INDEX "capability_builder_system_unique" ON "worker_capability" ("
 -- index cas_blob_lru
 CREATE INDEX "cas_blob_lru" ON "cas_blob" ("last_used_at");
 
+-- index fallback_system_builder_unique
+CREATE UNIQUE INDEX "fallback_system_builder_unique" ON "system_fallback" ("system", "builder_name");
+
 -- index feed_created_lookup
 CREATE INDEX "feed_created_lookup" ON "feed" ("created_at");
 
@@ -210,6 +213,9 @@ CREATE TABLE "setting" ( "id" varchar NOT NULL PRIMARY KEY, "value" varchar NOT 
 
 -- table ssh_key
 CREATE TABLE "ssh_key" ( "id" varchar NOT NULL PRIMARY KEY, "subject" varchar NOT NULL, "name" varchar NOT NULL, "public_key" varchar NOT NULL, "fingerprint" varchar NOT NULL, "permissions_json" varchar NOT NULL, "admin" boolean NOT NULL, "created_at" bigint NOT NULL , "parent_jti" text, "expires_at" bigint);
+
+-- table system_fallback
+CREATE TABLE "system_fallback" ( "id" varchar NOT NULL PRIMARY KEY, "system" varchar NOT NULL, "builder_name" varchar NOT NULL, "position" integer NOT NULL, "overflow" boolean NOT NULL, FOREIGN KEY ("builder_name") REFERENCES "builder" ("name") ON DELETE CASCADE ON UPDATE CASCADE );
 
 -- table system_map
 CREATE TABLE "system_map" ( "id" varchar NOT NULL PRIMARY KEY, "system" varchar NOT NULL, "builder_name" varchar NOT NULL, FOREIGN KEY ("builder_name") REFERENCES "builder" ("name") ON DELETE CASCADE ON UPDATE CASCADE );

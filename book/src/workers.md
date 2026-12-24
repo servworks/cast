@@ -169,13 +169,39 @@ cast builder add remote --address builder.example.org --jobs 4 \
 `add` replaces the entire definition, including system assignments. Preserve all
 desired features, systems and capacity when editing. A disabled builder can be
 probed before enabling scheduling. A successful probe does not enable a builder
-or assign additional systems. Each system still has one explicitly selected
-builder; enrollment does not introduce worker pools.
+or assign additional systems. A builder registered for a system that already has
+one joins the end of its [builder list](#builder-order-and-fallbacks).
 
 An enabled registration without a current successful probe is excluded from the
 generated machines file and scheduler. This also applies to imported or upgraded
 registrations: they require explicit probes, not an automatic trust migration.
 Substitution/reuse can still succeed without a worker when no execution is needed.
+
+## Builder order and fallbacks
+
+Each system has an ordered list of builders: a first choice, then fallbacks.
+
+```sh
+cast builder system set x86_64-linux benq tron
+cast builder system set x86_64-linux benq tron lama --overflow lama
+cast builder system rm x86_64-linux tron
+cast builder system ls
+```
+
+`set` replaces the whole list. Work goes to the first builder that is enabled, not
+draining, verified for the system, has the required features and passed its latest
+health check. A builder whose profile check fails at dispatch is skipped for that
+attempt, and a retry after an infrastructure error prefers a different builder.
+When every builder failed its health check, they are still tried in order.
+
+A plain fallback is not used while a builder before it is only busy: the work
+waits. An `--overflow` fallback also takes work while the builders before it are
+full. For builds, full means as many running jobs as the builder's `--jobs`; for
+CI jobs, as many as its `--slots`. A CI job also skips workers whose trust,
+labels or ceilings do not fit it.
+
+Every builder in the list needs its own successful probe. The build log names the
+fallback when one is used. Removing a builder moves the next one up.
 
 ## What the evidence proves
 

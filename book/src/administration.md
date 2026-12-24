@@ -41,8 +41,9 @@ Host-key candidates are never saved automatically. Verify replacements separatel
 
 Enabled builders need a valid pinned key and a current successful
 [execution probe](workers.md). Connectivity checks do not create that evidence.
-System assignments select one named
-builder per system; the global cap and each builder's job capacity both apply.
+Each system has an ordered list of
+[builders and fallbacks](workers.md#builder-order-and-fallbacks); the global cap
+and each builder's job capacity both apply.
 The scheduler reconciles database state into the machines file before launching
 new work. The NixOS module forces `max-jobs = 0` and `builders-use-substitutes`.
 
