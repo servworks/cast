@@ -17,8 +17,8 @@ let
       outputHashes = {
         "git+https://github.com/onix-os/luna?rev=8b370fc7975cc9a3fbf18c07d9250d63aa2bbca6#8b370fc7975cc9a3fbf18c07d9250d63aa2bbca6" =
           "sha256-gCdX/Ni2RbK69KMJFVzK72QSuDFVVQM2deiKXH3AvoI=";
-        "git+https://github.com/servworks/gate.git?tag=v0.4.3#63c769a46510333900b2674468595df1dd95af96" =
-          "sha256-+e1QK+ozcXRaRDzuYRnfU7Oe84r/zPdriwdKq7F2cow=";
+        "git+https://github.com/servworks/gate.git?tag=v0.4.4#e5c0dc575d92dae08b0f107d176d956e6049195a" =
+          "sha256-d3qBnlWRnUhwIhneIHCDEPs94gv3t9P2uNm8JE68x2U=";
       };
     };
     pname = "cast";
