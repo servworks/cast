@@ -4,14 +4,37 @@
 
 ## Workflow: Tiny Laptop to Remote Worker
 
-1. Log in to your `cast` server once (`cast login prod https://build.example.com --web` or `--ssh`, or mint a token with `--allow-exec`).
-2. Run any target from your dirty working tree without committing or pushing:
+1. Log in to your `cast` server once (`cast auth login prod https://build.example.com --web` or `--ssh`, or mint a token with `--allow-exec`).
+2. Run a `.cast.lua` target **or** any inline command straight from your dirty working tree without committing, pushing, or even writing a `.cast.lua`:
 
 ```sh
+# Inline command on a specific builder (auto-detects builder's system and flake default devShell)
+cast exec --builder tron -- cargo test
+
+# Inline command with explicit Nix packages, persistent cache, and artifact pull-back (no flake or .cast.lua needed)
+cast exec --builder rpi5 -p cargo,rustc --cache target,~/.cargo/registry \
+  --artifact target/release/myapp --extract . -- cargo build --release
+
+# Shell pipeline via --sh
+cast exec --remote -p cargo,rustc --sh "cargo fmt --check && cargo test"
+
+# Named target from .cast.lua
 cast exec --remote build --extract .
 ```
 
-`cast` scans your working tree (Git or non-Git), negotiates missing BLAKE3 blobs via `/api/v1/cas/missing`, uploads only changed files in zstd-compressed batches, runs the target DAG on remote workers (or hits the content-addressed Action Cache in milliseconds), streams live logs, and atomically extracts artifacts straight into your working tree while reporting ELF `/nix/store` portability.
+Passing `--builder <name>` automatically implies `--remote` and resolves the target system from that builder's native architecture when `--system` is omitted. Add `--label <label>` to constrain scheduling to workers with matching policy labels. Logs stream live while the command runs, and `Ctrl+C` cancels the remote run.
+
+`cast` scans your working tree (Git or non-Git), negotiates missing BLAKE3 blobs via `/api/v1/cas/missing`, uploads only changed files in zstd-compressed batches, runs the job on remote workers (or hits the content-addressed Action Cache in milliseconds), streams live logs, and atomically extracts artifacts straight into your working tree while reporting ELF `/nix/store` portability.
+
+### Inline Environment Resolution
+
+When running an inline command (`-- <CMD...>` or `--sh <SCRIPT>`):
+
+- `--shell .#name` evaluates `devShells.<system>.<name>` from the workspace's `flake.nix`.
+- `-p, --packages cargo,rustc` builds a `mkShell` with those nixpkgs attributes or flake references.
+- If neither is given, `cast` automatically uses `devShells.<system>.default` when `flake.nix` provides one, and otherwise falls back to the base Nix toolset (`bash`, `coreutils`, `findutils`, `grep`, `sed`, `tar`, `gzip`, `git`, `curl`).
+
+Inline commands also work locally without `--remote` or `--builder` (`cast exec -p cargo,rustc -- cargo test`).
 
 ## Non-Flake `.cast.lua` Examples
 

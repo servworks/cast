@@ -256,7 +256,7 @@ pub fn narrow(
             .iter()
             .any(|binding| binding.machine.name == name && binding.machine.systems.contains(system))
     };
-    let chosen: BTreeMap<String, String> = routes
+    let mut chosen: BTreeMap<String, String> = routes
         .iter()
         .filter_map(|(system, choices)| {
             if let Some((pin, name)) = pinned
@@ -271,6 +271,11 @@ pub fn narrow(
                 .map(|choice| (system.clone(), choice.name.clone()))
         })
         .collect();
+    if let Some((pin, name)) = pinned
+        && serves(pin, name)
+    {
+        chosen.insert(pin.to_owned(), name.to_owned());
+    }
     bindings
         .into_iter()
         .filter_map(|mut binding| {

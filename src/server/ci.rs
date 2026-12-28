@@ -717,7 +717,22 @@ async fn dispatch(
             crate::server::scheduler::finish_run(state, &target.run_id).await?;
             continue;
         }
+        let adhoc_payload = adhoc
+            .as_ref()
+            .map(|row| crate::server::api::exec::parse_adhoc_payload(&row.targets_json))
+            .transpose()?;
         let trusted_run = !is_adhoc && crate::server::rules::trusted(state, &target.run_id).await?;
+        let allow_trusted = is_adhoc
+            && adhoc_payload
+                .as_ref()
+                .is_some_and(|payload| payload.allow_trusted);
+        let required_builder = adhoc_payload
+            .as_ref()
+            .and_then(|payload| payload.builder.as_deref());
+        let extra_labels = adhoc_payload
+            .as_ref()
+            .map(|payload| payload.labels.as_slice())
+            .unwrap_or(&[]);
         let avoid = (target.attempts > 0)
             .then_some(target.builder.as_deref())
             .flatten();
@@ -726,6 +741,9 @@ async fn dispatch(
             spec,
             trusted_run,
             is_adhoc,
+            allow_trusted,
+            required_builder,
+            extra_labels,
             active,
             probing,
             avoid,
@@ -1287,11 +1305,15 @@ pub async fn probe_by_name(state: &AppState, name: &str) -> Result<Option<serde_
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn select_worker(
     state: &AppState,
     spec: &JobSpec,
     trusted_run: bool,
     is_adhoc: bool,
+    allow_trusted: bool,
+    required_builder: Option<&str>,
+    extra_labels: &[String],
     active: &HashMap<String, Active>,
     probing: &Probing,
     avoid: Option<&str>,
@@ -1302,10 +1324,19 @@ async fn select_worker(
             "secrets are never granted to untrusted changes".into(),
         ));
     }
+    let mut required_labels = spec.worker_labels();
+    required_labels.extend(extra_labels.iter().cloned());
+    required_labels.sort();
+    required_labels.dedup();
     let mut busy = false;
     let mut failures = Vec::new();
     let mut eligible = Vec::new();
     for candidate in crate::server::workers::bindings(state).await? {
+        if let Some(pinned) = required_builder
+            && candidate.machine.name != pinned
+        {
+            continue;
+        }
         if !candidate.machine.enabled
             || !candidate
                 .capabilities
@@ -1313,6 +1344,21 @@ async fn select_worker(
                 .any(|capability| capability.system == spec.system)
             || !candidate.machine.systems.contains(&spec.system)
         {
+            if required_builder.is_some() {
+                failures.push(format!(
+                    "{}: not enabled or verified for {}",
+                    candidate.machine.name, spec.system
+                ));
+            }
+            continue;
+        }
+        if candidate.profile.package_system != spec.system {
+            if required_builder.is_some() {
+                failures.push(format!(
+                    "{}: native system is {}, not {}",
+                    candidate.machine.name, candidate.profile.package_system, spec.system
+                ));
+            }
             continue;
         }
         let policy = crate::server::secrets::policy(state, &candidate.machine.name).await?;
@@ -1322,12 +1368,23 @@ async fn select_worker(
             .and_then(|policy| serde_json::from_value(policy.labels.clone()).ok())
             .unwrap_or_default();
         if (needs_server_secrets && !trusted_worker)
-            || (!trusted_run && trusted_worker)
-            || !spec
-                .worker_labels()
-                .iter()
-                .all(|label| labels.contains(label))
+            || (!trusted_run && !allow_trusted && trusted_worker)
         {
+            if required_builder.is_some() {
+                failures.push(format!(
+                    "{}: trusted worker requires admin permission for ad-hoc exec",
+                    candidate.machine.name
+                ));
+            }
+            continue;
+        }
+        if !required_labels.iter().all(|label| labels.contains(label)) {
+            if required_builder.is_some() {
+                failures.push(format!(
+                    "{}: missing required labels {:?}",
+                    candidate.machine.name, required_labels
+                ));
+            }
             continue;
         }
         if let Some(ceilings) = &candidate.profile.jobs {
@@ -1349,9 +1406,10 @@ async fn select_worker(
     {
         return Ok(Selection::Missing(format!("{error:#}")));
     }
-    if eligible
-        .iter()
-        .any(|candidate| Some(candidate.machine.name.as_str()) != avoid)
+    if required_builder.is_none()
+        && eligible
+            .iter()
+            .any(|candidate| Some(candidate.machine.name.as_str()) != avoid)
     {
         eligible.retain(|candidate| Some(candidate.machine.name.as_str()) != avoid);
     }
@@ -1365,11 +1423,13 @@ async fn select_worker(
         let name = &candidate.machine.name;
         (down.contains(name), place(name))
     });
-    // Set once a preferred worker is only occupied; later ones then need `overflow`.
     let mut waiting = false;
     for candidate in eligible {
         let name = candidate.machine.name.clone();
-        if waiting && !place(&name).is_some_and(|index| choices[index].overflow) {
+        if required_builder.is_none()
+            && waiting
+            && !place(&name).is_some_and(|index| choices[index].overflow)
+        {
             continue;
         }
         let Some((_, jobs)) = worker_jobs(state, &name).await? else {
@@ -1422,7 +1482,12 @@ async fn select_worker(
             spec.name,
             failures.join("; ")
         )
-    } else if !trusted_run {
+    } else if let Some(pinned) = required_builder {
+        format!(
+            "pinned builder {pinned} is not enabled or execution-verified for {}",
+            spec.system
+        )
+    } else if !trusted_run && !allow_trusted {
         format!(
             "job {} belongs to an untrusted change, and no untrusted worker for {} is available",
             spec.name, spec.system
@@ -1430,8 +1495,7 @@ async fn select_worker(
     } else if spec.secrets.is_empty() {
         format!(
             "no enabled, execution-verified worker whose native system is {} with labels {:?}",
-            spec.system,
-            spec.worker_labels()
+            spec.system, required_labels
         )
     } else {
         format!(
@@ -2065,6 +2129,7 @@ mod tests {
             desc: None,
             run: "true".into(),
             shell: None,
+            auto_shell: false,
             packages: Vec::new(),
             system: "x86_64-linux".into(),
             timeout_seconds: 60,
@@ -2296,19 +2361,76 @@ mod tests {
         let active = HashMap::new();
         let probing = Probing::default();
 
-        // Ad-hoc job must NOT select the trusted worker.
-        let sel = select_worker(&state, &job_spec, false, true, &active, &probing, None).await?;
+        let sel = select_worker(
+            &state,
+            &job_spec,
+            false,
+            true,
+            false,
+            None,
+            &[],
+            &active,
+            &probing,
+            None,
+        )
+        .await?;
         assert!(matches!(sel, Selection::Missing(_)));
 
-        // Non-adhoc untrusted job with secrets must always be rejected.
-        let sel = select_worker(&state, &job_spec, false, false, &active, &probing, None).await?;
+        let sel = select_worker(
+            &state,
+            &job_spec,
+            false,
+            false,
+            false,
+            None,
+            &[],
+            &active,
+            &probing,
+            None,
+        )
+        .await?;
         assert!(
             matches!(sel, Selection::Missing(msg) if msg.contains("secrets are never granted"))
         );
 
-        // Adding an untrusted worker allows the ad-hoc job with ephemeral secrets to be selected.
+        let sel = select_worker(
+            &state,
+            &job_spec,
+            false,
+            true,
+            true,
+            Some("trusted-w"),
+            &[],
+            &active,
+            &probing,
+            None,
+        )
+        .await?;
+        match sel {
+            Selection::Found(b) => assert_eq!(b.machine.name, "trusted-w"),
+            Selection::Missing(msg) => {
+                assert!(
+                    msg.contains("installed from the Nix store"),
+                    "unexpected missing reason: {msg}"
+                );
+            }
+            Selection::Busy => panic!("unexpected Busy"),
+        }
+
         add_verified_worker(state.clone(), "untrusted-w", "10.0.0.2", false).await?;
-        let sel = select_worker(&state, &job_spec, false, true, &active, &probing, None).await?;
+        let sel = select_worker(
+            &state,
+            &job_spec,
+            false,
+            true,
+            false,
+            None,
+            &[],
+            &active,
+            &probing,
+            None,
+        )
+        .await?;
         match sel {
             Selection::Found(b) => assert_eq!(b.machine.name, "untrusted-w"),
             Selection::Missing(msg) => {
@@ -2319,6 +2441,60 @@ mod tests {
             }
             Selection::Busy => panic!("unexpected Busy"),
         }
+
+        let sel = select_worker(
+            &state,
+            &job_spec,
+            false,
+            true,
+            false,
+            Some("trusted-w"),
+            &[],
+            &active,
+            &probing,
+            None,
+        )
+        .await?;
+        assert!(matches!(sel, Selection::Missing(msg) if msg.contains("trusted worker")));
+
+        let sel = select_worker(
+            &state,
+            &job_spec,
+            false,
+            true,
+            false,
+            Some("untrusted-w"),
+            &[],
+            &active,
+            &probing,
+            None,
+        )
+        .await?;
+        match sel {
+            Selection::Found(b) => assert_eq!(b.machine.name, "untrusted-w"),
+            Selection::Missing(msg) => {
+                assert!(
+                    msg.contains("installed from the Nix store"),
+                    "unexpected missing reason: {msg}"
+                );
+            }
+            Selection::Busy => panic!("unexpected Busy"),
+        }
+
+        let sel = select_worker(
+            &state,
+            &job_spec,
+            false,
+            true,
+            false,
+            Some("untrusted-w"),
+            &["gpu".into()],
+            &active,
+            &probing,
+            None,
+        )
+        .await?;
+        assert!(matches!(sel, Selection::Missing(msg) if msg.contains("missing required labels")));
         Ok(())
     }
 }

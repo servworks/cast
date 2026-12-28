@@ -466,6 +466,7 @@ async fn action_cache_roundtrip_and_invalidation() -> Result<()> {
         run: "mkdir -p dist && cp src/main.txt dist/out.txt".into(),
         function: false,
         shell: None,
+        auto_shell: false,
         packages: vec!["coreutils".into()],
         system: "x86_64-linux".into(),
         timeout_seconds: 600,
@@ -1781,5 +1782,441 @@ async fn adhoc_control_enforces_exec_scope_and_enabled_flag_and_protects_adhoc_r
         fs::read(ci::job_artifacts(&state, "upsert-hit", "build").join(&tar_name))?,
         b"v2-updated"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn inline_exec_validation_builder_pinning_and_auto_system() -> Result<()> {
+    use cast::server::{
+        api::InlineExecSpec,
+        core::{
+            builder::Builder,
+            worker::{ExecutionMode, ProbeRequest, WorkerProfile},
+        },
+        database::entities::{adhoc_run, builder, worker_jobs, worker_policy},
+    };
+    use sea_orm::{ColumnTrait, IntoActiveModel, QueryFilter};
+
+    let root = tempfile::tempdir()?;
+    let secret = root.path().join("token-secret");
+    fs::write(&secret, [7u8; 32])?;
+    let ssh_key = root.path().join("ssh-key");
+    fs::write(&ssh_key, "fixture credential")?;
+    let mut config = Config::default();
+    config.database.url = format!(
+        "sqlite://{}?mode=rwc",
+        root.path().join("inline-exec.db").display()
+    );
+    config.state.path = root.path().into();
+    config.build.gc_roots = root.path().join("roots");
+    config.build.ssh_key_runtime_dir = root.path().join("ssh");
+    config.build.ssh_key_file = Some(ssh_key);
+    config.build.probe_expression = Some(root.path().join("probe.nix"));
+    config.token.hs256_secret_file = Some(secret);
+    config.exec.enabled = true;
+    let state = AppState::new(config).await?;
+    let app = router(state.clone());
+    let admin = mint_token(
+        &state,
+        "admin-user",
+        Permissions {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (alice, alice_claims) = state.token_key.as_ref().unwrap().issue(
+        "alice".into(),
+        Duration::from_secs(3600),
+        Access {
+            repos: BTreeMap::new(),
+            exec: true,
+        },
+    )?;
+    token::ActiveModel {
+        id: Set(alice_claims.jti),
+        name: Set("test-global-exec".into()),
+        subject: Set(alice_claims.sub),
+        scopes: Set(serde_json::to_value(alice_claims.access)?),
+        expiry: Set(alice_claims.exp as i64),
+        issued_by: Set("test".into()),
+        revoked: Set(false),
+        parent_jti: Set(None),
+        admin: Set(Some(alice_claims.admin)),
+    }
+    .insert(&state.db)
+    .await?;
+
+    let ws = tempfile::tempdir()?;
+    fs::write(ws.path().join("hello.txt"), "hi")?;
+    let (manifest, by_hash) = cas::scan_local_workspace(ws.path())?;
+    let blobs: Vec<Vec<u8>> = by_hash
+        .values()
+        .map(|p| fs::read(p).map_err(Into::into))
+        .collect::<Result<_>>()?;
+    let encoded = cas::encode_blob_batch(&blobs)?;
+    assert_eq!(
+        app.clone()
+            .oneshot(req_bytes("/api/v1/cas/upload", Some(&alice), encoded))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        app.clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/v1/exec",
+                Some(&alice),
+                &json!({ "manifest": manifest }),
+            ))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    assert_eq!(
+        app.clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/v1/exec",
+                Some(&alice),
+                &json!({
+                    "manifest": manifest,
+                    "targets": ["build"],
+                    "inline": { "run": "echo hi" },
+                }),
+            ))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    assert_eq!(
+        app.clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/v1/exec",
+                Some(&alice),
+                &json!({
+                    "manifest": manifest,
+                    "inline": { "run": "echo hi", "packages": ["bad package name"] },
+                }),
+            ))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    assert_eq!(
+        app.clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/v1/exec",
+                Some(&alice),
+                &json!({
+                    "manifest": manifest,
+                    "builder": "nonexistent",
+                    "inline": { "run": "echo hi" },
+                }),
+            ))
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    const HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let seed_worker = |state: AppState,
+                       name: &'static str,
+                       addr: &'static str,
+                       system: &'static str,
+                       enabled: bool,
+                       draining: bool,
+                       trusted: bool,
+                       with_jobs: bool| async move {
+        let machine: Builder = serde_json::from_value(json!({
+            "name": name,
+            "address": addr,
+            "systems": [system],
+            "host_key": HOST_KEY,
+            "enabled": enabled,
+        }))?;
+        cast::server::builders::save(&state, machine).await?;
+        if draining {
+            let row = builder::Entity::find()
+                .filter(builder::Column::Name.eq(name))
+                .one(&state.db)
+                .await?
+                .unwrap();
+            let mut active = row.into_active_model();
+            active.draining = Set(true);
+            active.update(&state.db).await?;
+        }
+        let row = cast::server::workers::enqueue(
+            &state,
+            name,
+            ProbeRequest {
+                system: system.into(),
+                native_system: system.into(),
+                mode: ExecutionMode::Native,
+            },
+        )
+        .await?;
+        let mut profile: WorkerProfile = serde_json::from_value(if with_jobs {
+            json!({
+                "protocol": "cast-worker-v3",
+                "policy": "local-only",
+                "package_system": system,
+                "nix_version": "2.31.4",
+                "cores": 2,
+                "max_jobs": 2,
+                "jobs": {
+                    "memory_max": "8G",
+                    "tasks_max": 4096,
+                    "cpus_max": 16,
+                    "timeout_max": 86400,
+                    "features": []
+                },
+                "profile_id": ""
+            })
+        } else {
+            json!({
+                "protocol": "cast-worker-v3",
+                "policy": "local-only",
+                "package_system": system,
+                "nix_version": "2.31.4",
+                "cores": 2,
+                "max_jobs": 2,
+                "profile_id": ""
+            })
+        })?;
+        profile.profile_id = profile.identity()?;
+        let hosttype = if system == "aarch64-linux" {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let proof = json!({
+            "probe_schema": 4,
+            "execution_verified": true,
+            "report": {
+                "schema_version": 1,
+                "nonce": row.generation,
+                "system": system,
+                "bash_hosttype": hosttype,
+                "build_cores": 1
+            },
+            "profile": profile
+        });
+        let builder_id = row.builder_id.clone();
+        let mut active = row.into_active_model();
+        active.status = Set("verified".into());
+        active.verified_at = Set(Some(1));
+        active.proof = Set(proof);
+        active.update(&state.db).await?;
+        worker_policy::ActiveModel {
+            id: Set(builder_id.clone()),
+            trusted: Set(trusted),
+            labels: Set(json!([])),
+        }
+        .insert(&state.db)
+        .await?;
+        worker_jobs::ActiveModel {
+            id: Set(builder_id),
+            slots: Set(4),
+            probe: Set(Some(json!({"ok": true, "at": database::now()}))),
+        }
+        .insert(&state.db)
+        .await?;
+        Ok::<_, anyhow::Error>(())
+    };
+
+    seed_worker(
+        state.clone(),
+        "disabled-w",
+        "10.0.0.1",
+        "x86_64-linux",
+        false,
+        false,
+        false,
+        true,
+    )
+    .await?;
+    seed_worker(
+        state.clone(),
+        "draining-w",
+        "10.0.0.2",
+        "x86_64-linux",
+        true,
+        true,
+        false,
+        true,
+    )
+    .await?;
+    seed_worker(
+        state.clone(),
+        "build-only",
+        "10.0.0.3",
+        "x86_64-linux",
+        true,
+        false,
+        false,
+        false,
+    )
+    .await?;
+    seed_worker(
+        state.clone(),
+        "trusted-arm",
+        "10.0.0.4",
+        "aarch64-linux",
+        true,
+        false,
+        true,
+        true,
+    )
+    .await?;
+    seed_worker(
+        state.clone(),
+        "arm-worker",
+        "10.0.0.5",
+        "aarch64-linux",
+        true,
+        false,
+        false,
+        true,
+    )
+    .await?;
+
+    for bad_builder in ["disabled-w", "draining-w", "build-only"] {
+        assert_eq!(
+            app.clone()
+                .oneshot(req_json(
+                    "POST",
+                    "/api/v1/exec",
+                    Some(&alice),
+                    &json!({
+                        "manifest": manifest,
+                        "builder": bad_builder,
+                        "inline": { "run": "echo hi" },
+                    }),
+                ))
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "builder {bad_builder} should be rejected"
+        );
+    }
+
+    assert_eq!(
+        app.clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/v1/exec",
+                Some(&alice),
+                &json!({
+                    "manifest": manifest,
+                    "builder": "trusted-arm",
+                    "inline": { "run": "uname -m" },
+                }),
+            ))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let admin_resp = app
+        .clone()
+        .oneshot(req_json(
+            "POST",
+            "/api/v1/exec",
+            Some(&admin),
+            &json!({
+                "manifest": manifest,
+                "builder": "trusted-arm",
+                "inline": {
+                    "run": "uname -m",
+                    "cache_paths": ["target"],
+                    "artifacts": ["dist/**"]
+                },
+            }),
+        ))
+        .await?;
+    assert_eq!(admin_resp.status(), StatusCode::CREATED);
+    let admin_body = json_body(admin_resp).await?;
+    let admin_run_id = admin_body["run_id"].as_str().unwrap();
+    let adhoc_row = adhoc_run::Entity::find_by_id(admin_run_id)
+        .one(&state.db)
+        .await?
+        .expect("adhoc_run stored");
+    assert_eq!(adhoc_row.system_override.as_deref(), Some("aarch64-linux"));
+    let stored_payload: Value = serde_json::from_str(&adhoc_row.targets_json)?;
+    assert_eq!(stored_payload["builder"], "trusted-arm");
+    assert_eq!(stored_payload["allow_trusted"], true);
+
+    assert_eq!(
+        app.clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/v1/exec",
+                Some(&alice),
+                &json!({
+                    "manifest": manifest,
+                    "builder": "arm-worker",
+                    "system": "x86_64-linux",
+                    "inline": { "run": "uname -m" },
+                }),
+            ))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let ok_resp = app
+        .clone()
+        .oneshot(req_json(
+            "POST",
+            "/api/v1/exec",
+            Some(&alice),
+            &json!({
+                "manifest": manifest,
+                "builder": "arm-worker",
+                "secrets": { "MY_TOKEN": "s3cr3t" },
+                "inline": { "run": "echo ok" },
+            }),
+        ))
+        .await?;
+    assert_eq!(ok_resp.status(), StatusCode::CREATED);
+    let ok_body = json_body(ok_resp).await?;
+    let ok_run_id = ok_body["run_id"].as_str().unwrap();
+    let ok_row = adhoc_run::Entity::find_by_id(ok_run_id)
+        .one(&state.db)
+        .await?
+        .expect("adhoc_run stored");
+    assert_eq!(ok_row.system_override.as_deref(), Some("aarch64-linux"));
+
+    let inline = InlineExecSpec {
+        run: "cargo test".into(),
+        shell: None,
+        packages: Vec::new(),
+        cache_key: None,
+        cache_paths: vec!["target".into()],
+        artifacts: vec!["dist/**".into()],
+        network: true,
+        timeout_seconds: Some(600),
+        resources: None,
+    };
+    let job_spec = inline.to_job_spec(
+        "aarch64-linux",
+        &["gpu".into()],
+        &["MY_TOKEN".into()],
+        "proj",
+    )?;
+    assert!(job_spec.auto_shell);
+    assert_eq!(job_spec.name, "exec");
+    assert_eq!(job_spec.labels, ["gpu"]);
+    assert_eq!(job_spec.secrets, ["MY_TOKEN"]);
+    assert!(job_spec.cache.as_ref().unwrap().key.starts_with("exec-"));
     Ok(())
 }

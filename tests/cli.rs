@@ -1116,3 +1116,66 @@ async fn unified_cli_whoami_ssh_key_ssh_login_env_override_and_admin_token() -> 
     assert_eq!(serve_step_probe["system"], step_probe["system"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn top_level_exec_cli_supports_inline_flags_and_builder_pinning() -> Result<()> {
+    let f = Fixture::new().await?;
+
+    let top_help = String::from_utf8(f.ok(&["exec", "--help"]).await?)?;
+    for flag in [
+        "--builder",
+        "--label",
+        "--shell",
+        "--packages",
+        "--cache",
+        "--artifact",
+        "--sh",
+        "--no-network",
+    ] {
+        assert!(
+            top_help.contains(flag),
+            "top-level cast exec --help missing {flag}"
+        );
+    }
+
+    let nested_help = String::from_utf8(f.ok(&["run", "exec", "--help"]).await?)?;
+    assert!(nested_help.contains("--builder"));
+
+    let conflict_local = f
+        .output(&["exec", "--local", "--builder", "tron", "--", "true"], 2)
+        .await?;
+    assert!(
+        String::from_utf8_lossy(&conflict_local.stderr).contains("--local")
+            || String::from_utf8_lossy(&conflict_local.stderr).contains("cannot be used with")
+    );
+
+    let conflict_env = f
+        .output(
+            &[
+                "exec", "--shell", ".#ci", "-p", "cargo", "--", "cargo", "test",
+            ],
+            2,
+        )
+        .await?;
+    assert!(
+        String::from_utf8_lossy(&conflict_env.stderr).contains("--packages")
+            || String::from_utf8_lossy(&conflict_env.stderr).contains("cannot be used with")
+    );
+
+    let orphan_flag = f.output(&["exec", "-p", "cargo", "build"], 1).await?;
+    assert!(String::from_utf8_lossy(&orphan_flag.stderr).contains("require -- <CMD...> or --sh"));
+
+    std::fs::write(f.root.path().join("sample.txt"), "hello")?;
+    let missing_builder = f
+        .output(
+            &["exec", "--builder", "ghost-worker", "--", "echo", "hi"],
+            5,
+        )
+        .await?;
+    let stderr = String::from_utf8_lossy(&missing_builder.stderr);
+    assert!(
+        stderr.contains("not found") || stderr.contains("404") || stderr.contains("submitting"),
+        "expected remote submission error for missing builder, got: {stderr}"
+    );
+    Ok(())
+}

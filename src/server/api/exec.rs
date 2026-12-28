@@ -14,9 +14,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Digest;
 use tokio::sync::mpsc;
 
 use super::ApiError;
@@ -24,10 +25,14 @@ use crate::server::{
     AppState, access,
     access::Identity,
     cas::{self, TreeManifest},
-    core::{recipes::RunContext, repo_config::RepoConfig},
+    core::{
+        jobs::{Cache, DEFAULT_TIMEOUT_SECONDS, JobSpec, Resources, When},
+        recipes::RunContext,
+        repo_config::RepoConfig,
+    },
     database::{
         self,
-        entities::{adhoc_run, job, repo, run, run_context},
+        entities::{adhoc_run, builder, job, repo, run, run_context},
     },
     token::Permission,
 };
@@ -101,12 +106,140 @@ async fn cas_upload(
     Ok(Json(json!({ "stored": stored, "bytes": bytes })))
 }
 
+fn default_network() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InlineExecSpec {
+    pub run: String,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub cache_key: Option<String>,
+    #[serde(default)]
+    pub cache_paths: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default = "default_network")]
+    pub network: bool,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub resources: Option<Resources>,
+}
+
+impl InlineExecSpec {
+    pub fn to_job_spec(
+        &self,
+        system: &str,
+        labels: &[String],
+        secrets: &[String],
+        project_key: &str,
+    ) -> Result<JobSpec> {
+        let cache = if self.cache_paths.is_empty() {
+            None
+        } else {
+            let key = match &self.cache_key {
+                Some(key) if !key.trim().is_empty() => key.clone(),
+                _ => {
+                    let digest = sha2::Sha256::digest(
+                        format!("{project_key}\0{system}\0{}", self.cache_paths.join("\0"))
+                            .as_bytes(),
+                    );
+                    format!("exec-{}", &hex::encode(digest)[..16])
+                }
+            };
+            Some(Cache {
+                key,
+                paths: self.cache_paths.clone(),
+            })
+        };
+        let auto_shell = self.shell.is_none() && self.packages.is_empty();
+        let spec = JobSpec {
+            name: "exec".into(),
+            desc: None,
+            run: self.run.clone(),
+            shell: self.shell.clone(),
+            auto_shell,
+            packages: self.packages.clone(),
+            system: system.to_owned(),
+            timeout_seconds: self.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS),
+            needs: Vec::new(),
+            when: When::Success,
+            optional: false,
+            inputs: Vec::new(),
+            cacheable: Some(false),
+            artifacts: self.artifacts.clone(),
+            secrets: secrets.to_vec(),
+            function: false,
+            cache,
+            cancel: true,
+            concurrency: None,
+            labels: labels.to_vec(),
+            features: Vec::new(),
+            network: self.network,
+            resources: self.resources.clone(),
+            publish: None,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct AdhocPayload {
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub only: bool,
+    #[serde(default)]
+    pub builder: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub allow_trusted: bool,
+    #[serde(default)]
+    pub inline: Option<InlineExecSpec>,
+}
+
+pub(crate) fn parse_adhoc_payload(raw: &str) -> Result<AdhocPayload> {
+    serde_json::from_str(raw).context("parsing ad-hoc exec payload")
+}
+
+pub(crate) fn build_inline_config(
+    payload: &AdhocPayload,
+    system: &str,
+    secret_names: &[String],
+    project_key: &str,
+) -> Result<RepoConfig> {
+    let inline = payload
+        .inline
+        .as_ref()
+        .context("ad-hoc payload has no inline job")?;
+    let job = inline.to_job_spec(system, &payload.labels, secret_names, project_key)?;
+    Ok(RepoConfig {
+        recipes: Some(Vec::new()),
+        jobs: Some(vec![job]),
+        ..Default::default()
+    })
+}
+
 #[derive(Deserialize)]
 pub struct ExecRequest {
     pub manifest: TreeManifest,
+    #[serde(default)]
     pub targets: Vec<String>,
     #[serde(default)]
     pub system: Option<String>,
+    #[serde(default)]
+    pub builder: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub inline: Option<InlineExecSpec>,
     #[serde(default)]
     pub repo_hint: Option<String>,
     #[serde(default)]
@@ -157,12 +290,28 @@ async fn submit_exec(
     }
     access::require_exec(&identity, body.repo_hint.as_deref()).await?;
 
-    if body.targets.is_empty() || body.targets.len() > 64 {
+    let has_targets = !body.targets.is_empty();
+    let has_inline = body.inline.is_some();
+    if has_targets == has_inline {
+        return Err(ApiError::BadRequest(
+            "exec requires either 1 to 64 targets or an inline command, not both".into(),
+        ));
+    }
+    if body.targets.len() > 64 {
         return Err(ApiError::BadRequest("exec requires 1 to 64 targets".into()));
     }
     for target in &body.targets {
         crate::server::core::repo_config::validate_recipe_name(target)
             .map_err(|e| ApiError::BadRequest(format!("invalid target {target:?}: {e:#}")))?;
+    }
+    if body.labels.len() > 16 {
+        return Err(ApiError::BadRequest(
+            "at most 16 worker labels are allowed".into(),
+        ));
+    }
+    for label in &body.labels {
+        crate::server::core::builder::validate_word(label)
+            .map_err(|e| ApiError::BadRequest(format!("invalid label {label:?}: {e:#}")))?;
     }
     if let Some(sys) = &body.system {
         crate::server::core::builder::validate_word(sys)
@@ -181,6 +330,83 @@ async fn submit_exec(
                 "secret {name} exceeds 64 KiB"
             )));
         }
+    }
+
+    let mut resolved_system = body.system.clone();
+    if let Some(ref builder_name) = body.builder {
+        crate::server::core::builder::validate_word(builder_name).map_err(|e| {
+            ApiError::BadRequest(format!("invalid builder {builder_name:?}: {e:#}"))
+        })?;
+        let Some(row) = builder::Entity::find()
+            .filter(builder::Column::Name.eq(builder_name))
+            .one(&state.db)
+            .await?
+        else {
+            return Err(ApiError::NotFound);
+        };
+        if !row.enabled {
+            return Err(ApiError::BadRequest(format!(
+                "builder {builder_name} is disabled"
+            )));
+        }
+        if row.draining {
+            return Err(ApiError::BadRequest(format!(
+                "builder {builder_name} is draining"
+            )));
+        }
+        let policy = crate::server::secrets::policy(&state, builder_name).await?;
+        let trusted_worker = policy.as_ref().is_some_and(|p| p.trusted);
+        if trusted_worker && !identity.admin {
+            return Err(ApiError::Forbidden);
+        }
+        let bindings = crate::server::workers::bindings(&state).await?;
+        let Some(binding) = bindings
+            .into_iter()
+            .find(|b| b.machine.name == *builder_name)
+        else {
+            return Err(ApiError::BadRequest(format!(
+                "builder {builder_name} has no verified execution capability; probe it first"
+            )));
+        };
+        if has_inline && binding.profile.jobs.is_none() {
+            return Err(ApiError::BadRequest(format!(
+                "builder {builder_name} does not have jobs enabled"
+            )));
+        }
+        match &resolved_system {
+            None => {
+                resolved_system = Some(binding.profile.package_system.clone());
+            }
+            Some(sys) if has_inline && sys != &binding.profile.package_system => {
+                return Err(ApiError::BadRequest(format!(
+                    "builder {builder_name} runs jobs on {}, not {sys}",
+                    binding.profile.package_system
+                )));
+            }
+            Some(sys) if !binding.machine.systems.contains(sys) => {
+                return Err(ApiError::BadRequest(format!(
+                    "builder {builder_name} does not serve system {sys}"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+
+    let project_key = body
+        .project_key
+        .as_deref()
+        .filter(|k| !k.is_empty() && k.len() <= 128 && !k.chars().any(char::is_control))
+        .unwrap_or("default")
+        .to_owned();
+
+    if let Some(ref inline) = body.inline {
+        let sys = resolved_system
+            .clone()
+            .unwrap_or_else(crate::server::core::recipes::native_system);
+        let secret_names: Vec<String> = body.secrets.keys().cloned().collect();
+        inline
+            .to_job_spec(&sys, &body.labels, &secret_names, &project_key)
+            .map_err(|e| ApiError::BadRequest(format!("invalid inline job: {e:#}")))?;
     }
 
     body.manifest
@@ -229,13 +455,6 @@ async fn submit_exec(
         (ensure_adhoc_repo(&state).await?, None)
     };
 
-    let project_key = body
-        .project_key
-        .as_deref()
-        .filter(|k| !k.is_empty() && k.len() <= 128 && !k.chars().any(char::is_control))
-        .unwrap_or("default")
-        .to_owned();
-
     let run_id = uuid::Uuid::new_v4().to_string();
     cas::save_run_manifest(&state.config.state.path, &run_id, &body.manifest)
         .map_err(ApiError::Internal)?;
@@ -243,10 +462,15 @@ async fn submit_exec(
     let now = database::now();
     let expires_at = now
         .saturating_add(i64::try_from(state.config.exec.adhoc_age.as_millis()).unwrap_or(i64::MAX));
-    let targets_payload = json!({
-        "targets": body.targets,
-        "only": body.only,
-    });
+    let payload = AdhocPayload {
+        targets: body.targets,
+        only: body.only,
+        builder: body.builder,
+        labels: body.labels,
+        allow_trusted: identity.admin,
+        inline: body.inline,
+    };
+    let targets_json = serde_json::to_string(&payload).map_err(|e| ApiError::Internal(e.into()))?;
 
     run::ActiveModel {
         id: Set(run_id.clone()),
@@ -272,9 +496,9 @@ async fn submit_exec(
         owner_sub: Set(identity.sub.clone()),
         project_key: Set(project_key),
         repo_hint_id: Set(repo_hint_id),
-        targets_json: Set(targets_payload.to_string()),
+        targets_json: Set(targets_json),
         manifest_hash: Set(manifest_hash.clone()),
-        system_override: Set(body.system.clone()),
+        system_override: Set(resolved_system),
         no_cache: Set(body.no_cache),
         expires_at: Set(expires_at),
     }

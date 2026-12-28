@@ -89,3 +89,37 @@ cast.job {{ name = "second", needs = {{ "first" }}, run = "echo second-ran" }}
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Nix and bubblewrap; run oslo make test-exec"]
+fn exec_runs_inline_command_without_cast_lua_or_flake() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("input.txt"), "inline-payload\n")?;
+    let cast = env!("CARGO_BIN_EXE_cast");
+    let output = run(
+        root.path(),
+        cast,
+        &[
+            "exec",
+            "--artifact",
+            "out/result.txt",
+            "--extract",
+            ".",
+            "--sh",
+            "mkdir -p out && cat input.txt > out/result.txt && echo inline-ok",
+        ],
+    )?;
+    assert!(output.contains("inline-ok"), "{output}");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("out/result.txt"))?,
+        "inline-payload\n"
+    );
+
+    let argv_output = run(
+        root.path(),
+        cast,
+        &["exec", "--", "echo", "hello world", "it's ok"],
+    )?;
+    assert!(argv_output.contains("hello world it's ok"), "{argv_output}");
+    Ok(())
+}

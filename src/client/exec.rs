@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -9,12 +9,13 @@ use std::{
 use crate::{
     client::http::Api,
     server::{
+        api::exec::InlineExecSpec,
         cas,
         core::{
             artifacts::Artifact,
             envs,
             job_protocol::{self, Frame, LuaJob, Need},
-            jobs::JobSpec,
+            jobs::{JobSpec, Resources},
             recipes::{self, Limits, RunContext},
             repo_config::RepoConfig,
         },
@@ -41,6 +42,18 @@ pub struct Options {
     pub remote: bool,
     pub repo: Option<String>,
     pub system: Option<String>,
+    pub builder: Option<String>,
+    pub labels: Vec<String>,
+    pub shell: Option<String>,
+    pub packages: Vec<String>,
+    pub cache: Vec<String>,
+    pub cache_key: Option<String>,
+    pub artifacts: Vec<String>,
+    pub sh: Option<String>,
+    pub no_network: bool,
+    pub timeout: Option<Duration>,
+    pub memory: Option<String>,
+    pub cpus: Option<u32>,
     pub extract: Option<PathBuf>,
     pub out: Option<PathBuf>,
     pub out_link: Option<PathBuf>,
@@ -52,6 +65,76 @@ pub struct Options {
     pub secrets: Vec<(String, String)>,
     pub only: bool,
     pub sandbox: bool,
+    pub command: Vec<String>,
+}
+
+pub fn shell_join(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_./:=+@,%".contains(&b))
+            {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn inline_spec_from_options(options: &Options) -> Result<Option<InlineExecSpec>> {
+    let has_inline = options.sh.is_some() || !options.command.is_empty();
+    let has_inline_flags = options.shell.is_some()
+        || !options.packages.is_empty()
+        || !options.cache.is_empty()
+        || options.cache_key.is_some()
+        || !options.artifacts.is_empty()
+        || options.no_network
+        || options.timeout.is_some()
+        || options.memory.is_some()
+        || options.cpus.is_some();
+
+    if !has_inline {
+        ensure!(
+            !has_inline_flags,
+            "inline job flags (--shell, -p/--packages, --cache, --artifact, --no-network, --timeout, --memory, --cpus) require -- <CMD...> or --sh <SCRIPT>"
+        );
+        return Ok(None);
+    }
+    ensure!(
+        options.targets.is_empty(),
+        "cannot combine .cast.lua target names with an inline command (-- <CMD...> or --sh)"
+    );
+    ensure!(
+        !options.list,
+        "--list cannot be combined with an inline command"
+    );
+    let run = match &options.sh {
+        Some(script) => script.clone(),
+        None => shell_join(&options.command),
+    };
+    let resources = if options.memory.is_some() || options.cpus.is_some() {
+        Some(Resources {
+            memory: options.memory.clone(),
+            cpus: options.cpus,
+        })
+    } else {
+        None
+    };
+    Ok(Some(InlineExecSpec {
+        run,
+        shell: options.shell.clone(),
+        packages: options.packages.clone(),
+        cache_key: options.cache_key.clone(),
+        cache_paths: options.cache.clone(),
+        artifacts: options.artifacts.clone(),
+        network: !options.no_network,
+        timeout_seconds: options.timeout.map(|d| d.as_secs()),
+        resources,
+    }))
 }
 
 async fn find_project_root(cwd: &Path) -> Result<PathBuf> {
@@ -192,9 +275,14 @@ async fn environments(root: &Path, jobs: &[JobSpec]) -> Result<BTreeMap<String, 
         .collect();
     let select = envs::select(jobs, Some(DEFAULT_NIXPKGS), &locked)?;
     let expression = if root.join("flake.nix").is_file() {
+        let flake_url = if root.join(".git").exists() {
+            format!("git+file://{}", root.display())
+        } else {
+            format!("path:{}", root.display())
+        };
         format!(
             "({select}) (builtins.getFlake {})",
-            envs::nix_string(&format!("git+file://{}", root.display()))
+            envs::nix_string(&flake_url)
         )
     } else {
         envs::standalone(&select)
@@ -974,6 +1062,8 @@ pub async fn exec(options: Options, api: Option<Api>) -> Result<u8> {
     let cwd = std::env::current_dir()?;
     let root = find_project_root(&cwd).await?;
 
+    let inline = inline_spec_from_options(&options)?;
+
     if options.list {
         let context = context(&root, &options).await?;
         let report = if options.sandbox {
@@ -989,8 +1079,8 @@ pub async fn exec(options: Options, api: Option<Api>) -> Result<u8> {
     }
 
     ensure!(
-        !options.targets.is_empty(),
-        "specify at least one job or recipe name (or pass --list)"
+        inline.is_some() || !options.targets.is_empty(),
+        "specify at least one job/recipe name, -- <CMD...>, --sh <SCRIPT>, or --list"
     );
 
     if options.watch {
@@ -1001,9 +1091,15 @@ pub async fn exec(options: Options, api: Option<Api>) -> Result<u8> {
             if hash != last_hash {
                 last_hash = hash;
                 let code = if options.remote {
-                    exec_remote(&root, &options, api.as_ref().context("remote API client")?).await?
+                    exec_remote(
+                        &root,
+                        &options,
+                        inline.as_ref(),
+                        api.as_ref().context("remote API client")?,
+                    )
+                    .await?
                 } else {
-                    exec_local(&root, &options).await?
+                    exec_local(&root, &options, inline.as_ref()).await?
                 };
                 eprintln!("[cast: watch run finished with exit {code}; waiting for changes...]");
             }
@@ -1012,13 +1108,24 @@ pub async fn exec(options: Options, api: Option<Api>) -> Result<u8> {
     }
 
     if options.remote {
-        exec_remote(&root, &options, api.as_ref().context("remote API client")?).await
+        exec_remote(
+            &root,
+            &options,
+            inline.as_ref(),
+            api.as_ref().context("remote API client")?,
+        )
+        .await
     } else {
-        exec_local(&root, &options).await
+        exec_local(&root, &options, inline.as_ref()).await
     }
 }
 
-async fn exec_remote(root: &Path, options: &Options, api: &Api) -> Result<u8> {
+async fn exec_remote(
+    root: &Path,
+    options: &Options,
+    inline: Option<&InlineExecSpec>,
+    api: &Api,
+) -> Result<u8> {
     if let Some(link) = &options.out_link {
         ensure!(
             !link.to_string_lossy().starts_with('-'),
@@ -1100,6 +1207,9 @@ async fn exec_remote(root: &Path, options: &Options, api: &Api) -> Result<u8> {
                 "manifest": manifest,
                 "targets": options.targets,
                 "system": options.system,
+                "builder": options.builder,
+                "labels": options.labels,
+                "inline": inline,
                 "repo_hint": options.repo,
                 "project_key": project_key,
                 "inputs": inputs,
@@ -1120,9 +1230,13 @@ async fn exec_remote(root: &Path, options: &Options, api: &Api) -> Result<u8> {
     eprintln!("[cast: remote run {run_id} queued]");
 
     let mut printed_logs = HashSet::<String>::new();
+    let mut streaming: HashMap<String, tokio::task::JoinHandle<Result<()>>> = HashMap::new();
     let final_status: String = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                for (_, handle) in streaming.drain() {
+                    handle.abort();
+                }
                 eprintln!("\n[cast: cancelling remote run {run_id}...]");
                 let _ = api.request(Method::POST, &format!("runs/{run_id}/cancel"), None).await;
                 return Ok(130);
@@ -1151,21 +1265,53 @@ async fn exec_remote(root: &Path, options: &Options, api: &Api) -> Result<u8> {
             };
             let job_status = job["status"].as_str().unwrap_or("");
             let attr = job["attr"].as_str().unwrap_or("");
+            let is_env = attr.starts_with("@env::");
+
+            if job_status == "building"
+                && !is_env
+                && job["log_id"].is_string()
+                && !streaming.contains_key(job_id)
+                && !printed_logs.contains(job_id)
+            {
+                let builder_note = job["builder"]
+                    .as_str()
+                    .map(|b| format!(" on {b}"))
+                    .unwrap_or_default();
+                eprintln!("[cast: {attr} -> building{builder_note}]");
+                let api_clone = api.clone();
+                let id_owned = job_id.to_owned();
+                let to_stderr = options.json;
+                let handle = tokio::spawn(async move {
+                    crate::client::logs::stream_job(&api_clone, &id_owned, to_stderr).await
+                });
+                streaming.insert(job_id.to_owned(), handle);
+                printed_logs.insert(job_id.to_owned());
+                continue;
+            }
+
             if matches!(
                 job_status,
                 "succeeded" | "cached" | "failed" | "skipped" | "cancelled"
             ) && printed_logs.insert(job_id.to_owned())
             {
                 eprintln!("[cast: {attr} -> {job_status}]");
-                if let Ok(resp) = api
-                    .response(Method::GET, &format!("jobs/{job_id}/log"), &[], None, true)
-                    .await
+                if (!is_env || job_status == "failed")
+                    && let Ok(resp) = api
+                        .response(Method::GET, &format!("jobs/{job_id}/log"), &[], None, true)
+                        .await
                     && let Ok(text) = resp.text().await
                     && !text.is_empty()
                 {
-                    print!("{text}");
-                    if !text.ends_with('\n') {
-                        println!();
+                    if options.json {
+                        eprint!("{text}");
+                        if !text.ends_with('\n') {
+                            eprintln!();
+                        }
+                    } else {
+                        print!("{text}");
+                        if !text.ends_with('\n') {
+                            println!();
+                        }
                     }
                 }
             }
@@ -1175,6 +1321,25 @@ async fn exec_remote(root: &Path, options: &Options, api: &Api) -> Result<u8> {
             status.as_str(),
             "succeeded" | "cached" | "failed" | "cancelled"
         ) {
+            for (job_id, handle) in streaming.drain() {
+                match tokio::time::timeout(Duration::from_secs(5), handle).await {
+                    Ok(Ok(Ok(()))) => {}
+                    _ => {
+                        if let Ok(resp) = api
+                            .response(Method::GET, &format!("jobs/{job_id}/log"), &[], None, true)
+                            .await
+                            && let Ok(text) = resp.text().await
+                            && !text.is_empty()
+                        {
+                            if options.json {
+                                eprint!("{text}");
+                            } else {
+                                print!("{text}");
+                            }
+                        }
+                    }
+                }
+            }
             if status == "failed"
                 && let Ok(resp) = api
                     .response(Method::GET, &format!("runs/{run_id}/log"), &[], None, true)
@@ -1384,50 +1549,74 @@ fn report_artifact(artifact: &Artifact, dest: &Path, count: usize) {
     }
 }
 
-async fn exec_local(root: &Path, options: &Options) -> Result<u8> {
+async fn exec_local(root: &Path, options: &Options, inline: Option<&InlineExecSpec>) -> Result<u8> {
     let context = context(root, options).await?;
-    let report = if options.sandbox {
-        let executable = std::env::current_exe()?;
-        crate::server::core::lua_worker::load(root, context.clone(), Limits::default(), &executable)
-            .await?
+    let secrets = load_secrets(&options.secrets)?;
+    let (ordered, recipe_needs, config_opt, target_names) = if let Some(inline_spec) = inline {
+        let project_key = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("default");
+        let secret_names: Vec<String> = secrets.keys().cloned().collect();
+        let job = inline_spec.to_job_spec(
+            &recipes::native_system(),
+            &options.labels,
+            &secret_names,
+            project_key,
+        )?;
+        let name = job.name.clone();
+        (vec![job], Vec::new(), None, vec![name])
     } else {
-        recipes::evaluate(root, recipes::SOURCE_NAME, &context, &Limits::default())
+        let report = if options.sandbox {
+            let executable = std::env::current_exe()?;
+            crate::server::core::lua_worker::load(
+                root,
+                context.clone(),
+                Limits::default(),
+                &executable,
+            )
+            .await?
+        } else {
+            recipes::evaluate(root, recipes::SOURCE_NAME, &context, &Limits::default())
+        };
+        for line in &report.diagnostics {
+            eprintln!("[lua] {line}");
+        }
+        let config = report.config()?;
+        let jobs = config.jobs.clone().unwrap_or_default();
+        let (ordered, recipe_needs) = order_many(&jobs, &options.targets, options.only)?;
+        (ordered, recipe_needs, Some(config), options.targets.clone())
     };
-    for line in &report.diagnostics {
-        eprintln!("[lua] {line}");
-    }
-    let config = report.config()?;
-    let jobs = config.jobs.clone().unwrap_or_default();
-    let (ordered, recipe_needs) = order_many(&jobs, &options.targets, options.only)?;
     let mut finished: BTreeMap<String, Finished> = BTreeMap::new();
     let mut recipes = BTreeMap::<String, Value>::new();
-    for name in recipe_needs {
-        let built = recipe(root, &config, &name).await?;
-        let status = if built.is_some() {
-            "succeeded"
-        } else {
-            "failed"
-        };
-        if let Some(outputs) = built.filter(|outputs| !outputs.is_null()) {
-            recipes.insert(name.clone(), outputs);
+    if let Some(ref config) = config_opt {
+        for name in recipe_needs {
+            let built = recipe(root, config, &name).await?;
+            let status = if built.is_some() {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            if let Some(outputs) = built.filter(|outputs| !outputs.is_null()) {
+                recipes.insert(name.clone(), outputs);
+            }
+            finished.insert(
+                name,
+                (
+                    Need {
+                        status: status.into(),
+                        outputs: BTreeMap::new(),
+                    },
+                    Vec::new(),
+                ),
+            );
         }
-        finished.insert(
-            name,
-            (
-                Need {
-                    status: status.into(),
-                    outputs: BTreeMap::new(),
-                },
-                Vec::new(),
-            ),
-        );
     }
     let built = environments(root, &ordered).await?;
     let tree = source(root).await?;
-    let secrets = load_secrets(&options.secrets)?;
     let scratch = tempfile::tempdir()?;
     let mut result = 0;
-    let target_set: HashSet<&str> = options.targets.iter().map(String::as_str).collect();
+    let target_set: HashSet<&str> = target_names.iter().map(String::as_str).collect();
     for job in &ordered {
         let all_succeeded = job.needs.iter().all(|need| match finished.get(need) {
             Some((need, _)) => matches!(need.status.as_str(), "succeeded" | "unneeded"),
@@ -1487,7 +1676,7 @@ async fn exec_local(root: &Path, options: &Options) -> Result<u8> {
             ),
         );
     }
-    for target_name in &options.targets {
+    for target_name in &target_names {
         for (name, path) in finished
             .get(target_name)
             .map(|(_, artifacts)| artifacts.as_slice())
@@ -1537,6 +1726,7 @@ mod tests {
             desc: None,
             run: "true".into(),
             shell: None,
+            auto_shell: false,
             packages: Vec::new(),
             system: "x86_64-linux".into(),
             timeout_seconds: 60,
@@ -1679,6 +1869,83 @@ mod tests {
         assert_eq!(ordered.len(), 1);
         assert!(recipes.is_empty());
         assert!(order(&jobs, "missing", false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shell_join_quotes_arguments_safely() {
+        assert_eq!(
+            shell_join(&["cargo".into(), "build".into(), "--release".into()]),
+            "cargo build --release"
+        );
+        assert_eq!(
+            shell_join(&["echo".into(), "hello world".into(), "it's ok".into()]),
+            "echo 'hello world' 'it'\\''s ok'"
+        );
+        assert_eq!(shell_join(&["cmd".into(), "".into()]), "cmd ''");
+    }
+
+    #[test]
+    fn inline_options_validate_mutual_exclusion_and_flags() -> Result<()> {
+        let base = || Options {
+            targets: Vec::new(),
+            list: false,
+            json: false,
+            remote: false,
+            repo: None,
+            system: None,
+            builder: None,
+            labels: Vec::new(),
+            shell: None,
+            packages: Vec::new(),
+            cache: Vec::new(),
+            cache_key: None,
+            artifacts: Vec::new(),
+            sh: None,
+            no_network: false,
+            timeout: None,
+            memory: None,
+            cpus: None,
+            extract: None,
+            out: None,
+            out_link: None,
+            no_cache: false,
+            watch: false,
+            event: "push".into(),
+            tag: None,
+            inputs: Vec::new(),
+            secrets: Vec::new(),
+            only: false,
+            sandbox: true,
+            command: Vec::new(),
+        };
+
+        let mut cmd_opts = base();
+        cmd_opts.command = vec!["cargo".into(), "test".into()];
+        cmd_opts.packages = vec!["cargo".into(), "rustc".into()];
+        cmd_opts.cache = vec!["target".into()];
+        cmd_opts.no_network = true;
+        let spec = inline_spec_from_options(&cmd_opts)?.expect("inline spec");
+        assert_eq!(spec.run, "cargo test");
+        assert_eq!(spec.packages, ["cargo", "rustc"]);
+        assert_eq!(spec.cache_paths, ["target"]);
+        assert!(!spec.network);
+
+        let mut sh_opts = base();
+        sh_opts.sh = Some("cargo fmt --check && cargo test".into());
+        let sh_spec = inline_spec_from_options(&sh_opts)?.expect("sh spec");
+        assert_eq!(sh_spec.run, "cargo fmt --check && cargo test");
+
+        let mut mixed = base();
+        mixed.targets = vec!["build".into()];
+        mixed.command = vec!["true".into()];
+        assert!(inline_spec_from_options(&mixed).is_err());
+
+        let mut orphan_flags = base();
+        orphan_flags.targets = vec!["build".into()];
+        orphan_flags.packages = vec!["cargo".into()];
+        assert!(inline_spec_from_options(&orphan_flags).is_err());
+
         Ok(())
     }
 }

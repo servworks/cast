@@ -63,6 +63,22 @@ pub async fn execute(api: &Api, id: &str, opts: LogOptions) -> Result<()> {
         return Ok(());
     }
     let mut stdout = std::io::stdout().lock();
+    stream_response(response, &mut stdout).await
+}
+
+pub async fn stream_job(api: &Api, id: &str, to_stderr: bool) -> Result<()> {
+    let path = format!("jobs/{}/log/stream", component(id)?);
+    let response = api.response(Method::GET, &path, &[], None, true).await?;
+    if to_stderr {
+        let mut stderr = std::io::stderr();
+        stream_response(response, &mut stderr).await
+    } else {
+        let mut stdout = std::io::stdout();
+        stream_response(response, &mut stdout).await
+    }
+}
+
+async fn stream_response(mut response: reqwest::Response, output: &mut impl Write) -> Result<()> {
     ensure!(
         response
             .headers()
@@ -80,10 +96,10 @@ pub async fn execute(api: &Api, id: &str, opts: LogOptions) -> Result<()> {
     {
         for byte in chunk {
             if let Some(event) = decoder.push(byte)? {
-                if cursor.event(event, &mut stdout)? {
+                if cursor.event(event, output)? {
                     return Ok(());
                 }
-                stdout.flush()?;
+                output.flush()?;
             }
         }
     }

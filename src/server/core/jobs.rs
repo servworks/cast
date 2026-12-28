@@ -21,6 +21,8 @@ pub struct JobSpec {
     pub run: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_shell: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<String>,
     pub system: String,
@@ -369,6 +371,7 @@ impl JobSpec {
                 .transpose()
                 .context("publish must be { cache = \"...\", kind = \"file\"|\"release\", ... }")?,
             shell: text("shell"),
+            auto_shell: false,
             packages,
             system: text("system").unwrap_or_else(|| default_system.to_owned()),
             timeout_seconds: merged
@@ -393,6 +396,13 @@ impl JobSpec {
             "job {} needs a run script of at most 64 KiB or a run function",
             self.name
         );
+        if self.auto_shell {
+            ensure!(
+                self.shell.is_none() && self.packages.is_empty(),
+                "job {}: auto_shell cannot be combined with shell or packages",
+                self.name
+            );
+        }
         if let Some(shell) = &self.shell {
             let attribute = shell.strip_prefix(".#").with_context(|| {
                 format!(

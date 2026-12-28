@@ -398,6 +398,7 @@ async fn job_environments_evaluate_from_dev_shells_and_package_lists() -> Result
             desc: None,
             run: "hello".into(),
             shell: shell.map(str::to_owned),
+            auto_shell: false,
             packages: packages
                 .iter()
                 .map(|package| (*package).to_owned())

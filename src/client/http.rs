@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::client::config::{self, APP, Server};
 
+#[derive(Clone)]
 pub struct Api {
     client: reqwest::Client,
     server: Server,

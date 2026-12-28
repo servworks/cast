@@ -68,6 +68,10 @@ pub fn select(
                 "(withBase {system} f.outputs.devShells.{system}.{})",
                 nix_string(attribute)
             )
+        } else if job.auto_shell {
+            format!(
+                "(let pkgs = nixpkgs.legacyPackages.{system}; shells = (f.outputs.devShells or {{ }}).{system} or {{ }}; in if shells ? default then withBase {system} shells.default else pkgs.mkShell {{ packages = base pkgs; }})"
+            )
         } else {
             let mut packages = Vec::new();
             for package in &job.packages {
@@ -128,6 +132,7 @@ mod tests {
             desc: None,
             run: "true".into(),
             shell: shell.map(str::to_owned),
+            auto_shell: false,
             packages: packages
                 .iter()
                 .map(|package| (*package).to_owned())
@@ -177,6 +182,16 @@ mod tests {
         assert!(expression.contains("builtins.getFlake \"github:NixOS/nixpkgs/def\""));
         assert_eq!(nix_string("a\"${b}\\"), "\"a\\\"\\${b}\\\\\"");
         assert!(standalone("f: f").starts_with("(f: f) {"));
+        let mut auto_job = job("auto", None, &[]);
+        auto_job.auto_shell = true;
+        let auto_expr = select(
+            &[auto_job],
+            Some("github:NixOS/nixpkgs/def"),
+            &BTreeMap::new(),
+        )?;
+        assert!(
+            auto_expr.contains("if shells ? default then withBase \"x86_64-linux\" shells.default")
+        );
         Ok(())
     }
 }

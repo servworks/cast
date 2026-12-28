@@ -94,6 +94,8 @@ pub enum Command {
         command: SystemCommand,
     },
     #[command(hide = true)]
+    Exec(ExecArgs),
+    #[command(hide = true)]
     Login(AuthLoginArgs),
     #[command(hide = true)]
     Logout(AuthLogoutArgs),
@@ -404,7 +406,7 @@ pub enum RepoCommand {
 
 #[derive(Args)]
 pub struct ExecArgs {
-    #[arg(help = "Job or recipe names to execute (omit with --list)")]
+    #[arg(help = "Job or recipe names from .cast.lua (omit with --list or -- <CMD...>)")]
     pub targets: Vec<String>,
     #[arg(long, help = "List all jobs and recipes declared in .cast.lua")]
     pub list: bool,
@@ -429,6 +431,63 @@ pub struct ExecArgs {
         help = "Target system override for remote execution (e.g. aarch64-linux)"
     )]
     pub system: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "local",
+        help = "Pin remote execution to a specific enrolled builder (implies --remote)"
+    )]
+    pub builder: Option<String>,
+    #[arg(
+        long = "label",
+        value_delimiter = ',',
+        help = "Require workers with matching policy label(s); repeatable or comma-separated"
+    )]
+    pub labels: Vec<String>,
+    #[arg(
+        long,
+        conflicts_with = "packages",
+        help = "Flake devShell attribute for inline commands (e.g. .#ci)"
+    )]
+    pub shell: Option<String>,
+    #[arg(
+        short = 'p',
+        long = "packages",
+        value_delimiter = ',',
+        conflicts_with = "shell",
+        help = "Nixpkgs packages or flake refs for inline commands (e.g. -p cargo,rustc)"
+    )]
+    pub packages: Vec<String>,
+    #[arg(
+        long = "cache",
+        value_delimiter = ',',
+        help = "Persistent workspace cache paths for inline commands (e.g. --cache target,~/.cargo/registry)"
+    )]
+    pub cache: Vec<String>,
+    #[arg(long, help = "Cache key override for --cache paths")]
+    pub cache_key: Option<String>,
+    #[arg(
+        long = "artifact",
+        help = "Artifact glob pattern to collect from inline commands; repeatable"
+    )]
+    pub artifacts: Vec<String>,
+    #[arg(
+        long,
+        conflicts_with = "command",
+        help = "Raw bash script to run inline without .cast.lua"
+    )]
+    pub sh: Option<String>,
+    #[arg(long, help = "Disable network access inside inline commands")]
+    pub no_network: bool,
+    #[arg(
+        long,
+        value_parser = humantime::parse_duration,
+        help = "Timeout for inline commands (e.g. 30m, 2h)"
+    )]
+    pub timeout: Option<Duration>,
+    #[arg(long, help = "Memory limit for inline commands (e.g. 4G)")]
+    pub memory: Option<String>,
+    #[arg(long, help = "CPU quota for inline commands (e.g. 4)")]
+    pub cpus: Option<u32>,
     #[arg(
         long,
         help = "Atomically extract produced artifacts into this directory (e.g. '.')"
@@ -457,6 +516,11 @@ pub struct ExecArgs {
     pub only: bool,
     #[arg(long, help = "Run without the bubblewrap sandbox (local mode only)")]
     pub no_sandbox: bool,
+    #[arg(
+        last = true,
+        help = "Inline command and arguments to run without .cast.lua (after --)"
+    )]
+    pub command: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -1179,6 +1243,10 @@ mod tests {
         assert!(Cli::try_parse_from(["cast", "login", "local", "http://127.0.0.1:8090"]).is_ok());
         assert!(Cli::try_parse_from(["cast", "logout"]).is_ok());
         assert!(Cli::try_parse_from(["cast", "whoami"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["cast", "exec", "--builder", "tron", "--", "cargo", "build"])
+                .is_ok()
+        );
         assert!(Cli::try_parse_from(["cast", "system", "completions", "bash"]).is_ok());
     }
 }

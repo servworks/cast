@@ -14,6 +14,7 @@ pub(crate) mod builders;
 pub(crate) mod catalog;
 pub(crate) mod control;
 pub(crate) mod exec;
+pub use exec::InlineExecSpec;
 pub(crate) mod feed;
 pub(crate) mod isolation;
 mod logs;

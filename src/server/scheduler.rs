@@ -626,6 +626,12 @@ async fn choose_builder(
     cancelled: &watch::Receiver<bool>,
     avoid: Option<&str>,
 ) -> Result<crate::server::workers::VerifiedBuilder> {
+    let required_builder =
+        crate::server::database::entities::adhoc_run::Entity::find_by_id(&job.run_id)
+            .one(&state.db)
+            .await?
+            .and_then(|row| crate::server::api::exec::parse_adhoc_payload(&row.targets_json).ok())
+            .and_then(|payload| payload.builder);
     let requirements = job_eval::Entity::find_by_id(&job.id)
         .one(&state.db)
         .await?
@@ -638,7 +644,9 @@ async fn choose_builder(
         binding.machine.systems.contains(&job.system)
             && requirements.is_subset(&binding.machine.features)
     });
-    if candidates
+    if let Some(ref pinned) = required_builder {
+        candidates.retain(|binding| binding.machine.name == *pinned);
+    } else if candidates
         .iter()
         .any(|binding| Some(binding.machine.name.as_str()) != avoid)
     {
@@ -646,9 +654,12 @@ async fn choose_builder(
     }
     let mut failure = None;
     loop {
-        // Recording the choice under the lock lets jobs starting together see each other's load.
         let guard = state.builders_lock.lock().await;
-        let ranked = routing::rank(state, &job.system, &job.id, candidates.clone()).await?;
+        let ranked = if required_builder.is_some() {
+            candidates.clone()
+        } else {
+            routing::rank(state, &job.system, &job.id, candidates.clone()).await?
+        };
         let Some(binding) = ranked.into_iter().next() else {
             break;
         };

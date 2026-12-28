@@ -47,7 +47,8 @@ pub async fn run(cli: Cli) -> ExitCode {
 async fn execute(cli: Cli) -> Result<u8> {
     let g = &cli.global;
     match cli.command {
-        Command::Run {
+        Command::Exec(args)
+        | Command::Run {
             command: RunCommand::Exec(args),
         } => run_exec(g, args).await,
         Command::Login(args) => {
@@ -100,6 +101,7 @@ async fn run_exec(global: &GlobalArgs, args: ExecArgs) -> Result<u8> {
         false
     } else {
         args.remote
+            || args.builder.is_some()
             || std::env::var("CAST_REMOTE")
                 .ok()
                 .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
@@ -117,6 +119,18 @@ async fn run_exec(global: &GlobalArgs, args: ExecArgs) -> Result<u8> {
             remote: use_remote,
             repo: args.repo,
             system: args.system,
+            builder: args.builder,
+            labels: args.labels,
+            shell: args.shell,
+            packages: args.packages,
+            cache: args.cache,
+            cache_key: args.cache_key,
+            artifacts: args.artifacts,
+            sh: args.sh,
+            no_network: args.no_network,
+            timeout: args.timeout,
+            memory: args.memory,
+            cpus: args.cpus,
             extract: args.extract,
             out: args.out,
             out_link: args.out_link,
@@ -128,6 +142,7 @@ async fn run_exec(global: &GlobalArgs, args: ExecArgs) -> Result<u8> {
             secrets: args.secrets,
             only: args.only,
             sandbox: !args.no_sandbox,
+            command: args.command,
         },
         api,
     )

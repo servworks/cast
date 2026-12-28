@@ -909,22 +909,54 @@ async fn evaluate_inner(
         .await?;
     let mut group = None;
     let result = async {
-    let mut config = recipe_plan::load(state, run, repository, worktree, stopped, &capture).await?;
-    if let Some(adhoc_row) = &adhoc {
-        #[derive(serde::Deserialize)]
-        struct TargetsPayload {
-            targets: Vec<String>,
-            #[serde(default)]
-            only: bool,
+    let config = if let Some(adhoc_row) = &adhoc {
+        let parsed = crate::server::api::exec::parse_adhoc_payload(&adhoc_row.targets_json)?;
+        if parsed.inline.is_some() {
+            let sys = adhoc_row
+                .system_override
+                .clone()
+                .unwrap_or_else(crate::server::core::recipes::native_system);
+            let secret_names: Vec<String> = state
+                .ephemeral_secrets
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&run.id).map(|m| m.keys().cloned().collect()))
+                .unwrap_or_default();
+            let env_desc = match parsed.inline.as_ref() {
+                Some(spec) if spec.shell.is_some() => {
+                    format!("shell {}", spec.shell.as_deref().unwrap_or_default())
+                }
+                Some(spec) if !spec.packages.is_empty() => {
+                    format!("packages [{}]", spec.packages.join(", "))
+                }
+                _ if worktree.join("flake.nix").is_file() => {
+                    "auto flake devShell (fallback to base)".into()
+                }
+                _ => "base Nix environment".into(),
+            };
+            capture
+                .append(format!("[cast: inline exec on {sys} using {env_desc}]\n").into_bytes())
+                .await?;
+            crate::server::api::exec::build_inline_config(
+                &parsed,
+                &sys,
+                &secret_names,
+                &adhoc_row.project_key,
+            )?
+        } else {
+            let mut config =
+                recipe_plan::load(state, run, repository, worktree, stopped, &capture).await?;
+            crate::server::api::exec::filter_config_for_targets(
+                &mut config,
+                &parsed.targets,
+                parsed.only,
+                adhoc_row.system_override.as_deref(),
+            )?;
+            config
         }
-        let parsed: TargetsPayload = serde_json::from_str(&adhoc_row.targets_json)?;
-        crate::server::api::exec::filter_config_for_targets(
-            &mut config,
-            &parsed.targets,
-            parsed.only,
-            adhoc_row.system_override.as_deref(),
-        )?;
-    }
+    } else {
+        recipe_plan::load(state, run, repository, worktree, stopped, &capture).await?
+    };
     if state.config.publish.bank_endpoint.is_some() {
         for cache in crate::server::publishing::disallowed_caches(state, &repository.id, &config).await? {
             capture
