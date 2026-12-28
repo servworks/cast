@@ -6,7 +6,7 @@ cast.cache = {
     default = "bresilla",
     pin = true,
     pin_name = "{name}-{system}",
-    no_pin = { "default" },
+    no_pin = { "default", "cast-worker-setup" },
 }
 
 cast.recipe { name = "release", attribute = "packages" }

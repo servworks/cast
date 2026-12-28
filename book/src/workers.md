@@ -99,12 +99,17 @@ Run these commands on the explicitly selected worker, substituting its address:
 ```sh
 nix build .#cast-worker-setup
 setup="$(readlink -f result)/bin/cast-worker-setup"
+# Nix derivation builds only:
 sudo "$setup" plan controller.pub 10.0.0.12 2222 > worker-plan.json
+# Or enable CI jobs and remote `cast exec` (requires systemd-run and polkit rules.d):
+sudo "$setup" plan --jobs controller.pub 10.0.0.12 2222 > worker-plan.json
 cat worker-plan.json
 sudo "$setup" apply worker-plan.json \
   --acknowledge-root-equivalent-nix-access --restart-nix-daemon
 sudo "$setup" status
 ```
+
+Passing `--jobs` to `plan` enables the `cast-worker-v3` job runner on non-NixOS systemd Linux hosts: `apply` installs `/etc/polkit-1/rules.d/50-cast-worker.rules` (allowing `cast-worker` to start only `cast-job-*` `DynamicUser` units), creates `/var/cache/private/cast`, and enables the `cast-worker-caches.timer` eviction unit. All of these files are bound into the plan hash and cleanly removed by `rollback`.
 
 Review the plan before applying it. It binds the machine ID, original Nix config
 hash, controller public key, session package/profile, listener address and generated

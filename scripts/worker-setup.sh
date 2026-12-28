@@ -7,10 +7,24 @@ umask 077
 state=/var/lib/cast-worker
 config=/etc/cast-worker
 unit=/etc/systemd/system/cast-worker.service
+polkit_rule=/etc/polkit-1/rules.d/50-cast-worker.rules
+cache_unit=/etc/systemd/system/cast-worker-caches.service
+cache_timer=/etc/systemd/system/cast-worker-caches.timer
 root=/nix/var/nix/gcroots/cast-worker
 user=cast-worker
-session='@session@'
+session_build='@session_build@'
+session_jobs='@session_jobs@'
+caches='@caches@'
 package='@package@'
+jobs=false
+
+active_session() {
+  if [[ $jobs == true ]]; then
+    printf '%s' "$session_jobs"
+  else
+    printf '%s' "$session_build"
+  fi
+}
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 hash() { sha256sum "$1" | cut -d ' ' -f 1; }
@@ -30,10 +44,14 @@ host_checks() {
   /usr/bin/systemctl is-active --quiet nix-daemon.service || die 'nix-daemon.service must already be active.'
   [[ $(stat -c %u /etc/nix/nix.conf) == 0 ]] || die 'nix.conf must be root-owned.'
   [[ $(stat -c %a /etc/nix/nix.conf) =~ ^[0-7][024][024]$ ]] || die 'nix.conf must not be writable by other users.'
+  if [[ $jobs == true ]]; then
+    command -v systemd-run >/dev/null || die 'Missing prerequisite for --jobs: systemd-run'
+    [[ -d /etc/polkit-1/rules.d ]] || die 'Polkit rules directory (/etc/polkit-1/rules.d) is required for --jobs.'
+  fi
 }
 
 vacant() {
-  for path in "$state" "$config" "$unit" "$root"; do
+  for path in "$state" "$config" "$unit" "$root" "$polkit_rule" "$cache_unit" "$cache_timer"; do
     ! exists "$path" || die "Refusing to replace an existing installation: $path"
   done
   ! getent passwd "$user" >/dev/null || die "Account already exists: $user"
@@ -75,8 +93,48 @@ PermitTunnel no
 X11Forwarding no
 PermitUserEnvironment no
 PermitUserRC no
-ForceCommand $session/bin/cast-worker-session
+ForceCommand $(active_session)/bin/cast-worker-session
 LogLevel VERBOSE
+EOF
+}
+
+polkit_config() {
+  cat <<EOF
+polkit.addRule(function(action, subject) {
+  if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "$user") {
+    var unit = action.lookup("unit");
+    if (unit && unit.indexOf("cast-job-") == 0) {
+      return polkit.Result.YES;
+    }
+  }
+});
+EOF
+}
+
+cache_service_config() {
+  cat <<EOF
+[Unit]
+Description=Evict old and least recently used Cast job caches
+
+[Service]
+Type=oneshot
+ExecStart=$caches/bin/cast-worker-caches
+StateDirectory=cast-worker-caches
+StateDirectoryMode=0755
+EOF
+}
+
+cache_timer_config() {
+  cat <<EOF
+[Unit]
+Description=Periodic Cast job cache eviction
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target
 EOF
 }
 
@@ -105,23 +163,51 @@ plan() {
   host_checks
   vacant
   validate_inputs
-  jq -n --arg machine "$(cat /etc/machine-id)" --arg before "$(hash /etc/nix/nix.conf)" \
-    --arg package "$package" --arg key "$public_key" --arg listen "$listen" --argjson port "$port" \
-    --arg sshd "$(sshd_config)" --arg unit "$(unit_config)" \
-    --argjson profile "$(SSH_ORIGINAL_COMMAND=cast-worker-info-v1 "$session/bin/cast-worker-session")" \
-    '{schema:1, machine_id:$machine, nix_conf_sha256:$before, package:$package,
-      public_key:$key, listen:$listen, port:$port, profile:$profile,
-      files:{"/etc/cast-worker/sshd_config":$sshd,"/etc/systemd/system/cast-worker.service":$unit,
-        "/etc/cast-worker/nix.conf":"extra-trusted-users = cast-worker"},
-      actions:["create dedicated cast-worker account with root-equivalent Nix trust",
-        "back up /etc/nix/nix.conf and append the managed include",
-        "generate a private SSH host key and print its public fingerprint",
-        "retain this package with a Nix GC root",
-        "restart nix-daemon.service (may interrupt other Nix work)",
-        "enable a separate restricted SSH listener on the specified address and port"],
-      unchanged:["existing SSH configuration and listener","firewall","global builders and core limits",
-        "emulation and binfmt registration","operating-system activation"],
-      rollback:"stop worker sessions, restore Nix configuration, restart Nix daemon, remove only managed files and account; refuse operator drift"}'
+  local session_dir
+  session_dir=$(active_session)
+  if [[ $jobs == true ]]; then
+    jq -n --arg machine "$(cat /etc/machine-id)" --arg before "$(hash /etc/nix/nix.conf)" \
+      --arg package "$package" --arg key "$public_key" --arg listen "$listen" --argjson port "$port" \
+      --arg sshd "$(sshd_config)" --arg unit "$(unit_config)" \
+      --arg polkit "$(polkit_config)" --arg cache_svc "$(cache_service_config)" --arg cache_tmr "$(cache_timer_config)" \
+      --argjson profile "$(SSH_ORIGINAL_COMMAND=cast-worker-info-v1 "$session_dir/bin/cast-worker-session")" \
+      '{schema:1, machine_id:$machine, nix_conf_sha256:$before, package:$package,
+        public_key:$key, listen:$listen, port:$port, jobs:true, profile:$profile,
+        files:{"/etc/cast-worker/sshd_config":$sshd,"/etc/systemd/system/cast-worker.service":$unit,
+          "/etc/cast-worker/nix.conf":"extra-trusted-users = cast-worker",
+          "/etc/polkit-1/rules.d/50-cast-worker.rules":$polkit,
+          "/etc/systemd/system/cast-worker-caches.service":$cache_svc,
+          "/etc/systemd/system/cast-worker-caches.timer":$cache_tmr},
+        actions:["create dedicated cast-worker account with root-equivalent Nix trust",
+          "back up /etc/nix/nix.conf and append the managed include",
+          "generate a private SSH host key and print its public fingerprint",
+          "retain this package with a Nix GC root",
+          "install polkit rule allowing cast-worker to run cast-job-* DynamicUser units",
+          "create /var/cache/private/cast and enable periodic cache eviction timer",
+          "restart nix-daemon.service (may interrupt other Nix work)",
+          "enable a separate restricted SSH listener on the specified address and port"],
+        unchanged:["existing SSH configuration and listener","firewall","global builders and core limits",
+          "emulation and binfmt registration","operating-system activation"],
+        rollback:"stop worker sessions and cache timer, restore Nix configuration, restart Nix daemon, remove only managed files and account; refuse operator drift"}'
+  else
+    jq -n --arg machine "$(cat /etc/machine-id)" --arg before "$(hash /etc/nix/nix.conf)" \
+      --arg package "$package" --arg key "$public_key" --arg listen "$listen" --argjson port "$port" \
+      --arg sshd "$(sshd_config)" --arg unit "$(unit_config)" \
+      --argjson profile "$(SSH_ORIGINAL_COMMAND=cast-worker-info-v1 "$session_dir/bin/cast-worker-session")" \
+      '{schema:1, machine_id:$machine, nix_conf_sha256:$before, package:$package,
+        public_key:$key, listen:$listen, port:$port, jobs:false, profile:$profile,
+        files:{"/etc/cast-worker/sshd_config":$sshd,"/etc/systemd/system/cast-worker.service":$unit,
+          "/etc/cast-worker/nix.conf":"extra-trusted-users = cast-worker"},
+        actions:["create dedicated cast-worker account with root-equivalent Nix trust",
+          "back up /etc/nix/nix.conf and append the managed include",
+          "generate a private SSH host key and print its public fingerprint",
+          "retain this package with a Nix GC root",
+          "restart nix-daemon.service (may interrupt other Nix work)",
+          "enable a separate restricted SSH listener on the specified address and port"],
+        unchanged:["existing SSH configuration and listener","firewall","global builders and core limits",
+          "emulation and binfmt registration","operating-system activation"],
+        rollback:"stop worker sessions, restore Nix configuration, restart Nix daemon, remove only managed files and account; refuse operator drift"}'
+  fi
 }
 
 acknowledge() {
@@ -153,6 +239,7 @@ apply() {
   public_key=$(jq -er '.public_key' <<< "$supplied")
   listen=$(jq -er '.listen' <<< "$supplied")
   port=$(jq -er '.port' <<< "$supplied")
+  jobs=$(jq -r 'if .jobs == true then "true" else "false" end' <<< "$supplied")
   expected=$(plan | jq -S .)
   [[ $supplied == "$expected" ]] || die 'Plan does not match this machine, package, inputs or current configuration. Review a fresh plan.'
   install -d -m 700 "$state"
@@ -180,6 +267,19 @@ apply() {
   unit_config > "$unit"
   chmod 644 "$unit"
   remember "$unit"
+  if [[ $jobs == true ]]; then
+    polkit_config > "$polkit_rule"
+    chmod 644 "$polkit_rule"
+    remember "$polkit_rule"
+    cache_service_config > "$cache_unit"
+    chmod 644 "$cache_unit"
+    remember "$cache_unit"
+    cache_timer_config > "$cache_timer"
+    chmod 644 "$cache_timer"
+    remember "$cache_timer"
+    install -d -m 700 /var/cache/private
+    install -d -m 755 /var/cache/private/cast
+  fi
   /usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent \
     --shell '@bash@/bin/bash' --password '*' "$user"
   getent passwd "$user" > "$state/account"
@@ -191,6 +291,10 @@ apply() {
   /usr/bin/systemctl restart nix-daemon.service
   /usr/bin/systemctl enable --now cast-worker.service
   /usr/bin/systemctl is-active --quiet cast-worker.service
+  if [[ $jobs == true ]]; then
+    /usr/bin/systemctl enable --now cast-worker-caches.timer
+    /usr/bin/systemctl is-active --quiet cast-worker-caches.timer
+  fi
   printf '%s\n' installed > "$state/phase"
   trap - ERR
   status
@@ -231,6 +335,11 @@ rollback() {
   acknowledge "$@"
   ! exists /var/lib/cast-worker-emulation || die 'Roll back the owned emulation layer before removing the native worker.'
   unchanged
+  jobs=$(jq -r 'if .jobs == true then "true" else "false" end' "$state/plan.json")
+  if [[ $jobs == true ]]; then
+    /usr/bin/systemctl disable --now cast-worker-caches.timer || true
+    /usr/bin/systemctl stop cast-worker-caches.service || true
+  fi
   /usr/bin/systemctl disable --now cast-worker.service
   replace_nix_config "$state/nix.conf.before"
   /usr/bin/systemctl restart nix-daemon.service
@@ -272,13 +381,20 @@ status() {
 
 case ${1:-} in
   plan)
-    [[ $# == 4 ]] || die 'Usage: cast-worker-setup plan PUBLIC_KEY_FILE LOCAL_IPV4 PORT > plan.json'
-    plain "$2"
-    ssh-keygen -lf "$2" >/dev/null
-    [[ $(awk 'NF && $1 !~ /^#/ {n++} END {print n+0}' "$2") == 1 ]] || die 'Provide exactly one controller public key.'
-    public_key=$(awk 'NF && $1 !~ /^#/ {print $1 " " $2}' "$2")
-    listen=$3
-    port=$4
+    shift
+    while [[ $# -gt 0 && $1 == --* ]]; do
+      case $1 in
+        --jobs) jobs=true; shift ;;
+        *) die "Unknown plan option: $1" ;;
+      esac
+    done
+    [[ $# == 3 ]] || die 'Usage: cast-worker-setup plan [--jobs] PUBLIC_KEY_FILE LOCAL_IPV4 PORT > plan.json'
+    plain "$1"
+    ssh-keygen -lf "$1" >/dev/null
+    [[ $(awk 'NF && $1 !~ /^#/ {n++} END {print n+0}' "$1") == 1 ]] || die 'Provide exactly one controller public key.'
+    public_key=$(awk 'NF && $1 !~ /^#/ {print $1 " " $2}' "$1")
+    listen=$2
+    port=$3
     plan
     ;;
   apply) [[ $# -ge 2 ]] || die 'Apply requires a reviewed plan.'; shift; apply "$@" ;;

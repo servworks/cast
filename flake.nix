@@ -19,7 +19,10 @@
         in {
           default = native.package;
           cast = native.package;
+          cast-worker-setup = import ./nix/worker-setup.nix { inherit pkgs; };
         });
+
+      lib.mkWorkerSetup = import ./nix/worker-setup.nix;
 
       checks = forAllSystems (system: {
         cast = self.packages.${system}.cast;
